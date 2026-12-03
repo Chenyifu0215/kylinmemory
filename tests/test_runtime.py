@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from kylinmemory import MemorySystem
-from kylinmemory.config import get_hermes_home, load_config, runtime_context, context_timer
+from kylinmemory.support.config import get_hermes_home, load_config, runtime_context, context_timer
 
 
 def response(name, arguments):
@@ -129,7 +129,7 @@ def test_user_isolation_and_context_thread_propagation(tmp_path):
 def test_sdk_http_transport_and_deepseek_named_tool_contract():
     import httpx
     from openai import OpenAI
-    from kylinmemory.auxiliary_client import call_llm, extract_tool_call_arguments
+    from kylinmemory.support.auxiliary_client import call_llm, extract_tool_call_arguments
     seen = []
     def handle(request):
         seen.append(json.loads(request.content))
@@ -157,7 +157,7 @@ def test_json_service_and_plugin_install_outside_repository(tmp_path):
     assert lines[0]['result']['l0'] == 0
     assert lines[1]['error']['type'] == 'JSONDecodeError'
     assert lines[2]['id'] == 2
-    from kylinmemory.cli import install_plugin
+    from kylinmemory.integration.cli import install_plugin
     installed = tmp_path / 'plugin'
     install_plugin(installed)
     assert 'register_memory_provider' in (installed / '__init__.py').read_text()

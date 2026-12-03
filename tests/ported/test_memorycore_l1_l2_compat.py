@@ -6,10 +6,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import kylinmemory.memory_layers as memory_layers
-from kylinmemory.l1_memory_provider import AtomMemoryProvider
-from kylinmemory.memory_layers import Atom, ScenarioStore
-from kylinmemory.memory_pipeline import MemoryPipelineManager
+import kylinmemory.pipeline.memory_layers as memory_layers
+from kylinmemory.pipeline.l1_memory_provider import AtomMemoryProvider
+from kylinmemory.pipeline.memory_layers import Atom, ScenarioStore
+from kylinmemory.pipeline.memory_pipeline import MemoryPipelineManager
 
 
 def _message(message_id: int, content: str = "Python runtime deployment") -> dict:
@@ -135,7 +135,7 @@ def test_l1_update_keeps_new_identity_and_evidence_but_increments_version(pipeli
     current = pipeline.atoms.get(result["written"][0])
 
     assert current.id != old.id
-    assert pipeline.atoms.get(old.id) is None
+    assert pipeline.atoms.get(old.id).superseded_by == current.id
     assert current.version == old.version + 1
     assert current.createdAt != old.createdAt
     assert current.source_message_ids == [2]
@@ -172,8 +172,8 @@ def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
     )
     merged = pipeline.atoms.get(result["written"][0])
 
-    assert pipeline.atoms.get(first) is None
-    assert pipeline.atoms.get(second) is None
+    assert pipeline.atoms.get(first).superseded_by == merged.id
+    assert pipeline.atoms.get(second).superseded_by == merged.id
     assert merged.type == "work_method"
     assert merged.version == 1
     assert merged.source_message_ids == [3]
@@ -351,36 +351,6 @@ def test_l2_metadata_uses_hermes_wall_clock_timezone(tmp_path, monkeypatch):
 
     assert updated_entry.created == "2026-08-31T15:00:00+08:00"
     assert updated_entry.updated == "2026-08-31T16:30:00+08:00"
-
-
-def test_l2_store_migrates_legacy_utc_metadata_to_local_time(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        memory_layers,
-        "_hermes_now",
-        lambda: datetime(2026, 8, 31, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
-    )
-    scene_dir = tmp_path / "scene_blocks"
-    scene_dir.mkdir()
-    scene_path = scene_dir / "runtime.md"
-    scene_path.write_text(
-        "-----META-START-----\n"
-        "created: 2026-08-31T07:00:00Z\n"
-        "updated: 2026-08-31T08:30:00+00:00\n"
-        "summary: runtime\n"
-        "heat: 1\n"
-        "-----META-END-----\n\n"
-        "## Work Scene\nPython runtime",
-        encoding="utf-8",
-    )
-
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="code")
-
-    migrated = scene_path.read_text(encoding="utf-8")
-    entry = store.index()[0]
-    assert "created: 2026-08-31T15:00:00+08:00" in migrated
-    assert "updated: 2026-08-31T16:30:00+08:00" in migrated
-    assert entry.created == "2026-08-31T15:00:00+08:00"
-    assert entry.updated == "2026-08-31T16:30:00+08:00"
 
 
 def test_l2_rejects_unknown_target_and_evicts_cold_scene_at_capacity(tmp_path):

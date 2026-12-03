@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from kylinmemory.l1_extraction import (
+from kylinmemory.pipeline.l1_extraction import (
     AtomCandidate,
     OpenAICompatibleAtomExtractor,
     SemanticExtractionResponseError,

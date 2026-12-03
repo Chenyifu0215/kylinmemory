@@ -1,0 +1,440 @@
+"""MemoryManager — orchestrates the single active memory provider for the agent.
+
+Single integration point in run_agent.py. Replaces scattered per-backend
+code with one manager that delegates to the active provider.
+
+Only ONE memory provider is allowed at a time (first registered wins) —
+attempting to register any second provider is rejected with a warning. This
+prevents duplicate prompt/recall token overhead, tool schema bloat, and
+conflicting memory backends.
+
+Usage in run_agent.py:
+    self._memory_manager = MemoryManager()
+    # Only ONE of these:
+    self._memory_manager.add_provider(plugin_provider)
+
+    # System prompt
+    prompt_parts.append(self._memory_manager.build_system_prompt())
+
+    # Pre-turn
+    context = self._memory_manager.prefetch_all(user_message)
+
+    # Post-turn
+    self._memory_manager.sync_all(user_msg, assistant_response)
+    self._memory_manager.queue_prefetch_all(user_msg)
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional, Sequence
+
+from kylinmemory.support.memory_provider import MemoryProvider
+from kylinmemory.support.errors import tool_error
+
+logger = logging.getLogger(__name__)
+
+
+from kylinmemory.support.context_fence import (
+    StreamingContextScrubber,
+    build_memory_context_block,
+    sanitize_context,
+)
+
+class MemoryManager:
+    """Orchestrates a single active memory provider for the agent.
+
+    Only one memory provider may be registered at a time to avoid duplicate
+    prompt/recall token overhead, tool schema bloat, and conflicting writes.
+    """
+
+    def __init__(self) -> None:
+        self._providers: List[MemoryProvider] = []
+
+    # -- Registration --------------------------------------------------------
+
+    def add_provider(self, provider: MemoryProvider) -> None:
+        """Register the active memory provider (first registered wins).
+
+        Only **one** memory provider is allowed at a time — once a provider is
+        registered, any subsequent provider is rejected with a warning regardless
+        of registration order.
+        """
+        if self._providers:
+            existing = self._providers[0].name
+            logger.warning(
+                "Rejected memory provider '%s' — provider '%s' is already "
+                "registered. Only one memory provider is allowed at a time.",
+                provider.name, existing,
+            )
+            return
+
+        self._providers.append(provider)
+
+        logger.info("Memory provider '%s' registered", provider.name)
+
+    @property
+    def providers(self) -> List[MemoryProvider]:
+        """All registered providers in order."""
+        return list(self._providers)
+
+    def get_provider(self, name: str) -> Optional[MemoryProvider]:
+        """Get a provider by name, or None if not registered."""
+        for p in self._providers:
+            if p.name == name:
+                return p
+        return None
+
+    # -- System prompt -------------------------------------------------------
+
+    def build_system_prompt(self) -> str:
+        """Collect system prompt blocks from all providers.
+
+        Returns combined text, or empty string if no providers contribute.
+        Each non-empty block is labeled with the provider name.
+        """
+        blocks = []
+        for provider in self._providers:
+            try:
+                block = provider.system_prompt_block()
+                if block and block.strip():
+                    blocks.append(block)
+            except Exception as e:
+                logger.warning(
+                    "Memory provider '%s' system_prompt_block() failed: %s",
+                    provider.name, e,
+                )
+        return "\n\n".join(blocks)
+
+    # -- Prefetch / recall ---------------------------------------------------
+
+    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
+        """Collect prefetch context from all providers.
+
+        Returns merged context text labeled by provider. Empty providers
+        are skipped. Failures in one provider don't block others.
+        """
+        parts = []
+        self._last_prefetch_blocks = []
+        for provider in self._providers:
+            try:
+                result = provider.prefetch(query, session_id=session_id)
+                if result and result.strip():
+                    parts.append(result)
+                    self._last_prefetch_blocks.append({
+                        "provider": provider.name,
+                        "context": result,
+                        "authority": "informational" if self._is_local_layered(provider) else "authoritative",
+                    })
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' prefetch failed (non-fatal): %s",
+                    provider.name, e,
+                )
+        return "\n\n".join(parts)
+
+    @property
+    def last_prefetch_blocks(self) -> List[Dict[str, str]]:
+        return [dict(x) for x in getattr(self, "_last_prefetch_blocks", [])]
+
+    def kick_ready_jobs(self, *, limit: int = 1) -> None:
+        """Give durable local providers a post-delivery processing hook."""
+        for provider in self._providers:
+            callback = getattr(provider, "kick_ready_jobs", None)
+            if callable(callback):
+                try:
+                    callback(limit=limit)
+                except Exception:
+                    logger.debug("memory post-delivery kick failed", exc_info=True)
+
+    def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
+        """Queue background prefetch on all providers for the next turn."""
+        for provider in self._providers:
+            try:
+                provider.queue_prefetch(query, session_id=session_id)
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' queue_prefetch failed (non-fatal): %s",
+                    provider.name, e,
+                )
+
+    @staticmethod
+    def _is_local_layered(provider) -> bool:
+        return provider.name == "builtin" or getattr(provider, "local_layered_memory", False) is True
+
+    def commit_builtin_session(self, messages: List[Dict[str, Any]], *, session_id: str = "") -> None:
+        """Flush the local provider at an explicit session boundary."""
+        for provider in self._providers:
+            if not self._is_local_layered(provider):
+                continue
+            callback = getattr(provider, "commit_session", None)
+            if callable(callback):
+                try:
+                    callback(messages, session_id=session_id)
+                except Exception:
+                    logger.debug("builtin memory boundary commit failed", exc_info=True)
+
+    def prepare_profile_sources(self) -> Optional[Dict[str, Any]]:
+        """Return the local layered provider's persisted L1/L2 batch for L3."""
+        for provider in self._providers:
+            if not self._is_local_layered(provider):
+                continue
+            callback = getattr(provider, "prepare_profile_sources", None)
+            if not callable(callback):
+                continue
+            try:
+                batch = callback()
+                return dict(batch) if isinstance(batch, dict) else None
+            except Exception:
+                logger.warning("builtin L3 source preparation failed", exc_info=True)
+                return None
+        return None
+
+    def acknowledge_profile_sources(
+        self,
+        batch: Dict[str, Any],
+        *,
+        changed: bool = False,
+        output_refs: Sequence[str] = (),
+    ) -> bool:
+        """Persist the built-in L3 source checkpoint after a handled batch."""
+        for provider in self._providers:
+            if not self._is_local_layered(provider):
+                continue
+            callback = getattr(provider, "acknowledge_profile_sources", None)
+            if not callable(callback):
+                continue
+            try:
+                callback(
+                    batch,
+                    changed=changed,
+                    output_refs=tuple(output_refs),
+                )
+                return True
+            except Exception:
+                logger.warning("builtin L3 source checkpoint failed", exc_info=True)
+                return False
+        return False
+
+    # -- Sync ----------------------------------------------------------------
+
+    def capture_l0_all(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        session_id: str = "",
+    ) -> None:
+        """Capture one committed transcript snapshot in each provider's L0."""
+        for provider in self._providers:
+            try:
+                provider.capture_l0_messages(messages, session_id=session_id)
+            except Exception as e:
+                logger.warning(
+                    "Memory provider '%s' L0 capture failed: %s",
+                    provider.name,
+                    e,
+                )
+
+    def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+        """Sync a completed turn to all providers."""
+        for provider in self._providers:
+            try:
+                provider.sync_turn(user_content, assistant_content, session_id=session_id)
+            except Exception as e:
+                logger.warning(
+                    "Memory provider '%s' sync_turn failed: %s",
+                    provider.name, e,
+                )
+
+    # -- Tools ---------------------------------------------------------------
+
+    def _tool_routes(self):
+        # Schemas may become available only after provider initialization.
+        routes = {}
+        for provider in self._providers:
+            try:
+                for schema in provider.get_tool_schemas():
+                    if schema.get("name"):
+                        routes.setdefault(schema["name"], (provider, schema))
+            except Exception as e:
+                logger.warning("Memory provider '%s' get_tool_schemas() failed: %s", provider.name, e)
+        return routes
+
+    def get_all_tool_schemas(self) -> List[Dict[str, Any]]:
+        """Collect currently available tool schemas in provider order."""
+        return [schema for _, schema in self._tool_routes().values()]
+
+    def get_all_tool_names(self) -> set:
+        return set(self._tool_routes())
+
+    def has_tool(self, tool_name: str) -> bool:
+        return tool_name in self._tool_routes()
+
+    def handle_tool_call(
+        self, tool_name: str, args: Dict[str, Any], **kwargs
+    ) -> str:
+        """Route a tool call to the correct provider.
+
+        Returns JSON string result. Raises ValueError if no provider
+        handles the tool.
+        """
+        route = self._tool_routes().get(tool_name)
+        if route is None:
+            return tool_error(f"No memory provider handles tool '{tool_name}'")
+        try:
+            return route[0].handle_tool_call(tool_name, args, **kwargs)
+        except Exception as e:
+            logger.error(
+                "Memory provider '%s' handle_tool_call(%s) failed: %s",
+                route[0].name, tool_name, e,
+            )
+            return tool_error(f"Memory tool '{tool_name}' failed: {e}")
+
+    # -- Lifecycle hooks -----------------------------------------------------
+
+    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
+        """Notify all providers of a new turn.
+
+        kwargs may include: remaining_tokens, model, platform, tool_count.
+        """
+        for provider in self._providers:
+            try:
+                provider.on_turn_start(turn_number, message, **kwargs)
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_turn_start failed: %s",
+                    provider.name, e,
+                )
+
+    def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        """Notify all providers of session end."""
+        for provider in self._providers:
+            try:
+                provider.on_session_end(messages)
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_session_end failed: %s",
+                    provider.name, e,
+                )
+
+    def on_session_switch(
+        self,
+        new_session_id: str,
+        *,
+        parent_session_id: str = "",
+        reset: bool = False,
+        **kwargs,
+    ) -> None:
+        """Notify all providers that the agent's session_id has rotated.
+
+        Fires on ``/resume``, ``/branch``, ``/reset``, ``/new``, and
+        context compression — any path that reassigns
+        ``AIAgent.session_id`` without tearing the provider down.
+
+        Providers keep running; they only need to refresh cached
+        per-session state so subsequent writes land in the correct
+        session's record. See ``MemoryProvider.on_session_switch`` for
+        the full contract.
+        """
+        if not new_session_id:
+            return
+        for provider in self._providers:
+            try:
+                provider.on_session_switch(
+                    new_session_id,
+                    parent_session_id=parent_session_id,
+                    reset=reset,
+                    **kwargs,
+                )
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_session_switch failed: %s",
+                    provider.name, e,
+                )
+
+    def on_pre_compress(self, messages: List[Dict[str, Any]]) -> str:
+        """Notify all providers before context compression.
+
+        Returns combined text from providers to include in the compression
+        summary prompt. Empty string if no provider contributes.
+        """
+        parts = []
+        for provider in self._providers:
+            try:
+                result = provider.on_pre_compress(messages)
+                if result and result.strip():
+                    parts.append(result)
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_pre_compress failed: %s",
+                    provider.name, e,
+                )
+        return "\n\n".join(parts)
+
+    def on_memory_write(
+        self,
+        action: str,
+        target: str,
+        content: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Notify external providers that expose explicit memory writes.
+
+        Skips the builtin provider itself (it's the source of the write).
+        """
+        for provider in self._providers:
+            if self._is_local_layered(provider):
+                continue
+            try:
+                provider.on_memory_write(
+                    action, target, content, metadata=dict(metadata or {})
+                )
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_memory_write failed: %s",
+                    provider.name, e,
+                )
+
+    def on_delegation(self, task: str, result: str, *,
+                      child_session_id: str = "", **kwargs) -> None:
+        """Notify all providers that a subagent completed."""
+        for provider in self._providers:
+            try:
+                provider.on_delegation(
+                    task, result, child_session_id=child_session_id, **kwargs
+                )
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_delegation failed: %s",
+                    provider.name, e,
+                )
+
+    def shutdown_all(self) -> None:
+        """Shut down all providers (reverse order for clean teardown)."""
+        for provider in reversed(self._providers):
+            try:
+                provider.shutdown()
+            except Exception as e:
+                logger.warning(
+                    "Memory provider '%s' shutdown failed: %s",
+                    provider.name, e,
+                )
+
+    def initialize_all(self, session_id: str, **kwargs) -> None:
+        """Initialize all providers.
+
+        Automatically injects ``hermes_home`` into *kwargs* so that every
+        provider can resolve profile-scoped storage paths without importing
+        ``get_hermes_home()`` themselves.
+        """
+        if "hermes_home" not in kwargs:
+            from kylinmemory.support.config import get_hermes_home
+            kwargs["hermes_home"] = str(get_hermes_home())
+        for provider in self._providers:
+            try:
+                provider.initialize(session_id=session_id, **kwargs)
+            except Exception as e:
+                logger.warning(
+                    "Memory provider '%s' initialize failed: %s",
+                    provider.name, e,
+                )

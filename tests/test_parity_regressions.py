@@ -7,10 +7,10 @@ import openai
 import pytest
 
 from kylinmemory import MemorySystem
-from kylinmemory.auxiliary_client import _get_cached_client, call_llm, _resolve_task_provider_model
-from kylinmemory.config import DEFAULT_CONFIG, get_env_value, merge_config, runtime_context
-from kylinmemory.plugin import LayeredMemoryProvider
-from kylinmemory.routing import resolve_runtime
+from kylinmemory.support.auxiliary_client import _get_cached_client, call_llm, _resolve_task_provider_model
+from kylinmemory.support.config import DEFAULT_CONFIG, get_env_value, merge_config, runtime_context
+from kylinmemory.integration.plugin import LayeredMemoryProvider
+from kylinmemory.support.auxiliary_client import resolve_runtime
 from test_plugin import fake_host
 from test_runtime import Model, config
 
@@ -141,7 +141,7 @@ def test_source_fallback_argument_mismatch_is_preserved():
 @pytest.mark.parametrize('mode', ['anthropic_messages'])
 def test_native_sdk_transports_preserve_structured_tools(tmp_path, monkeypatch, mode):
     import json
-    from kylinmemory.auxiliary_client import extract_tool_call_arguments
+    from kylinmemory.support.auxiliary_client import extract_tool_call_arguments
     requests, clients = [], []
     def handle(request):
         body = json.loads(request.content)
@@ -288,7 +288,7 @@ def test_directory_provider_reads_actual_source_live_runtime_without_model_kwarg
     'model: [broken\n',
 ])
 def test_config_normalization_matches_source_loader(tmp_path, monkeypatch, yaml_text):
-    from kylinmemory.config import load_config
+    from kylinmemory.support.config import load_config
     from kylinmemory._vendor.kylin_agent_runtime_cli import config as source
     from kylinmemory._vendor.kylin_agent_runtime_constants import set_hermes_home_override, reset_hermes_home_override
     monkeypatch.setenv('MEMORY_TEST_MODEL', 'expanded-model')
@@ -302,7 +302,7 @@ def test_config_normalization_matches_source_loader(tmp_path, monkeypatch, yaml_
 
 
 def test_interrupt_uses_source_thread_signal():
-    from kylinmemory.interrupt import set_interrupt, is_interrupted
+    from kylinmemory._vendor.tools.interrupt import set_interrupt, is_interrupted
     from kylinmemory._vendor.tools import interrupt as source
     set_interrupt(True)
     try:

@@ -2,7 +2,6 @@
 
 from .extractors import (
     OpenAICompatibleProfileExtractor,
-    OpenAIProfileExtractor,
     ProfileExtractor,
 )
 from .inspection import load_profile, show_profile_markdown
@@ -18,7 +17,6 @@ __all__ = [
     "InteractionMessage",
     "load_profile",
     "OpenAICompatibleProfileExtractor",
-    "OpenAIProfileExtractor",
     "ProfileExtractor",
     "ProfileService",
     "render_profile_prompt",

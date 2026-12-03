@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from kylinmemory.config import get_hermes_home
+from kylinmemory.support.config import get_hermes_home
 
 from .identity import pseudonymous_user_id
 from .models import UserProfile

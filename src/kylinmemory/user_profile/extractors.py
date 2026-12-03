@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from typing import Literal, Protocol, Sequence
 from urllib.parse import urlsplit
@@ -11,6 +12,8 @@ from urllib.parse import urlsplit
 from .models import ExtractionBatch, InteractionMessage, ProfileUpdate, UserProfile
 from .schema import ALLOWED_PATHS, schema_for_prompt
 
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CHUNK_CHARS = 48_000
 _MESSAGE_OVERHEAD_CHARS = 32
@@ -432,23 +435,33 @@ class OpenAICompatibleProfileExtractor:
 
     @classmethod
     def from_environment(cls) -> "OpenAICompatibleProfileExtractor":
-        api_key = _environment_value("KYLINMEMORY_PROFILE_LLM_API_KEY", "OPENAI_API_KEY")
+        api_key = os.environ.get("KYLINMEMORY_PROFILE_LLM_API_KEY")
         if not api_key:
-            raise RuntimeError(
-                "missing KYLINMEMORY_PROFILE_LLM_API_KEY (or legacy OPENAI_API_KEY)"
-            )
-        model = _environment_value("KYLINMEMORY_PROFILE_LLM_MODEL", "OPENAI_PROFILE_MODEL")
+            raise RuntimeError("missing KYLINMEMORY_PROFILE_LLM_API_KEY")
+        model = os.environ.get("KYLINMEMORY_PROFILE_LLM_MODEL")
         if not model:
-            raise RuntimeError(
-                "missing KYLINMEMORY_PROFILE_LLM_MODEL (or legacy OPENAI_PROFILE_MODEL)"
+            raise RuntimeError("missing KYLINMEMORY_PROFILE_LLM_MODEL")
+        base_url = os.environ.get("KYLINMEMORY_PROFILE_LLM_BASE_URL")
+        if (
+            "OPENAI_TRUST_ENV" in os.environ
+            and "KYLINMEMORY_PROFILE_LLM_TRUST_ENV" not in os.environ
+        ):
+            logger.warning(
+                "OPENAI_TRUST_ENV is no longer supported; set "
+                "KYLINMEMORY_PROFILE_LLM_TRUST_ENV instead"
             )
-        base_url = _environment_value("KYLINMEMORY_PROFILE_LLM_BASE_URL", "OPENAI_BASE_URL")
-        trust_env = _environment_boolean_alias(
-            "KYLINMEMORY_PROFILE_LLM_TRUST_ENV", "OPENAI_TRUST_ENV", default=True
-        )
+        if (
+            "OPENAI_PROXY_URL" in os.environ
+            and "KYLINMEMORY_PROFILE_LLM_PROXY_URL" not in os.environ
+        ):
+            logger.warning(
+                "OPENAI_PROXY_URL is no longer supported; set "
+                "KYLINMEMORY_PROFILE_LLM_PROXY_URL instead"
+            )
+        trust_env = _environment_boolean("KYLINMEMORY_PROFILE_LLM_TRUST_ENV", default=True)
         proxy_url = _configured_proxy() if trust_env else None
         api_mode = (
-            _environment_value("KYLINMEMORY_PROFILE_LLM_API_MODE", "OPENAI_API_MODE")
+            os.environ.get("KYLINMEMORY_PROFILE_LLM_API_MODE")
             or "chat_completions"
         ).strip().lower()
         if api_mode not in {"auto", "responses", "chat_completions"}:
@@ -574,7 +587,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_chat_precheck(
         self, payload: str, instructions: str
     ) -> object | None:
-        from kylinmemory.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -615,7 +628,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_responses_precheck(
         self, user_id: str, payload: str, instructions: str
     ) -> object | None:
-        from kylinmemory.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -742,7 +755,7 @@ class OpenAICompatibleProfileExtractor:
         payload: dict[str, object],
         instructions: str,
     ) -> ExtractionBatch | None:
-        from kylinmemory.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -789,7 +802,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_chat_completions(
         self, payload: dict[str, object], instructions: str
     ) -> ExtractionBatch:
-        from kylinmemory.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -1201,20 +1214,9 @@ def _environment_integer(name: str, *, default: int) -> int:
     return parsed
 
 
-def _environment_value(primary: str, legacy: str) -> str | None:
-    return os.environ.get(primary) or os.environ.get(legacy)
-
-
-def _environment_boolean_alias(primary: str, legacy: str, *, default: bool) -> bool:
-    if primary in os.environ:
-        return _environment_boolean(primary, default=default)
-    return _environment_boolean(legacy, default=default)
-
-
 def _configured_proxy() -> str | None:
     for name in (
         "KYLINMEMORY_PROFILE_LLM_PROXY_URL",
-        "OPENAI_PROXY_URL",
         "HTTPS_PROXY",
         "https_proxy",
         "HTTP_PROXY",
@@ -1236,5 +1238,3 @@ def _is_unsupported_endpoint(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in {404, 405}
 
 
-# Backward-compatible public name used by the first prototype revision.
-OpenAIProfileExtractor = OpenAICompatibleProfileExtractor

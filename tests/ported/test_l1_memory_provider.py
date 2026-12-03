@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
-from kylinmemory.l1_memory_provider import AtomMemoryProvider
-from kylinmemory.memory_pipeline import MemoryPipelineManager
+from kylinmemory.pipeline.l1_memory_provider import AtomMemoryProvider
+from kylinmemory.pipeline.memory_pipeline import MemoryPipelineManager
 
 
 class _Extractor:

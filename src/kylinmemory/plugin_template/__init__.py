@@ -1,5 +1,5 @@
 """Discoverable Hermes MemoryProvider registration."""
-from kylinmemory.plugin import LayeredMemoryProvider
+from kylinmemory.integration.plugin import LayeredMemoryProvider
 
 
 def register(ctx):

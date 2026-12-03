@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from kylinmemory.l1_memory_provider import AtomMemoryProvider
-from kylinmemory.l0_recorder import L0Recorder
-from kylinmemory.memory_pipeline import MemoryPipelineManager
-from kylinmemory.state import MemoryDB, SessionDB
+from kylinmemory.pipeline.l1_memory_provider import AtomMemoryProvider
+from kylinmemory.ingestion.l0_recorder import L0Recorder
+from kylinmemory.pipeline.memory_pipeline import MemoryPipelineManager
+from kylinmemory.ingestion.state import MemoryDB, SessionDB
 
 
 def test_l0_capture_is_incremental_sanitized_sqlite_without_fts_or_vectors(tmp_path):

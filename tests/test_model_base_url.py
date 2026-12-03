@@ -2,9 +2,9 @@ import httpx
 import openai
 import pytest
 
-from kylinmemory.auxiliary_client import call_llm, resolve_runtime
-from kylinmemory.config import DEFAULT_CONFIG, merge_config, runtime_context
-from kylinmemory.vendor_bridge import RuntimeRouter
+from kylinmemory.support.auxiliary_client import call_llm, resolve_runtime
+from kylinmemory.support.config import DEFAULT_CONFIG, merge_config, runtime_context
+from kylinmemory.support.vendor_bridge import RuntimeRouter
 
 
 @pytest.mark.parametrize(('base', 'expected'), [

@@ -9,11 +9,11 @@ import time
 from types import SimpleNamespace
 from typing import Callable
 
-from .config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
-from .memory_manager import MemoryManager, build_memory_context_block
-from .l1_memory_provider import create_atom_memory_provider
-from .state import MemoryDB, SessionDB
-from .user_profile_runtime import initialize_user_profile, commit_user_profile_session, build_user_profile_prompt
+from kylinmemory.support.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
+from kylinmemory.integration.memory_manager import MemoryManager, build_memory_context_block
+from kylinmemory.pipeline.l1_memory_provider import create_atom_memory_provider
+from kylinmemory.ingestion.state import MemoryDB, SessionDB
+from kylinmemory.user_profile.runtime import initialize_user_profile, commit_user_profile_session, build_user_profile_prompt
 
 
 def scoped(method):
@@ -39,13 +39,14 @@ class MemorySystem:
                  session_id: str = 'default', user_id: str | None = None,
                  platform: str = 'cli', team_id: str = 'hermes', agent_id: str = 'default',
                  task_id: str = '', client=None, main_runtime: Callable[[], dict] | dict | None = None,
-                 session_db=None):
+                 session_db=None, agent_context: str = 'primary'):
         self.home = Path(home or get_hermes_home()).expanduser().resolve()
         self.home.mkdir(parents=True, exist_ok=True)
         self.config = normalize_config(config or {}, base=load_config(self.home / 'config.yaml'))
         self.session_id = session_id
         self.user_id, self.platform = user_id, platform
         self.team_id, self.agent_id, self.task_id = team_id, agent_id, task_id
+        self._report_only = agent_context == 'report_only'
         self._runtime_source, self._client = main_runtime, client
         self._lock = threading.RLock()
         self._closed = False
@@ -53,8 +54,10 @@ class MemorySystem:
         self._owned_clients = []
         self._client_cache = {}
         self._client_cache_lock = threading.RLock()
-        from .vendor_bridge import RuntimeRouter
-        self._router = RuntimeRouter()
+        self._router = None
+        if not self._report_only:
+            from kylinmemory.support.vendor_bridge import RuntimeRouter
+            self._router = RuntimeRouter()
         with runtime_context(self.home, self.config):
             self.session_db = session_db if session_db is not None else SessionDB(self.home / 'state.db')
             self.memory_db = MemoryDB(self.home / 'l0_memory.db')
@@ -72,12 +75,14 @@ class MemorySystem:
             if self.provider:
                 self.manager.add_provider(self.provider)
                 self.manager.initialize_all(session_id, hermes_home=str(self.home), agent_workspace=team_id,
-                                            agent_identity=agent_id, task_id=task_id, platform=platform)
-            self._refresh_profile_client()
+                                            agent_identity=agent_id, task_id=task_id, platform=platform,
+                                            agent_context=agent_context)
+            if not self._report_only:
+                self._refresh_profile_client()
             self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
 
     def current_runtime(self):
-        from .auxiliary_client import resolve_runtime
+        from kylinmemory.support.auxiliary_client import resolve_runtime
         source = self._runtime_source() if callable(self._runtime_source) else self._runtime_source
         with runtime_context(self.home, self.config):
             values = resolve_runtime(source)
@@ -89,9 +94,9 @@ class MemorySystem:
         return values
 
     def _refresh_profile_client(self):
-        if not self.config['user_profile'].get('enabled', True):
+        if self._report_only or not self.config['user_profile'].get('enabled', True):
             return
-        from .auxiliary_client import _get_cached_client
+        from kylinmemory.support.auxiliary_client import _get_cached_client
         values = self.current_runtime()
         model = str(values.get('model') or '')
         mode = values.get('api_mode') or 'chat_completions'
@@ -144,6 +149,16 @@ class MemorySystem:
             if item.get('role') not in {'user', 'assistant', 'tool', 'system'}:
                 raise ValueError('Every message needs a valid role')
             record = {key: value for key, value in item.items() if key in allowed}
+            if (record['role'] == 'tool' and self.provider
+                    and self.provider._pipeline.prompt_mode == 'code'):
+                trace = {key: item[key] for key in ('command', 'path', 'exit_code', 'status')
+                         if type(item.get(key)) in (str, int)}
+                if trace:
+                    from kylinmemory.ingestion.l0_recorder import _content_text
+
+                    payload = record.get('content')
+                    record['content'] = ({**payload, **trace} if isinstance(payload, dict)
+                                         else {'output': _content_text(payload), **trace})
             if record.get('timestamp') is None:
                 record['timestamp'] = self._next_timestamp(floor)
             floor = max(floor, int(record['timestamp'] * 1000))
@@ -162,19 +177,24 @@ class MemorySystem:
         return {'session_id': self.session_id, 'message_ids': ids}
 
     @scoped
-    def context(self, query: str):
+    def context(self, query: str, *, multi_hop: bool = False):
         """Return distinct static context and request-only informational recall."""
         static = '\n\n'.join(filter(None, [build_user_profile_prompt(self.agent), self.manager.build_system_prompt()]))
-        recall = self.manager.prefetch_all(query, session_id=self.session_id)
+        if multi_hop and self.provider:
+            recall = self.provider.prefetch(query, session_id=self.session_id, multi_hop=True)
+        else:
+            recall = self.manager.prefetch_all(query, session_id=self.session_id)
         return {'system': static, 'recall': recall,
                 'request_context': build_memory_context_block(recall, authority='informational') if recall else ''}
 
     @scoped
-    def recall(self, query: str, *, limit: int = 5):
+    def recall(self, query: str, *, limit: int | None = None, as_of: str | None = None, include_superseded: bool = False, multi_hop: bool = False):
         if not self.provider:
             return []
         return [atom.as_dict() for atom in self.provider._pipeline.recall(query, team_id=self.team_id,
-                agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id, limit=limit)]
+                agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id,
+                session_id=None, limit=limit, as_of=as_of, include_superseded=include_superseded, multi_hop=multi_hop,
+                exact_scope=True)]
 
     @scoped
     def scenes(self):
@@ -187,6 +207,31 @@ class MemorySystem:
         if not self.provider:
             raise RuntimeError('Local memory is disabled')
         return self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).read(filename)
+
+    def _skill_scene(self, filename):
+        if not self.provider or self.provider._pipeline.prompt_mode != 'code':
+            raise ValueError('Skill export requires code mode')
+        return self.provider._pipeline.scoped_scene_sources(
+            filename, team_id=self.team_id, agent_id=self.agent_id,
+            user_id=self.provider.user_key, task_id=self.task_id,
+        )
+
+    @scoped
+    def skill_candidate(self, filename: str, atom_id: str):
+        """Preview the exact work method and version a user can confirm."""
+        from kylinmemory.pipeline.skill_export import candidate
+
+        content, atoms = self._skill_scene(filename)
+        _, preview = candidate(self.memory_db, filename, content, atoms, atom_id)
+        return preview
+
+    @scoped
+    def export_skill(self, filename: str, atom_id: str, confirmations: list[dict]):
+        """Export a versioned work method; never execute or register its steps."""
+        from kylinmemory.pipeline.skill_export import export_skill
+
+        content, atoms = self._skill_scene(filename)
+        return export_skill(self.memory_db, filename, content, atoms, atom_id, confirmations)
 
     @scoped
     def commit(self):
@@ -208,6 +253,70 @@ class MemorySystem:
             return first
         return pipeline.run_l2(self.provider._scheduler_key(self.session_id), source='manual',
             session_id=self.session_id, team_id=self.team_id, agent_id=self.agent_id, user_id=self.provider.user_key)
+
+    @scoped
+    def sleep_consolidate(self, *, retention_days: int = 30):
+        """Report offline maintenance candidates without deleting records."""
+        from datetime import datetime, timedelta, timezone
+        import re
+
+        if type(retention_days) is not int or not 0 <= retention_days <= 36500:
+            raise ValueError('retention_days must be an integer between 0 and 36500')
+        if not self.provider:
+            return {'skipped': True, 'reason': 'memory_disabled'}
+        pipeline = self.provider._pipeline
+        scope = dict(team_id=self.team_id, agent_id=self.agent_id,
+                     user_id=self.provider.user_key, task_id=self.task_id)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+        with pipeline.atoms._lock:
+            expired = pipeline.atoms._conn.execute(
+                'SELECT COUNT(*) FROM l1_records WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? '
+                'AND is_ephemeral=1 AND julianday(valid_until)<julianday(?)', (*scope.values(), cutoff),
+            ).fetchone()[0]
+        texts = []
+        for entry in self.scenes():
+            try:
+                texts.append(pipeline.read_scoped_scene(entry['filename'], **scope))
+            except (ValueError, OSError):
+                continue
+        pending = 0
+        for text in texts:
+            sections = re.split(r'^#{1,2}[ \t]+([^\n]+)\n', text, flags=re.M)
+            for heading, content in zip(sections[1::2], sections[2::2]):
+                if heading.strip() not in {'待确认', '矛盾点', '待确认/矛盾点', '待确认问题'}:
+                    continue
+                lines = (line.strip().lstrip('-*+').strip().rstrip('。.').casefold()
+                         for line in content.splitlines())
+                if any(line not in {'', '无', '暂无', 'none', 'n/a'} for line in lines):
+                    pending += 1
+                    break
+        profile = self.agent._user_profile_runtime
+        health = {'status': 'disabled'}
+        if profile is not None:
+            from kylinmemory.user_profile.storage import ProfileNotFoundError, ProfileDecryptionError
+            try:
+                entries = profile.service.store.load(profile.user_id).entries
+            except ProfileNotFoundError:
+                health = {'status': 'missing'}
+            except ProfileDecryptionError:
+                health = {'status': 'unreadable'}
+            else:
+                active = [entry for entry in entries.values() if not entry.archived]
+                supported = sum(any(ev.quote in text for ev in entry.evidence for text in texts) for entry in active)
+                health = {'status': 'ok' if supported == len(active) else 'review',
+                          'active_entries': len(active), 'scene_supported': supported}
+        return {'report_only': True, 'expired_ephemeral_candidates': expired,
+                'pending_user_confirmation': pending, 'profile': health,
+                'duplicates': pipeline.atoms.duplicate_candidates(**scope)}
+
+    @scoped
+    def call_memory_tool(self, name: str, arguments: dict):
+        """Invoke a public read tool; the standalone API grants no management authority."""
+        from kylinmemory.support.memory_tools import response, schemas
+
+        if not self.provider or name not in {tool['name'] for tool in schemas()}:
+            return response(error='tool_not_enabled')
+        return self.provider.handle_tool_call(name, arguments)
 
     @scoped
     def switch_session(self, session_id: str, *, reset: bool = False):
@@ -236,8 +345,9 @@ class MemorySystem:
             if self._closed:
                 return
             try:
-                self.commit()
-                self.manager.on_session_end(self.session_db.get_messages(self.session_id))
+                if not self._report_only:
+                    self.commit()
+                    self.manager.on_session_end(self.session_db.get_messages(self.session_id))
             finally:
                 self.manager.shutdown_all()
                 self.memory_db.close()
@@ -248,7 +358,8 @@ class MemorySystem:
                     if callable(close):
                         close()
                 self._client_cache.clear()
-                self._router.close()
+                if self._router is not None:
+                    self._router.close()
                 self._closed = True
 
     def __enter__(self):
