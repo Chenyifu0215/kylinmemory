@@ -455,7 +455,7 @@ def test_l2_merge_tool_call_must_delete_every_target(tmp_path):
 
     with patch("kylinmemory.support.auxiliary_client.call_llm", return_value=response):
         with pytest.raises(ValueError, match="must delete every target"):
-            OpenAICompatibleSceneConsolidator()(
+            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
                 [atom], store=store, scene_name="理科学习",
             )
 
@@ -495,7 +495,7 @@ def test_l2_tool_call_rejects_noncanonical_scene_body(tmp_path, body):
 
     with patch("kylinmemory.support.auxiliary_client.call_llm", return_value=response):
         with pytest.raises(ValueError, match="no usable scene markdown"):
-            OpenAICompatibleSceneConsolidator()(
+            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
                 [_atom("a1", "用户喜欢数学。")],
                 store=store,
                 scene_name="学习偏好",
@@ -515,7 +515,7 @@ def test_l2_consolidator_rejects_text_json_without_tool_call(tmp_path):
 
     with patch("kylinmemory.support.auxiliary_client.call_llm", return_value=response):
         with pytest.raises(ValueError, match="no valid l2_scene_transaction tool call"):
-            OpenAICompatibleSceneConsolidator()(
+            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
                 [_atom("a1", "用户喜欢数学。")],
                 store=store,
                 scene_name="学习偏好",

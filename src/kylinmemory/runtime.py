@@ -12,7 +12,8 @@ from typing import Callable
 from kylinmemory.support.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
 from kylinmemory.integration.memory_manager import MemoryManager, build_memory_context_block
 from kylinmemory.pipeline.l1_memory_provider import create_atom_memory_provider
-from kylinmemory.ingestion.state import MemoryDB, SessionDB
+from kylinmemory.ingestion.l0_store import MemoryDB
+from kylinmemory.ingestion.state import SessionDB
 from kylinmemory.user_profile.runtime import initialize_user_profile, commit_user_profile_session, build_user_profile_prompt
 
 
@@ -51,6 +52,7 @@ class MemorySystem:
         self._lock = threading.RLock()
         self._closed = False
         self._owns_session_db = session_db is None
+        self._replay_l0: set[str] = set()
         self._owned_clients = []
         self._client_cache = {}
         self._client_cache_lock = threading.RLock()
@@ -108,8 +110,16 @@ class MemorySystem:
         self.agent.client, self.agent.model, self.agent.api_mode = client, model, mode
 
     def _timestamp_floor(self):
-        previous = self.session_db.get_messages(self.session_id)
-        floor = max((int(row['timestamp'] * 1000) for row in previous), default=0)
+        get_max = getattr(self.session_db, 'get_max_message_timestamp', None)
+        latest = get_max(self.session_id) if callable(get_max) else NotImplemented
+        if latest is None:
+            floor = 0
+        elif isinstance(latest, (float, int)):
+            floor = int(latest * 1000)
+        else:
+            # External session stores may only expose the original transcript API.
+            previous = self.session_db.get_messages(self.session_id)
+            floor = max((int(row['timestamp'] * 1000) for row in previous), default=0)
         if self.provider and self.provider._l0_recorder:
             floor = max(floor, self.provider._l0_recorder.plugin_start_ms)
         return floor
@@ -124,11 +134,24 @@ class MemorySystem:
         """Commit one completed turn, then capture L0 and notify L1 scheduling."""
         if timestamp is None:
             timestamp = self._next_timestamp(self._timestamp_floor())
-        ids = [self.session_db.append_message(self.session_id, 'user', user, timestamp=timestamp)]
-        if assistant:
-            ids.append(self.session_db.append_message(self.session_id, 'assistant', assistant, timestamp=timestamp))
-        snapshot = self.session_db.get_messages(self.session_id)
-        self.manager.capture_l0_all(snapshot, session_id=self.session_id)
+        # A partial append or failed capture must be replayed before a newer
+        # timestamp can move the durable L0 cursor past the missed messages.
+        sid = self.session_id
+        replay = sid in self._replay_l0 or timestamp <= 0 or math.isnan(timestamp)
+        self._replay_l0.add(sid)
+        messages = []
+        for role, content in (('user', user), ('assistant', assistant)):
+            if role == 'assistant' and not content:
+                continue
+            message_id = self.session_db.append_message(sid, role, content, timestamp=timestamp)
+            messages.append(dict(id=message_id, session_id=sid, role=role, content=content, timestamp=timestamp))
+        ids = [message['id'] for message in messages]
+        # Only the built-in provider accepts incremental turns. Preserve the
+        # snapshot contract for externally registered providers.
+        if replay or any(p is not self.provider for p in self.manager.providers):
+            messages = self.session_db.get_messages(sid)
+        if self.manager.capture_l0_all(messages, session_id=sid):
+            self._replay_l0.discard(sid)
         self.manager.sync_all(user, assistant, session_id=self.session_id)
         return {'session_id': self.session_id, 'message_ids': ids}
 
@@ -163,13 +186,16 @@ class MemorySystem:
                 record['timestamp'] = self._next_timestamp(floor)
             floor = max(floor, int(record['timestamp'] * 1000))
             records.append(record)
+        self._replay_l0.add(self.session_id)
         ids = [self.session_db.append_message(self.session_id, **record) for record in records]
         recorder = self.provider._l0_recorder if self.provider else None
         old_start = recorder.plugin_start_ms if recorder else None
         try:
             if backfill and recorder:
                 recorder.plugin_start_ms = 0
-            self.manager.capture_l0_all(self.session_db.get_messages(self.session_id), session_id=self.session_id)
+            snapshot = self.session_db.get_messages(self.session_id)
+            if self.manager.capture_l0_all(snapshot, session_id=self.session_id):
+                self._replay_l0.discard(self.session_id)
             self.manager.sync_all('', '', session_id=self.session_id)
         finally:
             if recorder:
@@ -268,11 +294,7 @@ class MemorySystem:
         scope = dict(team_id=self.team_id, agent_id=self.agent_id,
                      user_id=self.provider.user_key, task_id=self.task_id)
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
-        with pipeline.atoms._lock:
-            expired = pipeline.atoms._conn.execute(
-                'SELECT COUNT(*) FROM l1_records WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? '
-                'AND is_ephemeral=1 AND julianday(valid_until)<julianday(?)', (*scope.values(), cutoff),
-            ).fetchone()[0]
+        expired = pipeline.atoms.count_expired_ephemeral(**scope, cutoff_iso=cutoff)
         texts = []
         for entry in self.scenes():
             try:
@@ -336,8 +358,9 @@ class MemorySystem:
         result = {'home': str(self.home), 'session_id': self.session_id, 'l0': 0, 'l1': 0, 'l2': len(self.scenes()), 'profile_enabled': self.agent._user_profile_runtime is not None}
         if self.provider:
             p = self.provider
-            result['l0'] = self.memory_db._conn.execute('SELECT COUNT(*) FROM l0_conversations WHERE team_id=? AND agent_id=? AND user_id=?', (self.team_id, self.agent_id, p.user_key)).fetchone()[0]
-            result['l1'] = p._pipeline.atoms._conn.execute('SELECT COUNT(*) FROM l1_records WHERE team_id=? AND agent_id=? AND user_id=?', (self.team_id, self.agent_id, p.user_key)).fetchone()[0]
+            scope = dict(team_id=self.team_id, agent_id=self.agent_id, user_id=p.user_key)
+            result['l0'] = self.memory_db.count_l0_conversations(**scope)
+            result['l1'] = p._pipeline.atoms.count_atoms(**scope)
         return result
 
     def close(self):
@@ -350,6 +373,13 @@ class MemorySystem:
                     self.manager.on_session_end(self.session_db.get_messages(self.session_id))
             finally:
                 self.manager.shutdown_all()
+                profile = self.agent._user_profile_runtime
+                if profile is not None:
+                    from kylinmemory.user_profile.storage import FileKeyProvider
+                    service = getattr(profile, 'service', None)
+                    provider = getattr(getattr(service, 'store', None), 'key_provider', None)
+                    if isinstance(provider, FileKeyProvider):
+                        provider.clear_cache()
                 self.memory_db.close()
                 if self._owns_session_db:
                     self.session_db.close()

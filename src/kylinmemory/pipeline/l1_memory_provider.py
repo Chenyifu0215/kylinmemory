@@ -142,10 +142,12 @@ class AtomMemoryProvider(MemoryProvider):
                 session_id=session_id,
                 mode=mode,
                 previous_scene_name=str(
-                    getattr(self._extractor, "previous_scene_name", "") or ""
+                    "" if session_id else getattr(self._extractor, "previous_scene_name", "") or ""
                 ),
             )
-        except TypeError:
+        except TypeError as exc:
+            if "unexpected keyword argument 'previous_scene_name'" not in str(exc):
+                raise
             # Preserve the original minimal extractor protocol for third-party
             # adapters which do not support scene continuity yet.
             result = self._extractor.extract(
@@ -596,8 +598,8 @@ class AtomMemoryProvider(MemoryProvider):
                 )
             self._committed.add(session_id)
             return {"status": "success", **result}
-        except Exception:
-            logger.warning("Atom extraction failed; keeping L0 intact", exc_info=True)
+        except Exception as exc:
+            logger.warning("Atom extraction failed; keeping L0 intact (%s)", type(exc).__name__)
             return {
                 "status": "failed",
                 "success": False,
@@ -704,6 +706,7 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         max_input_chars=int(cfg.get("max_input_chars", 24000)),
         max_memories=min(12, int(cfg.get("max_memories_per_job", 20))),
         max_attempts=int(cfg.get("empty_result_max_attempts", 2)),
+        retry_base_delay_seconds=float(cfg.get("extraction_retry_base_delay_seconds", 0.5)),
         precheck_enabled=bool(cfg.get("precheck_enabled", False)),
     )
     # L2 uses the same auxiliary route and the Scene Consolidation prompt from
@@ -715,6 +718,8 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
             from kylinmemory.pipeline.l2_extraction import OpenAICompatibleSceneConsolidator
 
             pipeline.consolidator = OpenAICompatibleSceneConsolidator(
+                max_attempts=int(scenario_cfg.get("max_attempts", 2)),
+                retry_base_delay_seconds=float(scenario_cfg.get("retry_base_delay_seconds", 0.5)),
                 provider=aux.get("provider") or None,
                 model=aux.get("model") or None,
                 base_url=aux.get("base_url") or None,

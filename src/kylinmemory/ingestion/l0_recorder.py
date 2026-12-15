@@ -177,7 +177,7 @@ class L0Recorder:
         )
         self._owns_database = database is None
         if database is None:
-            from kylinmemory.ingestion.state import MemoryDB
+            from kylinmemory.ingestion.l0_store import MemoryDB
 
             database = MemoryDB(self.root / "l0_memory.db")
         self.database = database

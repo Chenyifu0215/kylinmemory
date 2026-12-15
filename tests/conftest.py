@@ -5,8 +5,6 @@ import pytest
 # Strict xfail preserves that fact without silently changing source behavior.
 UPSTREAM_FAILURES = {
     'test_extractor_retries_empty_result_and_requires_user_evidence': '47b7bdf stops after a valid empty extraction',
-    'test_l1_extractor_rejects_text_json_without_tool_call': '47b7bdf catches extraction errors and returns an empty batch',
-    'test_l1_extractor_rejects_tool_arguments_without_scenes_array': '47b7bdf catches extraction errors and returns an empty batch',
 }
 
 

@@ -1,0 +1,318 @@
+"""SQLite L0 evidence, capture checkpoints and scoped queries for L1."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Tuple
+
+from kylinmemory.support.config import get_hermes_home
+from .state import SessionDB
+
+DEFAULT_MEMORY_DB_PATH = get_hermes_home() / "l0_memory.db"
+
+L0_MEMORY_SQL = """
+CREATE TABLE IF NOT EXISTS l0_conversations (
+    record_id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL,
+    session_key TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT 'default',
+    team_id TEXT NOT NULL DEFAULT 'default',
+    task_id TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT 'default',
+    agent_id TEXT NOT NULL DEFAULT 'default',
+    role TEXT NOT NULL DEFAULT '',
+    message_text TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS l0_capture_checkpoints (
+    session_key TEXT PRIMARY KEY,
+    last_captured_timestamp INTEGER NOT NULL DEFAULT 0,
+    last_recorded_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_l0_session_recorded
+    ON l0_conversations(session_key, recorded_at_ms, timestamp, message_id);
+CREATE INDEX IF NOT EXISTS idx_l0_session_id
+    ON l0_conversations(session_id);
+CREATE INDEX IF NOT EXISTS idx_l0_task
+    ON l0_conversations(task_id);
+CREATE INDEX IF NOT EXISTS idx_l0_team_agent
+    ON l0_conversations(team_id, agent_id);
+CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session
+    ON l0_conversations(user_id, agent_id, session_id);
+"""
+
+
+class MemoryDB(SessionDB):
+    """Plain-SQLite L0 message store used as L1 extraction evidence.
+
+    This class reuses :class:`SessionDB`'s connection, locking, and transaction
+    helpers, but initializes only the current L0 message/cursor schema.
+    """
+
+    _RECORD_SESSION_INIT_ERROR = False
+
+    def _init_schema(self):
+        self._conn.executescript(L0_MEMORY_SQL)
+        self._conn.commit()
+
+    def __init__(self, db_path: Path = None):
+        super().__init__(db_path=db_path or DEFAULT_MEMORY_DB_PATH)
+
+    def count_l0_conversations(self, *, team_id: str, agent_id: str, user_id: str) -> int:
+        """Count captured messages across all sessions in this scope."""
+        with self._lock:
+            if self._conn is None:
+                return 0
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM l0_conversations WHERE team_id=? AND agent_id=? AND user_id=?",
+                (team_id, agent_id, user_id),
+            ).fetchone()[0]
+
+    def capture_l0_records(
+        self,
+        session_key: str,
+        records: List[Dict[str, Any]],
+        *,
+        initial_cursor: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Atomically persist incremental L0 messages and advance its cursor."""
+
+        key = str(session_key or "default")
+
+        def _do(conn):
+            checkpoint = conn.execute(
+                "SELECT last_captured_timestamp, last_recorded_at_ms "
+                "FROM l0_capture_checkpoints WHERE session_key = ?",
+                (key,),
+            ).fetchone()
+            cursor = (
+                int(checkpoint["last_captured_timestamp"] or 0)
+                if checkpoint is not None
+                else int(initial_cursor or 0)
+            )
+            eligible = [
+                dict(record)
+                for record in records
+                if int(record.get("timestamp") or 0) > cursor
+            ]
+            if not eligible:
+                return [], cursor
+
+            previous_recorded_at_ms = (
+                int(checkpoint["last_recorded_at_ms"] or 0)
+                if checkpoint is not None
+                else 0
+            )
+            recorded_at_ms = max(
+                int(time.time() * 1000), previous_recorded_at_ms + 1
+            )
+            recorded_at = datetime.fromtimestamp(
+                recorded_at_ms / 1000, tz=timezone.utc
+            ).isoformat().replace("+00:00", "Z")
+
+            stored: List[Dict[str, Any]] = []
+            for record in eligible:
+                conn.execute(
+                    """INSERT INTO l0_conversations (
+                           record_id, message_id, session_key, session_id,
+                           team_id, task_id, user_id, agent_id, role,
+                           message_text, recorded_at, recorded_at_ms, timestamp
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(record_id) DO UPDATE SET
+                           message_text = excluded.message_text,
+                           recorded_at = excluded.recorded_at,
+                           recorded_at_ms = excluded.recorded_at_ms,
+                           timestamp = excluded.timestamp,
+                           team_id = excluded.team_id,
+                           task_id = excluded.task_id,
+                           user_id = excluded.user_id,
+                           agent_id = excluded.agent_id""",
+                    (
+                        str(record["record_id"]),
+                        int(record["id"]),
+                        key,
+                        str(record.get("session_id") or "default"),
+                        str(record.get("team_id") or "default"),
+                        str(record.get("task_id") or ""),
+                        str(record.get("user_id") or "default"),
+                        str(record.get("agent_id") or "default"),
+                        str(record.get("role") or ""),
+                        str(record.get("content") or ""),
+                        recorded_at,
+                        recorded_at_ms,
+                        int(record.get("timestamp") or 0),
+                    ),
+                )
+                stored.append(
+                    {
+                        **record,
+                        "recorded_at": recorded_at,
+                        "recorded_at_ms": recorded_at_ms,
+                    }
+                )
+
+            newest = max(int(record["timestamp"]) for record in eligible)
+            conn.execute(
+                """INSERT INTO l0_capture_checkpoints (
+                       session_key, last_captured_timestamp, last_recorded_at_ms
+                   ) VALUES (?, ?, ?)
+                   ON CONFLICT(session_key) DO UPDATE SET
+                       last_captured_timestamp = excluded.last_captured_timestamp,
+                       last_recorded_at_ms = excluded.last_recorded_at_ms""",
+                (key, newest, recorded_at_ms),
+            )
+            return stored, newest
+
+        return self._execute_write(_do)
+
+    def read_user_evidence(self, atom, *, limit: int = 50) -> list[dict]:
+        ids = sorted(set(atom.source_message_ids))[:limit]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT message_id AS id, role, message_text AS content, timestamp,
+                           session_id, team_id, task_id, user_id, agent_id
+                    FROM l0_conversations WHERE session_key=? AND session_id=?
+                    AND team_id=? AND task_id=? AND user_id=? AND agent_id=?
+                    AND role='user' AND message_id IN ({placeholders})
+                    ORDER BY timestamp,message_id""",
+                (atom.sessionKey, atom.sessionId, atom.teamId, atom.taskId, atom.userId, atom.agentId, *ids),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def read_skill_confirmations(self, atom, refs: list[dict]) -> list[dict]:
+        """Resolve explicit confirmation references only inside the Atom's scope."""
+        pairs = set()
+        for ref in refs:
+            if (not isinstance(ref, dict) or not isinstance(ref.get('session_id'), str)
+                    or not ref['session_id'] or type(ref.get('message_id')) is not int
+                    or not 0 < ref['message_id'] < 2**63):
+                raise ValueError('Each confirmation needs a session_id and a positive message_id')
+            pairs.add((ref['session_id'], ref['message_id']))
+        values = sorted(pairs)
+        placeholders = ','.join('(?,?)' for _ in values)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""WITH refs(sid, mid) AS (VALUES {placeholders})
+                    SELECT l.message_id AS id, l.session_id, l.message_text AS content
+                    FROM refs JOIN l0_conversations l ON l.session_id=refs.sid AND l.message_id=refs.mid
+                    WHERE l.team_id=? AND l.user_id=? AND l.agent_id=? AND l.task_id=? AND l.role='user'
+                    ORDER BY l.timestamp,l.session_id,l.message_id""",
+                (*[value for pair in values for value in pair], atom.teamId, atom.userId, atom.agentId, atom.taskId),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def query_l0_for_l1(
+        self,
+        session_key: str,
+        *,
+        after_recorded_at_ms: int = 0,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Return the oldest L0 user turns strictly after the L1 cursor.
+
+        ``limit`` counts user messages rather than raw SQLite rows.  Assistant
+        messages remain available as conversational context, while tool rows
+        (including rows left by an older database) never enter L1 extraction.
+        Rows following the final selected user are included until the next
+        user message so callers receive a complete conversational boundary.
+        """
+
+        with self._lock:
+            rows = self._conn.execute(
+                """WITH eligible AS (
+                       SELECT record_id, message_id, session_key, session_id,
+                              team_id, task_id, user_id, agent_id, role,
+                              message_text, recorded_at, recorded_at_ms,
+                              timestamp
+                       FROM l0_conversations
+                       WHERE session_key = ?
+                         AND recorded_at_ms > ?
+                         AND role IN ('user', 'assistant')
+                   ), cutoff AS (
+                       SELECT recorded_at_ms
+                       FROM eligible
+                       WHERE role = 'user'
+                       ORDER BY recorded_at_ms ASC,
+                                timestamp ASC,
+                                message_id ASC
+                       LIMIT 1 OFFSET ?
+                   )
+                   SELECT record_id, message_id, session_key, session_id,
+                          team_id, task_id, user_id, agent_id, role,
+                          message_text, recorded_at, recorded_at_ms, timestamp
+                   FROM eligible
+                   WHERE NOT EXISTS (SELECT 1 FROM cutoff)
+                      OR recorded_at_ms <= (SELECT recorded_at_ms FROM cutoff)
+                   ORDER BY recorded_at_ms ASC, timestamp ASC, message_id ASC""",
+                (
+                    str(session_key),
+                    int(after_recorded_at_ms or 0),
+                    max(0, int(limit) - 1),
+                ),
+            ).fetchall()
+        return [
+            {
+                "record_id": str(row["record_id"]),
+                "id": int(row["message_id"]),
+                "role": str(row["role"]),
+                "content": str(row["message_text"]),
+                "timestamp": int(row["timestamp"] or 0),
+                "recorded_at": str(row["recorded_at"]),
+                "recorded_at_ms": int(row["recorded_at_ms"]),
+                "session_key": str(row["session_key"]),
+                "session_id": str(row["session_id"]),
+                "team_id": str(row["team_id"]),
+                "task_id": str(row["task_id"]),
+                "user_id": str(row["user_id"]),
+                "agent_id": str(row["agent_id"]),
+            }
+            for row in rows
+        ]
+
+    def query_l0_grouped_by_session_id(
+        self,
+        session_key: str,
+        *,
+        after_recorded_at_ms: int = 0,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Return L0 rows grouped by the full isolation tuple and session."""
+
+        groups: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+        for row in self.query_l0_for_l1(
+            session_key,
+            after_recorded_at_ms=after_recorded_at_ms,
+            limit=limit,
+        ):
+            group_key = (
+                row["team_id"],
+                row["user_id"],
+                row["agent_id"],
+                row["session_id"],
+                row["task_id"],
+            )
+            group = groups.setdefault(
+                group_key,
+                {
+                    "session_id": row["session_id"],
+                    "team_id": row["team_id"],
+                    "user_id": row["user_id"],
+                    "agent_id": row["agent_id"],
+                    "task_id": row["task_id"],
+                    "messages": [],
+                },
+            )
+            group["messages"].append(row)
+        return sorted(
+            groups.values(),
+            key=lambda group: min(
+                message["recorded_at_ms"] for message in group["messages"]
+            ),
+        )

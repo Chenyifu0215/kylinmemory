@@ -72,6 +72,8 @@ def _to_plain(value: Any, *, _depth: int = 0) -> Any:
 
 def _log_event(event_name: str, event: Mapping[str, Any]) -> None:
     """Serialize, force-redact, and emit one best-effort diagnostic event."""
+    if not logger.isEnabledFor(logging.INFO):
+        return
 
     try:
         encoded = json.dumps(
@@ -80,12 +82,9 @@ def _log_event(event_name: str, event: Mapping[str, Any]) -> None:
             separators=(",", ":"),
             default=str,
         )
-        try:
-            from kylinmemory.support.redact import redact_sensitive_text
+        from kylinmemory.support.redact import redact_sensitive_text
 
-            encoded = redact_sensitive_text(encoded, force=True)
-        except Exception:
-            pass
+        encoded = redact_sensitive_text(encoded, force=True)
         logger.info("%s %s", event_name, encoded)
     except Exception:
         # Diagnostics must never change the extraction outcome.
@@ -114,6 +113,8 @@ def log_memory_llm_input(
     diagnostic best-effort for provider-specific objects without ever letting
     logging interrupt extraction.
     """
+    if not logger.isEnabledFor(logging.INFO):
+        return
 
     event: dict[str, Any] = {
         "layer": str(layer).upper(),
@@ -149,6 +150,8 @@ def log_memory_llm_output(
     **metadata: Any,
 ) -> None:
     """Write the complete raw provider response as one searchable event."""
+    if not logger.isEnabledFor(logging.INFO):
+        return
 
     event: dict[str, Any] = {
         "layer": str(layer).upper(),
@@ -183,6 +186,8 @@ def log_memory_retrieval(
     context (``context``) so the persisted data can be compared with what was
     injected into the agent prompt.
     """
+    if not logger.isEnabledFor(logging.INFO):
+        return
 
     event: dict[str, Any] = {
         "layer": str(layer).upper(),
@@ -221,6 +226,8 @@ def log_memory_user_input(
     possible to correlate a query with L1/L2 results without relying on a
     truncated conversation preview.
     """
+    if not logger.isEnabledFor(logging.INFO):
+        return
 
     event: dict[str, Any] = {
         "user_input": content,

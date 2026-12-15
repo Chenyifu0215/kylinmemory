@@ -46,8 +46,8 @@ def test_failed_consolidation_restores_scene_bytes_and_cursor(tmp_path, monkeypa
         assert len(snapshot) == 3
         original_write = store.write
 
-        def failing_write(filename, body):
-            original_write(filename, body)
+        def failing_write(filename, body, **kwargs):
+            original_write(filename, body, **kwargs)
             raise OSError('simulated failure after scene write')
 
         monkeypatch.setattr(store, 'write', failing_write)

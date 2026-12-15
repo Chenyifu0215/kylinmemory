@@ -6,7 +6,11 @@ import base64
 import hashlib
 import hmac
 import os
+import sys
 import tempfile
+import threading
+import time
+import weakref
 from pathlib import Path
 from typing import Protocol
 
@@ -40,26 +44,97 @@ class EnvironmentKeyProvider:
         return key
 
 
+class _KeyWatch:
+    """Detect Linux writes sharing the same filesystem timestamp tick."""
+
+    def __init__(self, path: Path):
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError("cannot allocate key watch")
+        self.close = weakref.finalize(self, os.close, self.fd)
+        # IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF
+        if libc.inotify_add_watch(self.fd, os.fsencode(path), 0x002 | 0x004 | 0x400 | 0x800) < 0:
+            self.close()
+            raise OSError("cannot watch key file")
+
+    def changed(self) -> bool:
+        # Drain pending changes before re-reading the key. A subsequent
+        # concurrent write stays queued for the next get_key() call.
+        try:
+            os.read(self.fd, 4096)
+        except BlockingIOError:
+            return False
+        return True
+
+
 class FileKeyProvider:
     """Local-development key provider; production deployments should use a KMS."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock = threading.Lock()
+        self._cached: tuple[tuple[int, ...], bytes] | None = None
+        self._watch: _KeyWatch | None = None
+
+    def _invalidate(self) -> None:
+        self._cached = None
+        if self._watch is not None:
+            self._watch.close()
+            self._watch = None
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._invalidate()
 
     def get_key(self) -> bytes:
-        key = self.path.read_bytes().strip()
-        Fernet(key)
-        return key
+        with self._lock:
+            stat = self.path.stat()
+            # Include file identity: rotation can preserve both size and mtime.
+            signature = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            # Linux may coalesce successive writes into one timestamp tick.
+            # Use a nonblocking notification only until that timestamp settles.
+            recent = time.time_ns() - max(stat.st_mtime_ns, stat.st_ctime_ns) < 2_000_000_000
+            if self._cached and self._cached[0][:2] != signature[:2]:
+                self._invalidate()
+            changed = self._watch is not None and self._watch.changed()
+            if not recent and self._watch is not None:
+                self._watch.close()
+                self._watch = None
+            if not changed and self._cached and self._cached[0] == signature:
+                return self._cached[1]
+
+            cacheable = True
+            if recent and sys.platform == "linux" and self._watch is None:
+                try:
+                    self._watch = _KeyWatch(self.path)
+                except (AttributeError, ImportError, OSError):
+                    # Unsupported filesystem or watch limit: prefer a fresh key.
+                    cacheable = False
+            self._cached = None
+            try:
+                key = self.path.read_bytes().strip()
+                Fernet(key)
+            except Exception:
+                self._invalidate()
+                raise
+            if cacheable:
+                self._cached = signature, key
+            return key
 
     def create(self) -> bytes:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists():
-            raise FileExistsError(f"refusing to overwrite existing key: {self.path}")
-        key = Fernet.generate_key()
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(key + b"\n")
-        return key
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.path.exists():
+                raise FileExistsError(f"refusing to overwrite existing key: {self.path}")
+            key = Fernet.generate_key()
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(key + b"\n")
+            self._invalidate()
+            return key
 
 
 class EncryptedFileProfileStore:
@@ -68,50 +143,60 @@ class EncryptedFileProfileStore:
     def __init__(self, directory: str | Path, key_provider: KeyProvider) -> None:
         self.directory = Path(directory)
         self.key_provider = key_provider
+        self._lock = threading.RLock()
 
     def _key(self) -> bytes:
         return self.key_provider.get_key()
 
     def _profile_path(self, user_id: str) -> Path:
-        raw_key = base64.urlsafe_b64decode(self._key())
+        return self._profile_path_for_key(user_id, self._key())
+
+    def _profile_path_for_key(self, user_id: str, key: bytes) -> Path:
+        raw_key = base64.urlsafe_b64decode(key)
         digest = hmac.new(raw_key, user_id.encode("utf-8"), hashlib.sha256).hexdigest()
         return self.directory / f"{digest}.profile.enc"
 
     def exists(self, user_id: str) -> bool:
-        return self._profile_path(user_id).exists()
+        with self._lock:
+            return self._profile_path(user_id).exists()
 
     def load(self, user_id: str) -> UserProfile:
-        path = self._profile_path(user_id)
-        if not path.exists():
-            raise ProfileNotFoundError(user_id)
-        try:
-            plaintext = Fernet(self._key()).decrypt(path.read_bytes())
-            profile = UserProfile.model_validate_json(plaintext)
-        except (InvalidToken, ValueError) as exc:
-            raise ProfileDecryptionError(f"cannot decrypt or validate profile for {user_id!r}") from exc
-        if not hmac.compare_digest(profile.user_id, user_id):
-            raise ProfileDecryptionError("encrypted profile belongs to a different user")
-        return profile
+        with self._lock:
+            key = self._key()
+            path = self._profile_path_for_key(user_id, key)
+            if not path.exists():
+                raise ProfileNotFoundError(user_id)
+            try:
+                plaintext = Fernet(key).decrypt(path.read_bytes())
+                profile = UserProfile.model_validate_json(plaintext)
+            except (InvalidToken, ValueError) as exc:
+                raise ProfileDecryptionError(f"cannot decrypt or validate profile for {user_id!r}") from exc
+            if not hmac.compare_digest(profile.user_id, user_id):
+                raise ProfileDecryptionError("encrypted profile belongs to a different user")
+            return profile
 
     def save(self, profile: UserProfile) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        ciphertext = Fernet(self._key()).encrypt(profile.model_dump_json().encode("utf-8"))
-        target = self._profile_path(profile.user_id)
-        fd, temporary_name = tempfile.mkstemp(prefix=".profile-", dir=self.directory)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(ciphertext)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary_name, target)
-        finally:
-            if os.path.exists(temporary_name):
-                os.unlink(temporary_name)
+        with self._lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            key = self._key()
+            ciphertext = Fernet(key).encrypt(profile.model_dump_json().encode("utf-8"))
+            target = self._profile_path_for_key(profile.user_id, key)
+            fd, temporary_name = tempfile.mkstemp(prefix=".profile-", dir=self.directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(stream.fileno(), 0o600)
+                    stream.write(ciphertext)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_name, target)
+            finally:
+                Path(temporary_name).unlink(missing_ok=True)
 
     def delete(self, user_id: str) -> bool:
-        path = self._profile_path(user_id)
-        if not path.exists():
-            return False
-        path.unlink()
-        return True
+        with self._lock:
+            path = self._profile_path(user_id)
+            if not path.exists():
+                return False
+            path.unlink()
+            return True

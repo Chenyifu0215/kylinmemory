@@ -516,12 +516,12 @@ def test_l2_partial_writer_failure_restores_snapshot(tmp_path, monkeypatch):
     original_write = store.write
     calls = 0
 
-    def fail_second_write(filename, body):
+    def fail_second_write(filename, body, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("partial write")
-        return original_write(filename, body)
+        return original_write(filename, body, **kwargs)
 
     monkeypatch.setattr(store, "write", fail_second_write)
     result = pipeline.consolidate(

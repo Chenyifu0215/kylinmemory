@@ -8,6 +8,8 @@ __pycache__/
 /build/
 /dist/
 .pytest_cache/
+/test-results/
+/benchmark-results/
 .mypy_cache/
 .ruff_cache/
 .tox/
@@ -53,6 +55,8 @@ credentials.json
 /.idea/
 /.vscode/
 /.agents/
+/.aws/
+/.claude/
 /.codex/
 .DS_Store
 Thumbs.db

@@ -223,17 +223,20 @@ class MemoryManager:
         messages: List[Dict[str, Any]],
         *,
         session_id: str = "",
-    ) -> None:
-        """Capture one committed transcript snapshot in each provider's L0."""
+    ) -> bool:
+        """Capture committed messages, reporting failures so the next turn can replay."""
+        success = True
         for provider in self._providers:
             try:
                 provider.capture_l0_messages(messages, session_id=session_id)
             except Exception as e:
+                success = False
                 logger.warning(
                     "Memory provider '%s' L0 capture failed: %s",
                     provider.name,
                     e,
                 )
+        return success
 
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         """Sync a completed turn to all providers."""

@@ -3,7 +3,13 @@ import pytest
 from kylinmemory.integration.cli import dispatch
 from kylinmemory.pipeline.memory_layers import Atom
 from kylinmemory.runtime import MemorySystem
-from test_runtime import config
+from test_runtime import config, response
+
+
+def offline_runtime(**kwargs):
+    # These cases supply their own Atoms. Session cleanup still flushes L1.
+    assert kwargs["task"] == "atom_memory"
+    return response("l1_memory_extraction", {"scenes": []})
 
 
 def code_config():
@@ -15,7 +21,7 @@ def code_config():
 
 
 def test_versioned_skill_requires_distinct_user_confirmations(tmp_path):
-    with MemorySystem(tmp_path, config=code_config(), session_id='origin', user_id='u', task_id='t') as memory:
+    with MemorySystem(tmp_path, config=code_config(), main_runtime={"call_llm": offline_runtime}, session_id='origin', user_id='u', task_id='t') as memory:
         provider = memory.provider
         pipeline = provider._pipeline
         msg_id = memory.observe('Save a repeatable procedure: review the checklist before release.')['message_ids'][0]
@@ -32,7 +38,7 @@ def test_versioned_skill_requires_distinct_user_confirmations(tmp_path):
         assert len(preview['version']) == 64
 
         def confirm(session, run, role, *, task='t'):
-            with MemorySystem(tmp_path, config=code_config(), session_id=session, user_id='u', task_id=task) as other:
+            with MemorySystem(tmp_path, config=code_config(), main_runtime={"call_llm": offline_runtime}, session_id=session, user_id='u', task_id=task) as other:
                 result = other.ingest([{'role': role, 'content': f"CONFIRM SKILL SUCCESS {preview['version']} {run}"}])
                 return dict(session_id=session, message_id=result['message_ids'][0])
 
@@ -76,7 +82,7 @@ def test_versioned_skill_requires_distinct_user_confirmations(tmp_path):
 
 
 def test_code_ingest_preserves_tool_trace_through_session_storage(tmp_path):
-    with MemorySystem(tmp_path, config=code_config()) as memory:
+    with MemorySystem(tmp_path, config=code_config(), main_runtime={"call_llm": offline_runtime}) as memory:
         result = memory.ingest([
             {'role': 'user', 'content': 'Check the build.'},
             {'role': 'tool', 'tool_name': 'runner', 'content': 'checks passed', 'command': 'pytest -q',

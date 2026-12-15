@@ -14,27 +14,31 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from urllib.parse import quote, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+import httpx
+
 from kylinmemory.support.config import get_hermes_home
 from kylinmemory.support.clock import now as _hermes_now
 from kylinmemory.pipeline import memory_graph
+from kylinmemory.pipeline.l1_embeddings import EmbeddingError, _normalize_embedding
 
 logger = logging.getLogger(__name__)
 
 
-from kylinmemory.pipeline.l1_embeddings import EmbeddingError, _normalize_embedding
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_SQLITE_IN_CHUNK = 500
 
 
 class OpenAICompatibleEmbedding:
@@ -47,7 +51,8 @@ class OpenAICompatibleEmbedding:
     provider_name = "openai-compatible"
 
     def __init__(self, *, model: str, dimensions: int | str | None, base_url: str,
-                 api_key: str = "", timeout: float = 10.0, batch_size: int = 32):
+                 api_key: str = "", timeout: float = 10.0, batch_size: int = 32,
+                 max_retries: int = 2, retry_base_delay: float = 0.5):
         self.model = str(model or "").strip()
         raw_dimensions = dimensions
         self._dimensions_auto = raw_dimensions is None or str(raw_dimensions).strip().lower() == "auto"
@@ -59,6 +64,11 @@ class OpenAICompatibleEmbedding:
         self.api_key = str(api_key or "").strip()
         self.timeout = min(max(float(timeout), 0.1), 120.0)
         self.batch_size = max(1, min(int(batch_size), 128))
+        self.max_retries = max(0, min(int(max_retries), 5))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+        self._closed = False
         if not self.model or (self.dimensions is not None and self.dimensions <= 0) or not re.match(r"^https?://", self.base_url, re.I):
             raise EmbeddingError("invalid OpenAI-compatible embedding configuration")
 
@@ -85,6 +95,35 @@ class OpenAICompatibleEmbedding:
             path += "/embeddings"
         return urlunsplit((url.scheme, url.netloc, path, url.query, ""))
 
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._closed:
+                raise EmbeddingError("embedding client closed")
+            if self._http_client is None:
+                self._http_client = httpx.Client(
+                    timeout=self.timeout,
+                    limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                )
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            self._closed = True
+            if self._http_client is not None:
+                self._http_client.close()
+                self._http_client = None
+
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after:
+            try:
+                parsed = float(retry_after)
+                if 0.0 <= parsed <= 30.0:
+                    return parsed
+            except ValueError:
+                pass
+        base = self.retry_base_delay * (2**attempt)
+        return min(base + random.uniform(0.0, base * 0.25), 15.0)
+
     def _request(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
@@ -92,17 +131,25 @@ class OpenAICompatibleEmbedding:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload = {"model": self.model, "input": list(texts), "encoding_format": "float"}
-        request = urllib.request.Request(
-            self.endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = json.loads(response.read().decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise EmbeddingError("embedding request failed") from exc
+        for attempt in range(self.max_retries + 1):
+            retry_after = None
+            try:
+                response = self._get_client().post(self.endpoint, headers=headers, json=payload)
+                response.raise_for_status()
+                body = response.json()
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in _RETRYABLE_STATUS_CODES or attempt == self.max_retries:
+                    raise EmbeddingError(f"embedding HTTP {exc.response.status_code}") from exc
+                retry_after = exc.response.headers.get("Retry-After")
+            except (httpx.TransportError, TimeoutError) as exc:
+                if attempt == self.max_retries:
+                    raise EmbeddingError("embedding request failed") from exc
+            except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
+                raise EmbeddingError("embedding request failed") from exc
+            delay = self._retry_delay(attempt, retry_after)
+            if delay:
+                time.sleep(delay)
         data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(data, list) or len(data) != len(texts):
             raise EmbeddingError("embedding response length is invalid")
@@ -126,8 +173,11 @@ class OpenAICompatibleEmbedding:
         # Only commit the detected dimension after the complete response has
         # validated successfully; a malformed batch must not poison the
         # client for subsequent retries.
-        if self.dimensions is None:
-            self.dimensions = dimensions
+        with self._client_lock:
+            if self.dimensions is None:
+                self.dimensions = dimensions
+            elif self.dimensions != dimensions:
+                raise EmbeddingError("embedding dimension mismatch")
         return normalized
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
@@ -189,7 +239,9 @@ def create_atom_embedding(config: Mapping[str, Any] | None) -> OpenAICompatibleE
         dimensions = cfg.get("dimensions", "auto")
         return OpenAICompatibleEmbedding(model=model, dimensions=dimensions, base_url=base_url,
                                          api_key=api_key, timeout=float(cfg.get("timeout", 10.0)),
-                                         batch_size=int(cfg.get("batch_size", 32)))
+                                         batch_size=int(cfg.get("batch_size", 32)),
+                                         max_retries=int(cfg.get("max_retries", 2)),
+                                         retry_base_delay=float(cfg.get("retry_base_delay", 0.5)))
     except (TypeError, ValueError, EmbeddingError):
         logger.info("L1 embedding configuration unavailable; using lexical retrieval")
         return None
@@ -397,11 +449,21 @@ class AtomStore:
         self.records_dir = self.root / "records"
         self.records_dir.mkdir(exist_ok=True)
         self._lock = threading.RLock()
+        self._jsonl_lock = threading.Lock()
         self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            from kylinmemory.ingestion.state import apply_wal_with_fallback
+        except ImportError:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                self._conn.execute("PRAGMA journal_mode=DELETE")
+        else:
+            apply_wal_with_fallback(self._conn, db_label=self.db_path.name)
         self._conn.executescript("""
         CREATE TABLE IF NOT EXISTS l1_records (
           id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
@@ -453,25 +515,35 @@ class AtomStore:
 
     def close(self) -> None:
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                self._conn.close()
+            if self._closed:
+                return
+            self._closed = True
+            self._conn.close()
+        close = getattr(self.embedding, "close", None)
+        if callable(close):
+            close()
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("AtomStore is closed")
 
     def _sync_embedding_meta(self) -> bool:
         """Create/update vector metadata once the embedding dimension is known."""
-        if self.embedding is None or self.embedding.dimensions is None:
-            return False
-        meta = {
-            "model_id": self.embedding.model_id,
-            "provider": self.embedding.provider_name,
-            "model": self.embedding.model,
-            "dimensions": int(self.embedding.dimensions),
-        }
-        if self.embedding_meta == meta and self._vec_table is not None:
-            return True
-        self.embedding_meta = meta
-        self._register_embedding_meta()
-        return self._vec_table is not None
+        with self._lock:
+            self._require_open()
+            if self.embedding is None or self.embedding.dimensions is None:
+                return False
+            meta = {
+                "model_id": self.embedding.model_id,
+                "provider": self.embedding.provider_name,
+                "model": self.embedding.model,
+                "dimensions": int(self.embedding.dimensions),
+            }
+            if self.embedding_meta == meta and self._vec_table is not None:
+                return True
+            self.embedding_meta = meta
+            self._register_embedding_meta()
+            return self._vec_table is not None
 
     def _register_embedding_meta(self) -> None:
         meta = self.embedding_meta
@@ -579,53 +651,72 @@ class AtomStore:
             return None
 
     def rebuild_vectors(self, *, batch_size: int | None = None) -> dict[str, Any]:
-        """Regenerate all L1 vectors from the current Atom rows.
+        """Commit each valid batch, stopping if the source changes during remote I/O."""
+        with self._lock:
+            if self._closed:
+                return {"success": False, "embedded": 0, "reason": "store_closed"}
+            if self.embedding is None or self._sqlite_vec is None:
+                return {"success": False, "embedded": 0, "reason": "embedding_unavailable"}
+            size = max(1, min(int(batch_size or getattr(self.embedding, "batch_size", 32) or 32), 256))
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            rows = self._conn.execute("SELECT * FROM l1_records ORDER BY updated_time,id").fetchall()
+            if not rows:
+                with self._conn:
+                    if self._vec_table:
+                        self._conn.execute(f"DELETE FROM {self._vec_table}")
+                self.needs_reindex = False
+                return {"success": True, "embedded": 0,
+                        "model_id": self.embedding_meta["model_id"] if self.embedding_meta else None}
+            # Embedding text does not use entities. Avoid retaining a second full copy of the store.
+            changes = self._conn.total_changes
+            self.needs_reindex = True
 
-        JSONL remains the recovery source; this operation only rebuilds the
-        derived ``l1_vec`` table.  A failed embedding leaves metadata/FTS
-        intact and returns a structured failure for callers to retry later.
-        """
-        if self.embedding is None or self._sqlite_vec is None:
-            return {"success": False, "embedded": 0, "reason": "embedding_unavailable"}
-        rows = self._conn.execute("SELECT * FROM l1_records ORDER BY updated_time,id").fetchall()
-        if not rows:
-            with self._lock, self._conn:
-                if self._vec_table:
-                    self._conn.execute(f"DELETE FROM {self._vec_table}")
-            self.needs_reindex = False
-            return {
-                "success": True,
-                "embedded": 0,
-                "model_id": self.embedding_meta["model_id"] if self.embedding_meta else None,
-            }
-        atoms = [self._row(row) for row in rows]
-        values = [self._atom_embedding_text(atom) for atom in atoms]
+        embedded = 0
+        total = len(rows)
         try:
-            vectors = self.embedding.embed_documents(values)
-            if len(vectors) != len(atoms):
-                raise EmbeddingError("embedding batch length mismatch")
-            self._sync_embedding_meta()
-            if not self.embedding_meta or self._vec_table is None:
-                raise EmbeddingError("embedding index is unavailable")
-            normalized = [_normalize_embedding(vector, int(self.embedding_meta["dimensions"])) for vector in vectors]
+            for start in range(0, total, size):
+                atoms = [self._row(row, entities=[]) for row in rows[start:start + size]]
+                vectors = self.embedding.embed_documents([self._atom_embedding_text(a) for a in atoms])
+                if len(vectors) != len(atoms):
+                    raise EmbeddingError("embedding batch length mismatch")
+                with self._lock:
+                    if self._closed:
+                        return {"success": False, "embedded": embedded, "total": total, "reason": "store_closed"}
+                    if self._conn.total_changes != changes:
+                        return {"success": False, "embedded": embedded, "total": total, "reason": "store_changed"}
+                    if not self._sync_embedding_meta():
+                        raise EmbeddingError("embedding index is unavailable")
+                    with self._conn:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                        if self._conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                            return {"success": False, "embedded": embedded, "total": total, "reason": "store_changed"}
+                        if not embedded:
+                            self._conn.execute(f"DELETE FROM {self._vec_table}")
+                        for atom, vector in zip(atoms, vectors):
+                            self._insert_vector(atom, vector)
+                    changes = self._conn.total_changes
+                    embedded += len(atoms)
+                    if embedded == total:
+                        self.needs_reindex = False
         except Exception as exc:
-            logger.warning("L1 vector rebuild failed (%s)", type(exc).__name__)
-            return {"success": False, "embedded": 0, "reason": type(exc).__name__}
-        with self._lock, self._conn:
-            if self._vec_table:
-                self._conn.execute(f"DELETE FROM {self._vec_table}")
-            for atom, vector in zip(atoms, normalized):
-                self._insert_vector(atom, vector)
-        self.needs_reindex = False
-        return {"success": True, "embedded": len(atoms), "model_id": self.embedding_meta["model_id"]}
+            logger.warning("L1 vector rebuild failed at %d/%d (%s)", embedded, total, type(exc).__name__)
+            return {"success": False, "embedded": embedded, "total": total, "reason": type(exc).__name__}
+        return {"success": True, "embedded": embedded, "model_id": self.embedding_meta["model_id"]}
 
-    def _write_jsonl(self, atom: Atom, *, event: dict | None = None) -> None:
+    def _write_jsonl_many(self, atoms: Sequence[Atom], *, event: dict | None = None) -> None:
         path = self.records_dir / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"
         try:
-            with path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({**atom.as_dict(), **({"audit": event} if event else {})}, ensure_ascii=False) + "\n")
+            with self._jsonl_lock, path.open("a", encoding="utf-8") as stream:
+                for atom in atoms:
+                    record = atom.as_dict()
+                    if event:
+                        record["audit"] = event
+                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         except OSError:
             logger.warning("L1 JSONL audit append failed", exc_info=True)
+
+    def _write_jsonl(self, atom: Atom, *, event: dict | None = None) -> None:
+        self._write_jsonl_many([atom], event=event)
 
     def _write_record(self, atom: Atom) -> None:
         self._conn.execute("""INSERT OR REPLACE INTO l1_records (
@@ -654,36 +745,50 @@ class AtomStore:
         return bool(changed)
 
     def expire(self, record_id: str, *, reason: str = "") -> bool:
-        with self._lock, self._conn:
-            return self._expire(record_id, utc_iso(), None, reason)
+        with self._lock:
+            if self._closed:
+                return False
+            with self._conn:
+                return self._expire(record_id, utc_iso(), None, reason)
 
     def upsert(self, atom: Atom, *, replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
-        # JSONL is the audit/recovery source. Append first; SQLite is a
-        # derived current-version index and can always be rebuilt from it.
-        self._write_jsonl(atom)
+        self._require_open()
         vector = self._embed_atom(atom)
-        with self._lock, self._conn:
-            for old_id in replace_ids:
-                if old_id != atom.id:
-                    self._expire(old_id, utc_iso(), atom.id, reason)
-            # INSERT OR REPLACE may remove/recreate a row (and therefore
-            # change its SQLite rowid), so clear its old ANN entry first.
-            self._delete_vector(atom.id)
-            self._write_record(atom)
-            memory_graph.associate(self._conn, atom, relations)
-            self._conn.execute("DELETE FROM l1_fts WHERE id=?", (atom.id,))
-            self._conn.execute("INSERT INTO l1_fts(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) VALUES (?,?,?,?,?,?,?,?,?)", (_index_text(atom.content), atom.content, atom.id, atom.type, atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId))
-            self._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (atom.id,))
-            self._conn.execute("INSERT INTO l1_fts_trigram(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) VALUES (?,?,?,?,?,?,?,?,?)", (_index_text(atom.content), atom.content, atom.id, atom.type, atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId))
-            if vector is not None:
-                self._insert_vector(atom, vector)
+        with self._lock:
+            self._require_open()
+            self._write_jsonl(atom)
+            with self._conn:
+                for old_id in replace_ids:
+                    if old_id != atom.id:
+                        self._expire(old_id, utc_iso(), atom.id, reason)
+                self._index_atom(atom, vector, relations)
         return atom
+
+    def _index_atom(self, atom: Atom, vector: list[float] | None,
+                    relations: Sequence[tuple[str, str]] = ()) -> None:
+        """Update all derived indexes inside the caller's locked transaction."""
+        # REPLACE can change the rowid, so remove the previous vector first.
+        self._delete_vector(atom.id)
+        self._write_record(atom)
+        memory_graph.associate(self._conn, atom, relations)
+        fields = (_index_text(atom.content), atom.content, atom.id, atom.type,
+                  atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId)
+        for table in ("l1_fts", "l1_fts_trigram"):
+            self._conn.execute(f"DELETE FROM {table} WHERE id=?", (atom.id,))
+            self._conn.execute(
+                f"INSERT INTO {table}(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?)", fields)
+        if vector is not None:
+            self._insert_vector(atom, vector)
+        elif self._vec_table:
+            self.needs_reindex = True
 
     def upsert_many(self, atoms: Sequence[Atom]) -> list[Atom]:
         """Append and index a batch, embedding all Atom texts in one call."""
         values = list(atoms)
         if not values:
             return []
+        self._require_open()
         vectors_per_atom: list[list[float] | None] = [None] * len(values)
         if self.embedding is not None and self._sqlite_vec:
             try:
@@ -696,40 +801,69 @@ class AtomStore:
                 vectors_per_atom = [_normalize_embedding(vector, int(self.embedding_meta["dimensions"])) for vector in vectors]
             except Exception as exc:
                 logger.warning("L1 batch embedding failed; retaining metadata/FTS (%s)", type(exc).__name__)
-        for atom in values:
-            self._write_jsonl(atom)
-        with self._lock, self._conn:
-            for atom, vector in zip(values, vectors_per_atom):
-                self._delete_vector(atom.id)
-                self._write_record(atom)
-                memory_graph.associate(self._conn, atom, ())
-                self._conn.execute("DELETE FROM l1_fts WHERE id=?", (atom.id,))
-                self._conn.execute("INSERT INTO l1_fts(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) VALUES (?,?,?,?,?,?,?,?,?)", (_index_text(atom.content), atom.content, atom.id, atom.type, atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId))
-                self._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (atom.id,))
-                self._conn.execute("INSERT INTO l1_fts_trigram(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) VALUES (?,?,?,?,?,?,?,?,?)", (_index_text(atom.content), atom.content, atom.id, atom.type, atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId))
-                if vector is not None:
-                    self._insert_vector(atom, vector)
+        with self._lock:
+            self._require_open()
+            self._write_jsonl_many(values)
+            with self._conn:
+                for atom, vector in zip(values, vectors_per_atom):
+                    self._index_atom(atom, vector)
         return values
 
+    def count_atoms(self, *, team_id: str, agent_id: str, user_id: str) -> int:
+        with self._lock:
+            if self._closed:
+                return 0
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM l1_records WHERE team_id=? AND agent_id=? AND user_id=?",
+                (team_id, agent_id, user_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def count_expired_ephemeral(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+        user_id: str,
+        task_id: str,
+        cutoff_iso: str,
+    ) -> int:
+        with self._lock:
+            if self._closed:
+                return 0
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM l1_records "
+                "WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? "
+                "AND is_ephemeral=1 AND julianday(valid_until)<julianday(?)",
+                (team_id, agent_id, user_id, task_id, cutoff_iso),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
     def get(self, record_id: str) -> Atom | None:
-        row = self._conn.execute("SELECT * FROM l1_records WHERE id=?", (record_id,)).fetchone()
-        return self._row(row) if row else None
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute("SELECT * FROM l1_records WHERE id=?", (record_id,)).fetchone()
+            return self._row(row) if row else None
 
     def get_many(self, record_ids: Sequence[str]) -> list[Atom]:
         """Return current Atom rows for the requested IDs in stable ID order."""
         ids = sorted({str(record_id) for record_id in record_ids if record_id})
         if not ids:
             return []
-        result: list[Atom] = []
-        for start in range(0, len(ids), 500):
-            batch = ids[start : start + 500]
-            rows = self._conn.execute(
-                "SELECT * FROM l1_records WHERE id IN (%s) ORDER BY id"
-                % ",".join("?" for _ in batch),
-                batch,
-            ).fetchall()
-            result.extend(self._row(row) for row in rows)
-        return result
+        with self._lock:
+            if self._closed:
+                return []
+            result: list[Atom] = []
+            for start in range(0, len(ids), _SQLITE_IN_CHUNK):
+                batch = ids[start : start + _SQLITE_IN_CHUNK]
+                rows = self._conn.execute(
+                    "SELECT * FROM l1_records WHERE id IN (%s) ORDER BY id"
+                    % ",".join("?" for _ in batch),
+                    batch,
+                ).fetchall()
+                result.extend(self._rows(rows))
+            return result
 
     def list_after_cursor(
         self,
@@ -755,21 +889,47 @@ class AtomStore:
             if value:
                 clauses.append(f"{column}=?")
                 params.append(value)
-        rows = self._conn.execute(
-            "SELECT * FROM l1_records WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY updated_time,id LIMIT ?",
-            (*params, max(1, min(int(limit), 20_000))),
-        ).fetchall()
-        return [self._row(row) for row in rows]
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM l1_records WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY updated_time,id LIMIT ?",
+                (*params, max(1, min(int(limit), 20_000))),
+            ).fetchall()
+            return self._rows(rows)
 
-    def _row(self, row: sqlite3.Row) -> Atom:
+    def _load_entities_map(self, atom_ids: Sequence[str]) -> dict[str, list[str]]:
+        """Batch-load entity mentions for a list of Atom IDs. Caller holds self._lock."""
+        unique_ids = list(dict.fromkeys(str(aid) for aid in atom_ids if aid))
+        if not unique_ids:
+            return {}
+        entities_by_id: dict[str, list[str]] = {}
+        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
+            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            for atom_id, entity in self._conn.execute(
+                f"SELECT atom_id, entity FROM l1_entities "
+                f"WHERE atom_id IN ({placeholders}) ORDER BY atom_id, entity",
+                chunk,
+            ):
+                entities_by_id.setdefault(atom_id, []).append(entity)
+        return entities_by_id
+
+    def _rows(self, rows: Sequence[sqlite3.Row]) -> list[Atom]:
+        """Batch-convert SQLite rows with a single grouped entity lookup."""
+        if not rows:
+            return []
+        entities_map = self._load_entities_map([row["id"] for row in rows])
+        return [self._row(row, entities=entities_map.get(row["id"], [])) for row in rows]
+
+    def _row(self, row: sqlite3.Row, *, entities: list[str] | None = None) -> Atom:
         source_json, timestamps_json = row["source_message_ids_json"], row["timestamps_json"]
         source_ids = json.loads(source_json or "[]")
         timestamps = json.loads(timestamps_json) if timestamps_json is not None else [x for x in (row["timestamp_str"],) if x]
-        entities = [entity for entity, in self._conn.execute(
-            "SELECT entity FROM l1_entities WHERE atom_id=? ORDER BY entity", (row["id"],)
-        )]
+        if entities is None:
+            entities = self._load_entities_map([row["id"]]).get(row["id"], [])
         return Atom(id=row["id"], entities=entities, content=row["content"], type=row["type"], priority=row["priority"], scene_name=row["scene_name"] or "",
                     source_message_ids=source_ids, metadata=json.loads(row["metadata_json"] or "{}"), timestamps=timestamps,
                     createdAt=row["created_time"], updatedAt=row["updated_time"], version=row["version"], sessionKey=row["session_key"] or "",
@@ -823,7 +983,7 @@ class AtomStore:
                     " ORDER BY updated_time DESC LIMIT ?",
                     (*like_params, max(1, min(int(limit), 50))),
                 ).fetchall()
-        return [self._row(r) for r in rows]
+        return self._rows(rows)
 
     def _search_vector(self, query: str, *, limit: int = 5, team_id: str = "", user_id: str = "", agent_id: str = "", session_id: str | None = "", task_id: str = "", types: Iterable[str] | None = None, exact_scope: bool = False, valid_at: str | None = None) -> list[tuple[Atom, float]]:
         """Return cosine-ranked Atom candidates from the active L1 vectors."""
@@ -879,7 +1039,7 @@ class AtomStore:
                 rows = self._conn.execute(
                     sql, (self._sqlite_vec.serialize(query_vector), requested, *params),
                 ).fetchall()
-                return [(self._row(row), 1.0 - float(row["distance"])) for row in rows]
+                return [(atom, 1.0 - float(row["distance"])) for atom, row in zip(self._rows(rows), rows)]
         except sqlite3.DatabaseError as exc:
             logger.debug("sqlite-vec L1 query failed; using FTS-only recall (%s)", type(exc).__name__)
         return []
@@ -921,19 +1081,22 @@ class AtomStore:
 
     def delete(self, record_id: str) -> bool:
         """Delete one current Atom and every derived index row."""
-        with self._lock, self._conn:
-            exists = self._conn.execute(
-                "SELECT 1 FROM l1_records WHERE id=?", (record_id,)
-            ).fetchone()
-            if exists is None:
+        with self._lock:
+            if self._closed:
                 return False
-            self._conn.execute("DELETE FROM l1_fts WHERE id=?", (record_id,))
-            self._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (record_id,))
-            self._delete_vector(record_id)
-            self._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (record_id,))
-            self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (record_id, record_id))
-            self._conn.execute("DELETE FROM l1_records WHERE id=?", (record_id,))
-            return True
+            with self._conn:
+                exists = self._conn.execute(
+                    "SELECT 1 FROM l1_records WHERE id=?", (record_id,)
+                ).fetchone()
+                if exists is None:
+                    return False
+                self._conn.execute("DELETE FROM l1_fts WHERE id=?", (record_id,))
+                self._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (record_id,))
+                self._delete_vector(record_id)
+                self._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (record_id,))
+                self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (record_id, record_id))
+                self._conn.execute("DELETE FROM l1_records WHERE id=?", (record_id,))
+                return True
 
     def retrieval_limit(self, limit: int | None = None) -> int:
         return max(1, min(int(self.retrieval.get("top_k", 2) if limit is None else limit), 50))
@@ -950,7 +1113,7 @@ class AtomStore:
         as_of: str | None = None, include_superseded: bool = False, multi_hop: bool = False,
     ) -> list[tuple[Atom, dict[str, Any]]]:
         """Fuse scoped candidates; a lexical hit is not gated by cosine score."""
-        if not query.strip():
+        if self._closed or not query.strip():
             return []
         requested = self.retrieval_limit(limit)
         pool = max(requested, min(50, int(self.retrieval.get("candidate_k", 20))))
@@ -968,14 +1131,17 @@ class AtomStore:
         # Don't hold the SQLite lock across a potentially remote embedding call.
         vector = [] if mode in {"fts", "lexical", "fts_only"} else self._search_vector(query, limit=pool, **scope)
         lexical_ranks = {atom.id: rank for rank, atom in enumerate(lexical, 1)}
-        vector_scores = {atom.id: (rank, score) for rank, (atom, score) in enumerate(vector, 1)}
+        vector_scores = {atom.id: score for atom, score in vector}
+        qualified = [atom for atom, score in vector if score >= threshold]
+        vector_ranks = {atom.id: rank for rank, atom in enumerate(qualified, 1)}
         candidates = {atom.id: atom for atom in lexical}
-        candidates.update((atom.id, atom) for atom, score in vector if score >= threshold)
+        candidates.update((atom.id, atom) for atom in qualified)
         now = datetime.now(timezone.utc)
         scored = []
         for atom in candidates.values():
             lexical_rank = lexical_ranks.get(atom.id)
-            vector_rank, vector_score = vector_scores.get(atom.id, (None, None))
+            vector_rank = vector_ranks.get(atom.id)
+            vector_score = vector_scores.get(atom.id)
             rrf = 0.85 / (60 + lexical_rank) if lexical_rank is not None else 0.0
             if vector_rank is not None:
                 rrf += 1.0 / (60 + vector_rank)
@@ -1006,20 +1172,22 @@ class AtomStore:
                 return None
             if scope["types"] and row["type"] not in scope["types"]:
                 return None
-            atom = self._row(row)
+            atom = self._row(row, entities=[])
             return atom if scope["valid_at"] is None or atom.active_at(valid_at) else None
 
         with self._lock:
             if self._closed:
                 return ranked
             expanded = memory_graph.expand(self._conn, {a.id: a for a, _ in ranked}, allowed, valid_at)
-        if expanded:
-            atom, score = expanded[0]
-            return [*ranked[:requested - 1], (atom, {"graph_score": score, "final_score": score})]
+            if expanded:
+                atom, score = expanded[0]
+                atom.entities = self._load_entities_map([atom.id]).get(atom.id, [])
+                return [*ranked[:requested - 1], (atom, {"graph_score": score, "final_score": score})]
         return ranked
 
     def atomic_update(self, record_id: str, patch: Mapping[str, Any], *, mode: str = "chat") -> Atom:
         """Update a current record while retaining its id and createdAt."""
+        self._require_open()
         current = self.get(record_id)
         if current is None:
             raise KeyError(record_id)
@@ -1032,15 +1200,27 @@ class AtomStore:
             value["timestamps"] = sorted(set(current.timestamps) | set(patch.get("timestamps") or []))
         value["source_message_ids"] = list(patch.get("source_message_ids", []))
         atom = Atom.from_mapping(value, mode=mode, new_id=False)
-        return self.upsert(atom, replace_ids=[record_id])
+        vector = self._embed_atom(atom)
+        with self._lock:
+            self._require_open()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if self.get(record_id) != current:
+                    raise RuntimeError("Atom changed during atomic_update")
+                self._write_jsonl(atom)
+                self._index_atom(atom, vector)
+        return atom
 
     def find_equivalent(self, atom: Atom) -> Atom | None:
         """Find the current scoped row used to make background mirroring idempotent."""
-        row = self._conn.execute(
-            "SELECT * FROM l1_records WHERE content=? AND type=? AND team_id=? AND agent_id=? AND user_id=? LIMIT 1",
-            (atom.content, atom.type, atom.teamId, atom.agentId, atom.userId),
-        ).fetchone()
-        return self._row(row) if row else None
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM l1_records WHERE content=? AND type=? AND team_id=? AND agent_id=? AND user_id=? LIMIT 1",
+                (atom.content, atom.type, atom.teamId, atom.agentId, atom.userId),
+            ).fetchone()
+            return self._row(row) if row else None
 
     def list_updated(self, *, updated_after: str = "", session_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", limit: int = 100) -> list[Atom]:
         clauses, params = ["1=1"], []
@@ -1050,8 +1230,11 @@ class AtomStore:
         clause, bounds = _validity_clause("l1_records", utc_iso())
         clauses.append(clause)
         params.extend(bounds)
-        rows = self._conn.execute("SELECT * FROM l1_records WHERE " + " AND ".join(clauses) + " ORDER BY updated_time,id LIMIT ?", (*params, max(1, int(limit)))).fetchall()
-        return [self._row(r) for r in rows]
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute("SELECT * FROM l1_records WHERE " + " AND ".join(clauses) + " ORDER BY updated_time,id LIMIT ?", (*params, max(1, int(limit)))).fetchall()
+            return self._rows(rows)
 
     def validate_source_ids(self, source_ids: Sequence[int], *, messages: Sequence[Mapping[str, Any]], session_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", task_id: str = "") -> bool:
         """Validate evidence IDs against the current L0 batch and isolation."""
@@ -1101,6 +1284,31 @@ class SceneIndexEntry:
         return {"filename": self.filename, "summary": self.summary, "heat": self.heat, "created": self.created, "updated": self.updated}
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text to a unique temp file in the same directory and atomically replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = stream.name
+            stream.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 class ScenarioStore:
     """Scope-isolated L2 Markdown scenes and navigation index."""
 
@@ -1119,7 +1327,7 @@ class ScenarioStore:
         self._embedding = embedding
         self._summary_index = None
         self._archive_cache = {}
-
+        self._closed = False
 
     def _parse_meta(self, path: Path) -> SceneIndexEntry | None:
         return self._parse_meta_text(path.name, path.read_text(encoding="utf-8"))
@@ -1130,7 +1338,7 @@ class ScenarioStore:
         if not match: return None
         return SceneIndexEntry(filename, match.group(3).strip(), int(match.group(4)), match.group(1).strip(), match.group(2).strip())
 
-    def rebuild_index(self) -> list[SceneIndexEntry]:
+    def _scan_scenes(self) -> list[SceneIndexEntry]:
         entries = []
         for path in sorted(self.scene_dir.glob("*.md")):
             try:
@@ -1143,17 +1351,33 @@ class ScenarioStore:
             except (OSError, UnicodeError):
                 logger.warning("Could not index scene %s", path, exc_info=True)
         entries.sort(key=lambda x: (-x.heat, x.updated, x.filename))
-        tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps([x.as_dict() for x in entries], ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.index_path)
         return entries
 
+    def rebuild_index(self) -> list[SceneIndexEntry]:
+        with self._lock:
+            entries = self._scan_scenes()
+            _atomic_write_text(
+                self.index_path,
+                json.dumps([x.as_dict() for x in entries], ensure_ascii=False, indent=2),
+            )
+            return entries
+
     def index(self) -> list[SceneIndexEntry]:
-        try:
-            data = json.loads(self.index_path.read_text(encoding="utf-8"))
-            return [SceneIndexEntry(str(x["filename"]), str(x.get("summary", "")), int(x.get("heat", 0)), str(x.get("created", "")), str(x.get("updated", ""))) for x in data]
-        except Exception:
-            return self.rebuild_index()
+        with self._lock:
+            try:
+                data = json.loads(self.index_path.read_text(encoding="utf-8"))
+                return [
+                    SceneIndexEntry(
+                        str(x["filename"]),
+                        str(x.get("summary", "")),
+                        int(x.get("heat", 0)),
+                        str(x.get("created", "")),
+                        str(x.get("updated", "")),
+                    )
+                    for x in data
+                ]
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return self.rebuild_index()
 
     def navigation(self, *, absolute: bool = False) -> str:
         rows = self.index(); prefix = str(self.scene_dir) + "/" if absolute else "scene_blocks/"
@@ -1200,6 +1424,8 @@ class ScenarioStore:
         if limit <= 0 or not terms:
             return []
         with self._lock:
+            if self._closed:
+                return []
             entries = {e.filename: e for e in [*self.index(), *self.archived()]}
             if self._summary_index is None:
                 self._summary_index = SceneSearchIndex(self._embedding)
@@ -1227,6 +1453,7 @@ class ScenarioStore:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             if self._summary_index is not None:
                 self._summary_index.close()
                 self._summary_index = None
@@ -1251,7 +1478,7 @@ class ScenarioStore:
                     raise ValueError("invalid scene file")
                 return stream.read()
 
-    def _archive(self, filename: str) -> None:
+    def _archive(self, filename: str, *, rebuild: bool = True) -> None:
         self.archive_dir.mkdir(exist_ok=True)
         if self.archive_dir.is_symlink():
             raise ValueError("invalid scene archive")
@@ -1259,26 +1486,28 @@ class ScenarioStore:
         if destination.exists() or destination.is_symlink():
             raise ValueError("scene archive already contains this filename")
         (self.scene_dir / filename).replace(destination)
-        self.rebuild_index()
+        if rebuild:
+            self.rebuild_index()
 
-    def write(self, filename: str, body: str) -> str:
+    def write(self, filename: str, body: str, *, rebuild: bool = True) -> str:
         with self._lock:
             raw = str(filename or "")
             candidate = Path(raw)
             if candidate.is_absolute() or candidate.name != raw:
                 raise ValueError("invalid scene filename")
             filename = candidate.name
-            existing = {x.filename for x in self.index()}
+            # apply_action has already resolved name collisions against its snapshot.
+            existing = {x.filename for x in self.index()} if rebuild else set()
             # A MemoryCore-style soft delete must overwrite the original
             # physical file even though rebuild_index intentionally removes
             # deleted entries from the active index.
             soft_delete = str(body).strip() == "[DELETED]" and (self.scene_dir / filename).exists()
-            if filename not in existing and not soft_delete:
+            if filename not in existing and not soft_delete and (rebuild or not (self.scene_dir / filename).is_file()):
                 filename = normalize_scene_filename(filename, existing)
             path = self.scene_dir / filename
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(str(body), encoding="utf-8"); tmp.replace(path)
-            self.rebuild_index()
+            _atomic_write_text(path, str(body))
+            if rebuild:
+                self.rebuild_index()
             return filename
 
     @staticmethod
@@ -1338,7 +1567,7 @@ class ScenarioStore:
         if action not in {"create", "update", "merge"}:
             raise ValueError("invalid scene action")
         with self._lock:
-            entries = self.index()
+            entries = self.index() if self.index_path.exists() else self._scan_scenes()
             by_name = {entry.filename: entry for entry in entries}
             targets = list(dict.fromkeys(str(x) for x in target_files if str(x)))
             deletes = list(dict.fromkeys(str(x) for x in delete_files if str(x)))
@@ -1364,16 +1593,16 @@ class ScenarioStore:
                     if victim is None:
                         return {"skipped": True, "reason": "scene_limit", "changed": [],
                                 "latestCursor": max(x.updatedAt for x in atoms)}
-                    self._archive(victim.filename)
+                    self._archive(victim.filename, rebuild=False)
                     evicted.append(victim.filename)
-                    entries = self.index()
-                    by_name = {entry.filename: entry for entry in entries}
+                    by_name.pop(victim.filename)
+                    warm[f"archive/{victim.filename}"] = victim
                 filename = normalize_scene_filename(scene_name, {*by_name, *(Path(name).name for name in warm)})
                 document = self._scene_document(
                     created=now, updated=now, summary=clean_summary, heat=1,
                     body=str(body or ""),
                 )
-                written = self.write(filename, document)
+                written = self.write(filename, document, rebuild=False)
                 changed = [*evicted, written]
 
             elif action == "update":
@@ -1385,19 +1614,19 @@ class ScenarioStore:
                     evicted = []
                     if len(entries) >= self.max_scenes:
                         victim = self._eviction_candidate(entries)
-                        self._archive(victim.filename)
+                        self._archive(victim.filename, rebuild=False)
                         evicted.append(victim.filename)
                     name = Path(target).name
                     document = self._scene_document(created=prior.created, updated=now,
                                                     summary=clean_summary, heat=prior.heat + 1,
                                                     body=str(body or ""))
-                    written = self.write(name, document)
+                    written = self.write(name, document, rebuild=False)
                     changed = [*evicted, written]
                     (self.scene_dir / target).unlink()
                     return {"skipped": False, "changed": changed,
                             "written_scene": written, "prior_scenes": targets,
                             "latestCursor": max(x.updatedAt for x in atoms),
-                            "sceneIndex": [x.as_dict() for x in self.index()]}
+                            "sceneIndex": [x.as_dict() for x in self.rebuild_index()]}
                 # An UPDATE may also change the scene's semantic name when the
                 # same ongoing activity has moved to a new object/goal (for
                 # example, 深圳求职 -> 成都求职).  Exclude the target itself from
@@ -1411,11 +1640,11 @@ class ScenarioStore:
                     heat=prior.heat + 1, body=str(body or ""),
                 )
                 if filename == target:
-                    written = self.write(target, document)
+                    written = self.write(target, document, rebuild=False)
                     changed = [written]
                 else:
-                    written = self.write(filename, document)
-                    self.write(target, "[DELETED]")
+                    written = self.write(filename, document, rebuild=False)
+                    self.write(target, "[DELETED]", rebuild=False)
                     changed = [target, written]
 
             else:  # merge
@@ -1427,12 +1656,12 @@ class ScenarioStore:
                     created=now, updated=now, summary=clean_summary, heat=heat,
                     body=str(body or ""),
                 )
-                written = self.write(filename, document)
+                written = self.write(filename, document, rebuild=False)
                 changed = [written]
                 for old in dict.fromkeys([*targets, *deletes]):
                     if old == changed[0] or old not in by_name:
                         continue
-                    self.write(old, "[DELETED]")
+                    self.write(old, "[DELETED]", rebuild=False)
 
             # SceneExtractor removes soft-deleted/META-only artifacts before
             # rebuilding scene_index.json.  Do the same after the proposed

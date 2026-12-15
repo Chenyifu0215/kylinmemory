@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any, Mapping, Sequence
 
+from kylinmemory.pipeline.extraction_retry import request_with_retry
+
 L2_SCENE_TOOL_NAME = "l2_scene_transaction"
 L2_SCENE_TOOL = {
     "type": "function",
@@ -260,7 +262,8 @@ class OpenAICompatibleSceneConsolidator:
                  base_url: str | None = None, api_key: str | None = None,
                  api_mode: str | None = None, timeout: float = 300.0,
                  extra_body: Mapping[str, Any] | None = None,
-                 main_runtime: Any = None):
+                 main_runtime: Any = None, max_attempts: int = 2,
+                 retry_base_delay_seconds: float = 0.5):
         self.provider = provider
         self.model = model
         self.base_url = base_url
@@ -269,13 +272,18 @@ class OpenAICompatibleSceneConsolidator:
         self.timeout = timeout
         self.extra_body = dict(extra_body or {})
         self.main_runtime = main_runtime
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+
+    def _run_scene_with_retry(self, entries: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        return request_with_retry(
+            "L2", lambda: self._process_single_scene(entries, **kwargs),
+            self.max_attempts, self.retry_base_delay_seconds,
+        )
 
     def __call__(self, atoms: Sequence[Any], *, store: Any, scene_name: str,
                  summary: str = "", mode: str = "chat",
                  session_id: str = "") -> dict[str, Any] | list[dict[str, Any]]:
-        from kylinmemory.support.auxiliary_client import call_llm, extract_tool_call_arguments
-        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
-
         entries = []
         for atom in atoms:
             if hasattr(atom, "as_dict"):
@@ -306,30 +314,19 @@ class OpenAICompatibleSceneConsolidator:
             sname = entry["scene_name"]
             scene_groups.setdefault(sname, []).append(entry)
 
-        # If multiple scenes detected, process each scene separately
+        # A partial set cannot be committed. Stop as soon as one group fails.
         if len(scene_groups) > 1:
             results = []
-            for scene_key, scene_entries in scene_groups.items():
-                try:
-                    result = self._process_single_scene(
-                        scene_entries, store=store, scene_name=scene_key,
-                        summary=summary, mode=mode, session_id=session_id
-                    )
-                    # Mark the result with the original L1 scene_name for pipeline filtering
-                    result["_original_scene_name"] = scene_key
-                    results.append(result)
-                except Exception as exc:
-                    # Log but continue processing other scenes
-                    from kylinmemory.support.memory_debug import logger
-                    logger.warning(f"L2 consolidation failed for scene '{scene_key}': {exc}")
-            if not results:
-                raise ValueError("All scene consolidations failed")
+            for name, group in scene_groups.items():
+                result = self._run_scene_with_retry(
+                    group, store=store, scene_name=name, summary=summary, mode=mode, session_id=session_id,
+                )
+                results.append({**result, "_original_scene_name": name})
             return results
 
-        # Single scene: process directly
-        return self._process_single_scene(
+        return self._run_scene_with_retry(
             entries, store=store, scene_name=scene_name,
-            summary=summary, mode=mode, session_id=session_id
+            summary=summary, mode=mode, session_id=session_id,
         )
 
     def _process_single_scene(self, entries: list[dict[str, Any]], *, store: Any,

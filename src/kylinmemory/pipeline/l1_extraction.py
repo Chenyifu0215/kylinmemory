@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import OrderedDict
 from collections.abc import Callable
+import threading
 import re
 import unicodedata
 from typing import Any, Protocol, Sequence
+
+from kylinmemory.pipeline.extraction_retry import request_with_retry
 
 try:
     from pydantic import BaseModel, ConfigDict, Field
@@ -759,6 +763,8 @@ class OpenAICompatibleAtomExtractor:
         max_input_chars: int = 24000,
         max_memories: int = 10,
         max_attempts: int = 2,
+        retry_base_delay_seconds: float = 0.5,
+        max_tracked_sessions: int = 256,
         precheck_enabled: bool = False,
         previous_scene_name: str = "",
     ):
@@ -775,6 +781,29 @@ class OpenAICompatibleAtomExtractor:
         self.max_attempts = max(1, int(max_attempts))
         self.precheck_enabled = precheck_enabled
         self.previous_scene_name = str(previous_scene_name or "")
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+        self._scene_lock = threading.Lock()
+        self._max_tracked_sessions = max(1, int(max_tracked_sessions))
+        self._previous_scenes: OrderedDict[str, str] = OrderedDict()
+
+    def _previous_scene(self, session_id: str) -> str:
+        with self._scene_lock:
+            if not session_id:
+                return self.previous_scene_name or "无"
+            if session_id not in self._previous_scenes:
+                return "无"
+            self._previous_scenes.move_to_end(session_id)
+            return self._previous_scenes[session_id]
+
+    def _remember_scene(self, session_id: str, name: str) -> None:
+        with self._scene_lock:
+            if not session_id:
+                self.previous_scene_name = name
+                return
+            self._previous_scenes[session_id] = name
+            self._previous_scenes.move_to_end(session_id)
+            if len(self._previous_scenes) > self._max_tracked_sessions:
+                self._previous_scenes.popitem(last=False)
 
     def _current_main_runtime(self) -> dict[str, Any] | None:
         """Return the live main runtime used for automatic auxiliary routing.
@@ -819,27 +848,13 @@ class OpenAICompatibleAtomExtractor:
         new_messages = _user_anchored_messages(
             prepared, max_user_turns=10
         )
-        background_messages: list[dict[str, Any]] = []
-        candidates: list[AtomCandidate] = []
-        for attempt in range(1, self.max_attempts + 1):
-            try:
-                candidates = self._request(
-                    new_messages,
-                    background_messages=background_messages,
-                    previous_scene_name=previous_scene_name or self.previous_scene_name or "无",
-                    mode=mode,
-                    session_id=session_id,
-                )
-                break
-            except Exception:
-                logger.warning(
-                    "L1 semantic extraction request failed; retrying "
-                    "structured extraction (%d/%d)",
-                    attempt,
-                    self.max_attempts,
-                )
-                if attempt >= self.max_attempts:
-                    break
+        previous = previous_scene_name or self._previous_scene(session_id)
+        candidates = request_with_retry(
+            "L1",
+            lambda: self._request(new_messages, background_messages=[], previous_scene_name=previous,
+                                  mode=mode, session_id=session_id),
+            self.max_attempts, self.retry_base_delay_seconds,
+        )
         logger.info(
             "L1 semantic extraction returned %d candidates from %d user turns "
             "(+%d assistant context messages)",
@@ -864,7 +879,7 @@ class OpenAICompatibleAtomExtractor:
             and set(candidate.source_message_ids) & user_ids
         ]
         if candidates:
-            self.previous_scene_name = candidates[-1].scene_name
+            self._remember_scene(session_id, candidates[-1].scene_name)
         # Enforce the same bounded per-session output as MemoryCore.  The
         # dedupe pass also protects retries and overlapping capture windows.
         selected = _deduplicate_and_select_candidates(

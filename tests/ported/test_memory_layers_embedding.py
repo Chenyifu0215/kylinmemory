@@ -1,6 +1,7 @@
 import json
 import math
 
+import httpx
 import pytest
 
 from kylinmemory.pipeline.memory_layers import (
@@ -9,42 +10,38 @@ from kylinmemory.pipeline.memory_layers import (
 from kylinmemory.support.config import DEFAULT_CONFIG
 
 
-class _Response:
-    def __init__(self, body):
-        self._body = json.dumps(body).encode('utf-8')
+def mock_embeddings(monkeypatch, handler):
+    client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
 
-    def __enter__(self):
-        return self
 
-    def __exit__(self, *_args):
-        return None
-
-    def read(self):
-        return self._body
+def response(body):
+    # Also exercise invalid JSON numbers returned by non-conforming providers.
+    return httpx.Response(200, content=json.dumps(body).encode())
 
 
 def test_embedding_batches_reorder_response_and_authenticate(monkeypatch):
     requests = []
 
-    def fake_urlopen(request, timeout):
-        requests.append((request, timeout))
-        texts = json.loads(request.data)['input']
-        return _Response({'data': [
+    def respond(request):
+        requests.append((request, request.extensions['timeout']['read']))
+        texts = json.loads(request.content)['input']
+        return response({'data': [
             {'index': i, 'embedding': [3, 4] if t == 'first' else [5, 12]}
             for i, t in reversed(list(enumerate(texts)))
         ]})
 
-    monkeypatch.setattr('kylinmemory.pipeline.memory_layers.urllib.request.urlopen', fake_urlopen)
+    mock_embeddings(monkeypatch, respond)
     embedding = OpenAICompatibleEmbedding(model='test-model', dimensions='auto',
         base_url='https://example.test/v1', api_key='test-key', batch_size=2, timeout=3)
     vectors = embedding.embed_documents(['first', 'second', 'third'])
     assert len(requests) == 2
-    assert [json.loads(r.data) for r, _ in requests] == [
+    assert [json.loads(r.content) for r, _ in requests] == [
         {'model': 'test-model', 'input': ['first', 'second'], 'encoding_format': 'float'},
         {'model': 'test-model', 'input': ['third'], 'encoding_format': 'float'},
     ]
-    assert all(r.full_url == 'https://example.test/v1/embeddings' for r, _ in requests)
-    assert all(r.get_header('Authorization') == 'Bearer test-key' for r, _ in requests)
+    assert all(str(r.url) == 'https://example.test/v1/embeddings' for r, _ in requests)
+    assert all(r.headers['Authorization'] == 'Bearer test-key' for r, _ in requests)
     assert all(t == 3 for _, t in requests)
     assert vectors == [[0.6, 0.8], [5/13, 12/13], [5/13, 12/13]]
     assert embedding.dimensions == 2
@@ -77,8 +74,8 @@ def test_embedding_endpoints(base, endpoint):
     [{'index': 0, 'embedding': 'base64'}, {'index': 1, 'embedding': [0, 1]}],
 ])
 def test_invalid_response_does_not_set_auto_dimension(monkeypatch, data):
-    monkeypatch.setattr('kylinmemory.pipeline.memory_layers.urllib.request.urlopen',
-                        lambda *a, **k: _Response({'data': data}))
+    mock_embeddings(monkeypatch,
+                        lambda *a, **k: response({'data': data}))
     e = OpenAICompatibleEmbedding(model='test', dimensions='auto', base_url='https://example.test')
     with pytest.raises(EmbeddingError):
         e.embed_documents(['first', 'second'])
@@ -87,9 +84,9 @@ def test_invalid_response_does_not_set_auto_dimension(monkeypatch, data):
 
 def test_fixed_dimensions_validate_without_requesting_resize(monkeypatch):
     def respond(request, **kwargs):
-        assert 'dimensions' not in json.loads(request.data)
-        return _Response({'data': [{'index': 0, 'embedding': [3, 4]}]})
-    monkeypatch.setattr('kylinmemory.pipeline.memory_layers.urllib.request.urlopen', respond)
+        assert 'dimensions' not in json.loads(request.content)
+        return response({'data': [{'index': 0, 'embedding': [3, 4]}]})
+    mock_embeddings(monkeypatch, respond)
     e = OpenAICompatibleEmbedding(model='test', dimensions=3, base_url='https://example.test/v1')
     with pytest.raises(EmbeddingError, match='dimension mismatch'):
         e.embed_query('hello')
@@ -113,8 +110,8 @@ def test_anonymous_endpoint_and_no_model_rewrite():
 
 
 def test_standard_embeddings_drive_vector_recall_without_lexical_match(monkeypatch, tmp_path):
-    monkeypatch.setattr('kylinmemory.pipeline.memory_layers.urllib.request.urlopen',
-        lambda *a, **k: _Response({'data': [{'index': 0, 'embedding': [3, 4]}]}))
+    mock_embeddings(monkeypatch,
+        lambda *a, **k: response({'data': [{'index': 0, 'embedding': [3, 4]}]}))
     store = AtomStore(tmp_path, embedding={'mode': 'remote', 'model': 'test',
         'base_url': 'https://example.test/v1', 'api_key_env': '', 'dimensions': 'auto'})
     try:

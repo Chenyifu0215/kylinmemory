@@ -14,12 +14,13 @@ import json
 import os
 import secrets
 import threading
-from kylinmemory.support.config import context_timer
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from kylinmemory.support.config import context_timer
+from kylinmemory.pipeline.provenance import ProvenanceCache
 from kylinmemory.pipeline.memory_layers import (
     ALLOWED_METADATA,
     CHAT_TYPES,
@@ -27,6 +28,7 @@ from kylinmemory.pipeline.memory_layers import (
     Atom,
     AtomStore,
     ScenarioStore,
+    _atomic_write_text,
     normalize_scope,
     should_extract_l1,
     utc_iso,
@@ -220,7 +222,12 @@ class MemoryPipelineManager:
         # their own worker thread without requiring an event loop.
         self._scheduler_state: dict[str, dict[str, Any]] = {}
         self._scheduler_timers: dict[str, threading.Timer] = {}
+        # Lock order: layer queue -> session/scope -> leaf state locks.
+        # Never invoke model requests or timer callbacks under a leaf lock.
         self._scheduler_guard = threading.RLock()
+        self._scenes_lock = threading.Lock()
+        self._provenance_lock = threading.Lock()
+        self._provenance = ProvenanceCache(self.atoms.root / "memory-generation-logs" / "v1" / "layer=l2")
         # MemoryCore uses one SerialQueue per derived layer.  Separate global
         # locks preserve that concurrency=1 contract across session timers.
         self._l1_job_lock = threading.RLock()
@@ -278,9 +285,9 @@ class MemoryPipelineManager:
         prevents overlapping L1/L2 jobs.
         """
         key = str(session_key or session_id or "default")
-        if self._closing or self._closed:
-            return {"success": False, "reason": "pipeline_closed"}
         with self._scheduler_guard:
+            if self._closing or self._closed:
+                return {"success": False, "reason": "pipeline_closed"}
             state = self._scheduler_state.setdefault(key, self._new_scheduler_state())
             # Capture hooks can replay a session transcript at a boundary.
             # Keep scheduler buffering idempotent by ignoring message ids that
@@ -320,21 +327,20 @@ class MemoryPipelineManager:
                 "task_id": str(task_id or ""), "mode": str(mode or self.prompt_mode),
             }
             threshold = self._l1_trigger_threshold(state)
-            self._persist_scheduler_state()
-        if not schedule:
-            return {"success": True, "queued": False}
-        if state["conversation_count"] >= threshold:
-            self._cancel_scheduler_timer("l1", key)
-            self._schedule_idle_flush(
-                key, delay=0, session_id=session_id, team_id=team_id,
-                user_id=user_id, agent_id=agent_id, task_id=task_id, mode=mode,
-            )
-        elif self.l1_idle_seconds > 0:
-            self._schedule_idle_flush(
-                key, session_id=session_id, team_id=team_id, user_id=user_id,
-                agent_id=agent_id, task_id=task_id, mode=mode,
-            )
-        return {"success": True, "queued": True, "conversation_count": state["conversation_count"], "threshold": threshold}
+            self._persist_scheduler_state(key)
+            if not schedule:
+                return {"success": True, "queued": False}
+            if state["conversation_count"] >= threshold:
+                self._schedule_idle_flush(
+                    key, delay=0, session_id=session_id, team_id=team_id,
+                    user_id=user_id, agent_id=agent_id, task_id=task_id, mode=mode,
+                )
+            elif self.l1_idle_seconds > 0:
+                self._schedule_idle_flush(
+                    key, session_id=session_id, team_id=team_id, user_id=user_id,
+                    agent_id=agent_id, task_id=task_id, mode=mode,
+                )
+            return {"success": True, "queued": True, "conversation_count": state["conversation_count"], "threshold": threshold}
 
     def _new_scheduler_state(self) -> dict[str, Any]:
         return {
@@ -512,29 +518,37 @@ class MemoryPipelineManager:
         return f"{layer}:{key}"
 
     def _cancel_scheduler_timer(self, layer: str, key: str) -> None:
-        timer = self._scheduler_timers.pop(self._timer_key(layer, key), None)
-        if timer is not None:
-            timer.cancel()
+        with self._scheduler_guard:
+            timer = self._scheduler_timers.pop(self._timer_key(layer, key), None)
+            if timer is not None:
+                timer.cancel()
 
-    def _timer_call(self, layer: str, key: str, callback: Callable[[], Any]) -> None:
-        self._scheduler_timers.pop(self._timer_key(layer, key), None)
+    def _timer_call(self, layer: str, key: str, callback: Callable[[], Any], *,
+                    timer_ref: threading.Timer) -> None:
+        with self._scheduler_guard:
+            slot = self._timer_key(layer, key)
+            if self._closing or self._closed or self._scheduler_timers.get(slot) is not timer_ref:
+                return
+            del self._scheduler_timers[slot]
         try:
             callback()
         except Exception:
             logger.exception("Memory pipeline %s timer failed for %s", layer, key)
 
-    def _schedule_idle_flush(self, key: str, *, delay: float | None = None, **kwargs: Any) -> None:
-        if self._closing or self._closed:
-            return
-        self._cancel_scheduler_timer("l1", key)
-        seconds = self.l1_idle_seconds if delay is None else max(0.0, float(delay))
-        timer = context_timer(
-            seconds,
-            lambda: self._timer_call("l1", key, lambda: self.flush_conversation(key, **kwargs)),
-        )
+    def _arm_timer(self, layer: str, key: str, seconds: float, callback: Callable[[], Any]) -> None:
+        """Caller holds the scheduler guard until the new slot is installed."""
+        self._cancel_scheduler_timer(layer, key)
+        timer = context_timer(seconds, lambda: self._timer_call(layer, key, callback, timer_ref=timer))
         timer.daemon = True
-        self._scheduler_timers[self._timer_key("l1", key)] = timer
+        self._scheduler_timers[self._timer_key(layer, key)] = timer
         timer.start()
+
+    def _schedule_idle_flush(self, key: str, *, delay: float | None = None, **kwargs: Any) -> None:
+        with self._scheduler_guard:
+            if self._closing or self._closed:
+                return
+            seconds = self.l1_idle_seconds if delay is None else max(0.0, float(delay))
+            self._arm_timer("l1", key, seconds, lambda: self.flush_conversation(key, **kwargs))
 
     def flush_conversation(self, session_key: str, **kwargs: Any) -> dict[str, Any]:
         with self._l1_job_lock, self._locks[f"scheduler:{session_key}"]:
@@ -542,10 +556,12 @@ class MemoryPipelineManager:
                 return {"success": False, "reason": "pipeline_closed", "written": []}
             # A threshold timer and an explicit session flush can arrive
             # together. Re-check only after entering both queue/session locks.
-            state = self._scheduler_state.get(session_key)
-            if not state:
-                return {"success": True, "skipped": True, "written": []}
-            context = {**dict(state.get("context") or {}), **{k: v for k, v in kwargs.items() if v not in (None, "")}}
+            with self._scheduler_guard:
+                state = self._scheduler_state.get(session_key)
+                if not state:
+                    return {"success": True, "skipped": True, "written": []}
+                snapshot = {**state, "buffer": list(state["buffer"])}
+            context = {**dict(snapshot.get("context") or {}), **{k: v for k, v in kwargs.items() if v not in (None, "")}}
             durable_l0_mode = callable(self.l0_reader)
             has_more = False
             has_full_backlog = False
@@ -555,7 +571,7 @@ class MemoryPipelineManager:
                         dict(item)
                         for item in self.l0_reader(
                             session_key,
-                            after_recorded_at_ms=int(state.get("last_l1_cursor") or 0),
+                            after_recorded_at_ms=int(snapshot.get("last_l1_cursor") or 0),
                             limit=self.l1_batch_query,
                         )
                         if isinstance(item, Mapping)
@@ -577,8 +593,7 @@ class MemoryPipelineManager:
                     self._slice_l1_user_turns(queried)
                 )
             else:
-                batch = list(state.get("buffer") or [])
-                state["buffer"] = []
+                batch = snapshot["buffer"]
 
             # An idle/backlog poll with no rows is still a successful L1 run
             # in MemoryCore: it resets the conversation counter and advances
@@ -586,16 +601,17 @@ class MemoryPipelineManager:
             if not batch and not durable_l0_mode:
                 return {"success": True, "skipped": True, "written": []}
             if not batch and durable_l0_mode:
-                state["l1_backlog_pending"] = False
-                if not int(state.get("conversation_count") or 0):
-                    self._persist_scheduler_state()
+                if not int(snapshot.get("conversation_count") or 0):
+                    with self._scheduler_guard:
+                        state["l1_backlog_pending"] = False
+                        self._persist_scheduler_state(session_key)
                     return {"success": True, "skipped": True, "written": []}
             try:
                 extraction_batch = batch
                 if durable_l0_mode and batch:
                     previous_context = [
                         dict(item)
-                        for item in state.get("l1_assistant_context") or []
+                        for item in snapshot.get("l1_assistant_context") or []
                         if isinstance(item, Mapping)
                     ]
                     seen_ids = {
@@ -625,40 +641,50 @@ class MemoryPipelineManager:
                         mode=str(context.get("mode") or self.prompt_mode),
                     )
             except Exception as exc:
-                logger.warning("L1 pipeline run failed; retaining buffer for retry", exc_info=True)
+                logger.warning("L1 pipeline run failed; retaining buffer for retry (%s)", type(exc).__name__)
                 result = {"success": False, "reason": "l1_extraction_failed", "error": type(exc).__name__, "written": []}
-            if result.get("success") is False:
-                if not durable_l0_mode:
-                    state["buffer"] = batch + list(state.get("buffer") or [])
-                state["conversation_count"] = max(1, int(state.get("conversation_count") or 0))
-                state["l1_retry_count"] = int(state.get("l1_retry_count") or 0) + 1
-                if state["l1_retry_count"] <= self.l1_max_retries:
-                    self._schedule_idle_flush(session_key, delay=self.l1_retry_seconds, **context)
-                self._persist_scheduler_state()
-                return result
-            if durable_l0_mode and batch:
-                state["last_l1_cursor"] = max(
-                    int(item.get("recorded_at_ms") or 0) for item in batch
-                )
-                state["l1_assistant_context"] = (
-                    self._trailing_assistant_context(batch)
-                )
-            state["l1_backlog_pending"] = bool(has_more or has_full_backlog)
-            state["conversation_count"] = 0
-            state["l1_retry_count"] = 0
-            if self.l1_warmup and state.get("warmup_threshold", 0):
-                next_threshold = int(state["warmup_threshold"]) * 2
-                state["warmup_threshold"] = 0 if next_threshold >= self.l1_threshold else next_threshold
-            state["l2_pending"] = 1
-            state["context"] = context
-            # MemoryCore advances L2 after every successful L1 run.  The L2
-            # reader itself decides whether there are any rows past its cursor.
-            self._schedule_l2_flush(session_key, source="delay-after-l1", **context)
-            self._persist_scheduler_state()
-            if has_full_backlog:
-                self._schedule_idle_flush(session_key, delay=0, **context)
-            elif has_more:
-                self._schedule_idle_flush(session_key, delay=self.l1_idle_seconds, **context)
+            with self._scheduler_guard:
+                if result.get("success") is False:
+                    state["conversation_count"] = max(1, int(state.get("conversation_count") or 0))
+                    state["l1_retry_count"] = int(state.get("l1_retry_count") or 0) + 1
+                    if state["l1_retry_count"] <= self.l1_max_retries:
+                        self._schedule_idle_flush(session_key, delay=self.l1_retry_seconds, **context)
+                    self._persist_scheduler_state(session_key)
+                    return result
+                if durable_l0_mode and batch:
+                    state["last_l1_cursor"] = max(
+                        int(item.get("recorded_at_ms") or 0) for item in batch
+                    )
+                    state["l1_assistant_context"] = (
+                        self._trailing_assistant_context(batch)
+                    )
+                state["l1_backlog_pending"] = bool(has_more or has_full_backlog)
+                # Notifications may have arrived while the model was running.
+                del state["buffer"][:len(snapshot["buffer"])]
+                state["conversation_count"] = max(0, state["conversation_count"] - snapshot["conversation_count"])
+                state["l1_retry_count"] = 0
+                if self.l1_warmup and state.get("warmup_threshold", 0):
+                    next_threshold = int(state["warmup_threshold"]) * 2
+                    state["warmup_threshold"] = 0 if next_threshold >= self.l1_threshold else next_threshold
+                state["l2_pending"] = 1
+                # notify_conversation replaces the context, even for same-tick notifications.
+                if state["context"] is snapshot["context"]:
+                    state["context"] = context
+                else:
+                    context = dict(state["context"])
+                    if durable_l0_mode:
+                        try:
+                            self._reconcile_l0_scheduler_state(session_key, state)
+                        except Exception:
+                            logger.warning("L0 refresh failed after concurrent notification", exc_info=True)
+                # MemoryCore advances L2 after every successful L1 run.  The L2
+                # reader itself decides whether there are any rows past its cursor.
+                self._schedule_l2_flush(session_key, source="delay-after-l1", **context)
+                self._persist_scheduler_state(session_key)
+                if has_full_backlog:
+                    self._schedule_idle_flush(session_key, delay=0, **context)
+                elif has_more:
+                    self._schedule_idle_flush(session_key, delay=self.l1_idle_seconds, **context)
             return {
                 **result,
                 "processed_count": self._l1_user_count(batch),
@@ -712,126 +738,123 @@ class MemoryPipelineManager:
         return {"success": True, "written": written, "skipped": not bool(written)}
 
     def _schedule_l2_flush(self, session_key: str, *, source: str, **kwargs: Any) -> None:
-        if self._closing or self._closed or self.l2_max_interval_seconds <= 0 and source == "max-interval":
-            return
-        state = self._scheduler_state.setdefault(session_key, {})
-        now = time.time()
-        if source == "max-interval":
-            fire_at = now + self.l2_max_interval_seconds
-        else:
-            last_l2 = float(state.get("last_l2") or 0.0)
-            floor = last_l2 + self.l2_min_interval_seconds if last_l2 else 0.0
-            fire_at = max(now + self.l2_delay_seconds, floor)
-            current_fire = float(state.get("l2_fire_at") or 0.0)
-            # L2 delay timers are downward-only: a new L1 event can advance a
-            # later schedule, but can never postpone an earlier one.
-            if self._timer_key("l2", session_key) in self._scheduler_timers and current_fire and current_fire <= fire_at:
+        with self._scheduler_guard:
+            if self._closing or self._closed or (self.l2_max_interval_seconds <= 0 and source == "max-interval"):
                 return
-        self._cancel_scheduler_timer("l2", session_key)
-        state["l2_fire_at"] = fire_at
-        state["l2_source"] = source
-        state["context"] = {**dict(state.get("context") or {}), **kwargs}
-        timer = context_timer(
-            max(0.0, fire_at - now),
-            lambda: self._timer_call(
-                "l2", session_key,
-                lambda: self.run_l2(session_key, source=source, **dict(state.get("context") or {})),
-            ),
-        )
-        timer.daemon = True
-        self._scheduler_timers[self._timer_key("l2", session_key)] = timer
-        timer.start()
+            state = self._scheduler_state.setdefault(session_key, self._new_scheduler_state())
+            now = time.time()
+            if source == "max-interval":
+                fire_at = now + self.l2_max_interval_seconds
+            else:
+                last_l2 = float(state.get("last_l2") or 0.0)
+                floor = last_l2 + self.l2_min_interval_seconds if last_l2 else 0.0
+                fire_at = max(now + self.l2_delay_seconds, floor)
+                current_fire = float(state.get("l2_fire_at") or 0.0)
+                # L2 delay timers are downward-only: a new L1 event can advance a
+                # later schedule, but can never postpone an earlier one.
+                if self._timer_key("l2", session_key) in self._scheduler_timers and current_fire and current_fire <= fire_at:
+                    return
+            state["l2_fire_at"] = fire_at
+            state["l2_source"] = source
+            state["context"] = {**dict(state.get("context") or {}), **kwargs}
+            context = dict(state["context"])
+            self._arm_timer("l2", session_key, max(0.0, fire_at - now),
+                            lambda: self.run_l2(session_key, source=source, **context))
 
     def run_l2(self, session_key: str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
         """Run one L2 job through the global MemoryCore-style serial queue."""
-        with self._l2_job_lock:
+        with self._l2_job_lock, self._locks[f"scheduler:{session_key}"]:
             return self._run_l2(session_key, source=source, **kwargs)
 
     def _run_l2(self, session_key: str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
         if self._closed:
             return {"success": False, "reason": "pipeline_closed", "changed": []}
-        state = self._scheduler_state.setdefault(session_key, self._new_scheduler_state())
-        context = {**dict(state.get("context") or {}), **{k: v for k, v in kwargs.items() if v not in (None, "")}}
-        now = time.time()
-        if (
-            source == "max-interval"
-            and self.l2_active_window_seconds > 0
-            and now - float(state.get("last_active") or 0.0) >= self.l2_active_window_seconds
-        ):
-            state["l2_fire_at"] = 0.0
-            state["l2_source"] = ""
-            self._persist_scheduler_state()
-            return {"success": True, "skipped": True, "reason": "cold_session", "changed": []}
+        with self._scheduler_guard:
+            state = self._scheduler_state.setdefault(session_key, self._new_scheduler_state())
+            context = {**state["context"], **{k: v for k, v in kwargs.items() if v not in (None, "")}}
+            state["context"] = context
+            now = time.time()
+            if (
+                source == "max-interval"
+                and self.l2_active_window_seconds > 0
+                and now - float(state.get("last_active") or 0.0) >= self.l2_active_window_seconds
+            ):
+                state["l2_fire_at"] = 0.0
+                state["l2_source"] = ""
+                self._persist_scheduler_state(session_key)
+                return {"success": True, "skipped": True, "reason": "cold_session", "changed": []}
         result = self.consolidate(
             team_id=str(context.get("team_id") or ""), agent_id=str(context.get("agent_id") or ""),
             user_id=str(context.get("user_id") or ""), session_id=str(context.get("session_id") or session_key),
         )
-        if result.get("success"):
-            state["l2_pending"] = 0
-            # A first empty poll must not rate-limit the first real L1 event.
-            if not (not state.get("last_l2") and result.get("skipped")):
-                state["last_l2"] = time.time()
-            self._schedule_l2_flush(session_key, source="max-interval", **context)
-        else:
-            # Retry L2 on the maximum interval. Its durable cursor remains
-            # unchanged, so no L1 evidence is consumed by the failed run.
-            self._schedule_l2_flush(session_key, source="max-interval", **context)
-        self._persist_scheduler_state()
+        with self._scheduler_guard:
+            if result.get("success"):
+                state["l2_pending"] = 0
+                # A first empty poll must not rate-limit the first real L1 event.
+                if not (not state.get("last_l2") and result.get("skipped")):
+                    state["last_l2"] = time.time()
+            # Do not persist a fired timer when periodic polling is disabled.
+            if self._timer_key("l2", session_key) not in self._scheduler_timers:
+                state["l2_fire_at"] = 0.0
+                state["l2_source"] = ""
+            # Failed consolidation leaves the durable cursor untouched.
+            self._schedule_l2_flush(session_key, source="max-interval", **state["context"])
+            self._persist_scheduler_state(session_key)
         return result
 
     def resume_scheduled_work(self, session_key: str) -> None:
         """Re-arm durable pending L1/L2 work after provider initialization."""
-        if self._closing or self._closed:
-            return
-        key = str(session_key or "")
-        if not key:
-            return
-        self._load_scheduler_state(key)
-        # A scheduler checkpoint is only an optimization. L0 can contain a
-        # committed turn even when the process exited before the checkpoint
-        # was created or refreshed, so recover the requested key from SQLite
-        # even when no state file exists.
-        state = self._scheduler_state.get(key)
-        if state is None and not callable(self.l0_reader):
-            # Direct provider adapters have no durable L0 scheduler to
-            # recover.  Do not manufacture an empty state here: the explicit
-            # session-boundary path must remain able to ingest its supplied
-            # transcript.
-            return
-        if state is None and callable(self.l0_reader):
-            try:
-                probe = self.l0_reader(
-                    key,
-                    after_recorded_at_ms=0,
-                    limit=max(self.l1_batch_query, self.l1_threshold),
-                )
-                if not any(
-                    str(item.get("role") or "").lower() == "user"
-                    for item in probe
-                    if isinstance(item, Mapping)
-                ):
-                    # Do not create scheduler state for a session that never
-                    # committed user evidence. This preserves the provider's
-                    # no-synthetic-L0 contract.
-                    return
-            except Exception:
-                logger.warning(
-                    "SQLite L0 read failed while probing L1 scheduler state",
-                    exc_info=True,
-                )
+        with self._locks[f"scheduler:{session_key}"], self._scheduler_guard:
+            if self._closing or self._closed:
                 return
-        state = self._scheduler_state.setdefault(key, self._new_scheduler_state())
-        if callable(self.l0_reader):
-            try:
-                self._reconcile_l0_scheduler_state(key, state)
-            except Exception:
-                logger.warning(
-                    "SQLite L0 read failed while recovering L1 scheduler state",
-                    exc_info=True,
-                )
-        self._persist_scheduler_state()
+            key = str(session_key or "")
+            if not key:
+                return
+            if key not in self._scheduler_state:
+                self._load_scheduler_state(key)
+            # A scheduler checkpoint is only an optimization. L0 can contain a
+            # committed turn even when the process exited before the checkpoint
+            # was created or refreshed, so recover the requested key from SQLite
+            # even when no state file exists.
+            state = self._scheduler_state.get(key)
+            if state is None and not callable(self.l0_reader):
+                # Direct provider adapters have no durable L0 scheduler to
+                # recover.  Do not manufacture an empty state here: the explicit
+                # session-boundary path must remain able to ingest its supplied
+                # transcript.
+                return
+            if state is None and callable(self.l0_reader):
+                try:
+                    probe = self.l0_reader(
+                        key,
+                        after_recorded_at_ms=0,
+                        limit=max(self.l1_batch_query, self.l1_threshold),
+                    )
+                    if not any(
+                        str(item.get("role") or "").lower() == "user"
+                        for item in probe
+                        if isinstance(item, Mapping)
+                    ):
+                        # Do not create scheduler state for a session that never
+                        # committed user evidence. This preserves the provider's
+                        # no-synthetic-L0 contract.
+                        return
+                except Exception:
+                    logger.warning(
+                        "SQLite L0 read failed while probing L1 scheduler state",
+                        exc_info=True,
+                    )
+                    return
+            state = self._scheduler_state.setdefault(key, self._new_scheduler_state())
+            if callable(self.l0_reader):
+                try:
+                    self._reconcile_l0_scheduler_state(key, state)
+                except Exception:
+                    logger.warning(
+                        "SQLite L0 read failed while recovering L1 scheduler state",
+                        exc_info=True,
+                    )
 
-        for key, state in [(key, state)]:
             context = dict(state.get("context") or {})
             threshold = self._l1_trigger_threshold(state)
             if state.get("buffer"):
@@ -864,19 +887,23 @@ class MemoryPipelineManager:
                     self._schedule_l2_flush(key, source="max-interval", **context)
                 else:
                     self._schedule_l2_flush(key, source="delay-after-l1", **context)
+            self._persist_scheduler_state(key)
 
     def flush_session(self, session_key: str, *, run_l2: bool = False, **kwargs: Any) -> dict[str, Any]:
         """Flush one session without disturbing other sessions."""
-        state = self._scheduler_state.get(session_key)
-        if state is None:
-            # No turn has reached the scheduler for this key.  Legacy callers
-            # may still use the provider's explicit boundary extraction path.
-            return {"success": True, "skipped": True, "scheduler_seen": False, "written": []}
-        self._cancel_scheduler_timer("l1", session_key)
+        with self._scheduler_guard:
+            state = self._scheduler_state.get(session_key)
+            if state is None:
+                # No turn has reached the scheduler for this key.  Legacy callers
+                # may still use the provider's explicit boundary extraction path.
+                return {"success": True, "skipped": True, "scheduler_seen": False, "written": []}
+            self._cancel_scheduler_timer("l1", session_key)
         l1_result = self.flush_conversation(session_key, **kwargs)
         if l1_result.get("success") is False:
             return {**l1_result, "scheduler_seen": True}
-        if run_l2 and state.get("l2_pending"):
+        with self._scheduler_guard:
+            pending = state.get("l2_pending")
+        if run_l2 and pending:
             l2_result = self.run_l2(session_key, source="shutdown", **kwargs)
             return {
                 **l1_result,
@@ -1246,9 +1273,11 @@ class MemoryPipelineManager:
         except (OSError, ValueError, TypeError):
             return
 
-    def _persist_scheduler_state(self) -> None:
+    def _persist_scheduler_state(self, session_key: str | None = None) -> None:
         with self._scheduler_guard:
-            for key, state in list(self._scheduler_state.items()):
+            keys = self._scheduler_state if session_key is None else (session_key,)
+            for key in keys:
+                state = self._scheduler_state.get(key, {})
                 path = self._scheduler_file(key)
                 active = bool(
                     state.get("buffer")
@@ -1270,9 +1299,7 @@ class MemoryPipelineManager:
                             "context": dict(state.get("context") or {}),
                         },
                     }
-                    tmp = path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                    os.replace(tmp, path)
+                    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
                 except (OSError, TypeError, ValueError):
                     logger.warning("memory pipeline scheduler checkpoint write failed", exc_info=True)
 
@@ -1286,9 +1313,7 @@ class MemoryPipelineManager:
         data.setdefault("schema_version", 1)
         data.setdefault("scopes", {})
         data["scopes"].setdefault(key, {})["last_extraction_updated_time"] = cursor
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def _generation_log(self, layer: str, input_refs: Sequence[str], output_refs: Sequence[str], *, scope: str, scene_digest: str = "") -> None:
         try:
@@ -1298,9 +1323,16 @@ class MemoryPipelineManager:
             root.mkdir(parents=True, exist_ok=True)
             log_id = secrets.token_hex(8)
             path = root / f"{int(now * 1000)}__mid={len(input_refs)}__lid={log_id}.json"
-            path.write_text(json.dumps({"generation_id": log_id, "layer": layer, "scope": scope,
-                "input_refs": list(input_refs), "output_refs": list(output_refs),
-                "scene_digest": scene_digest, "created_at": time.time()}, ensure_ascii=False, indent=2), encoding="utf-8")
+            payload = {"generation_id": log_id, "layer": layer, "scope": scope,
+                       "input_refs": list(input_refs), "output_refs": list(output_refs),
+                       "scene_digest": scene_digest, "created_at": now}
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            if layer == "l2":
+                with self._provenance_lock:
+                    _atomic_write_text(path, text)
+                    self._provenance.record(path, payload, text)
+            else:
+                _atomic_write_text(path, text)
         except Exception:
             logger.warning("memory generation log write failed", exc_info=True)
 
@@ -1318,25 +1350,8 @@ class MemoryPipelineManager:
         Archived files keep their bytes and basename. Legacy batch-level logs
         cannot distinguish a rewrite from a move and do not grant access.
         """
-        result: dict[tuple[str, str], set[str]] = {}
-        root = self.atoms.root / "memory-generation-logs" / "v1" / "layer=l2"
-        for path in sorted(root.glob("**/*.json")):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(payload, Mapping) or payload.get("scope") != scope:
-                continue
-            digest = payload.get("scene_digest")
-            inputs = payload.get("input_refs")
-            outputs = payload.get("output_refs")
-            if (not isinstance(digest, str) or len(digest) != 64
-                    or not isinstance(inputs, list) or not all(isinstance(x, str) and x for x in inputs)
-                    or not isinstance(outputs, list) or len(outputs) != 1
-                    or not isinstance(outputs[0], str)):
-                continue
-            result[(outputs[0], digest)] = set(inputs)
-        return result
+        with self._provenance_lock:
+            return self._provenance.lookup(scope)
 
     def _scene_source_ids(self, provenance, filename: str, content: str) -> set[str]:
         return provenance.get((Path(filename).name, self._scene_digest(content)), set())
@@ -1525,11 +1540,7 @@ class MemoryPipelineManager:
                 ),
                 "last_fingerprint": str(batch.get("fingerprint") or ""),
             }
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            os.replace(tmp, path)
+            _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
         if changed and output_refs:
             self._generation_log(
                 "l3",
@@ -1596,10 +1607,13 @@ class MemoryPipelineManager:
 
     def scene_store(self, *, team_id: str = "", agent_id: str = "", user_id: str = "") -> ScenarioStore:
         scope = normalize_scope(team_id, agent_id, user_id)
-        if scope not in self._scenes:
-            self._scenes[scope] = ScenarioStore(self.root, scope=scope, max_scenes=self.max_scenes, prompt_mode=self.prompt_mode,
-                                                candidate_fulltext_k=self.candidate_fulltext_k, embedding=self.atoms.embedding)
-        return self._scenes[scope]
+        with self._scenes_lock:
+            if self._closed:
+                raise RuntimeError("Memory pipeline is closed")
+            if scope not in self._scenes:
+                self._scenes[scope] = ScenarioStore(self.root, scope=scope, max_scenes=self.max_scenes, prompt_mode=self.prompt_mode,
+                                                    candidate_fulltext_k=self.candidate_fulltext_k, embedding=self.atoms.embedding)
+            return self._scenes[scope]
 
     def ingest(self, messages: Sequence[Mapping[str, Any]], *, session_key: str = "", session_id: str = "", task_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", mode: str = "chat") -> dict[str, Any]:
         """Extract and persist one bounded L1 batch.
@@ -1752,7 +1766,7 @@ class MemoryPipelineManager:
                     except TypeError as exc:
                         # Keep third-party/legacy consolidators compatible with
                         # the pre-session_id callable contract.
-                        if "session_id" not in str(exc):
+                        if "unexpected keyword argument 'session_id'" not in str(exc):
                             raise
                         generated = self.consolidator(
                             atoms,
@@ -1818,8 +1832,8 @@ class MemoryPipelineManager:
                             raise ValueError("incomplete or ambiguous scene transactions")
                     elif len(generated) > 1:
                         raise ValueError("multiple scene transactions require input group names")
-                except Exception:
-                    logger.warning("LLM L2 consolidation failed; cursor retained for retry", exc_info=True)
+                except Exception as exc:
+                    logger.warning("LLM L2 consolidation failed; cursor retained for retry (%s)", type(exc).__name__)
                     return {
                         "success": False,
                         "failed": True,
@@ -1911,8 +1925,8 @@ class MemoryPipelineManager:
                     "latestCursor": cursor,
                 }
             latest = result.get("latestCursor", atoms[-1].updatedAt)
-            self._cursors[cursor_key] = latest
             self._save_cursor(cursor_key, latest)
+            self._cursors[cursor_key] = latest
             for filename, digest, ids in written_revisions:
                 self._generation_log("l2", sorted(ids), [filename], scope=scope, scene_digest=digest)
             return {"success": True, **result}
@@ -1943,26 +1957,29 @@ class MemoryPipelineManager:
         """Explicit conservative cleaner for old JSONL shards and SQLite rows."""
         cutoff = before or time.strftime("%Y-%m-%d", time.gmtime())
         removed_files = 0
-        for path in self.atoms.records_dir.glob("*.jsonl"):
-            if path.stem < cutoff:
-                try:
-                    path.unlink(); removed_files += 1
-                except OSError:
-                    logger.warning("L1 cleaner could not remove %s", path, exc_info=True)
-        # Keep small stores intact as required by the architecture.
-        count = int(self.atoms._conn.execute("SELECT COUNT(*) FROM l1_records").fetchone()[0])
-        removed_rows = 0
-        if count > max_records:
-            with self.atoms._conn:
-                rows = self.atoms._conn.execute("SELECT id FROM l1_records WHERE updated_time < ?", (cutoff,)).fetchall()
-                if len(rows) <= count * 0.8:
-                    for row in rows:
-                        self.atoms._conn.execute("DELETE FROM l1_fts WHERE id=?", (row[0],))
-                        self.atoms._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (row[0],))
-                        self.atoms._delete_vector(row[0])
-                        self.atoms._conn.execute("DELETE FROM l1_records WHERE id=?", (row[0],))
-                    removed_rows = len(rows)
-        return {"removed_files": removed_files, "removed_rows": removed_rows}
+        with self.atoms._lock:
+            if self.atoms._closed:
+                return {"removed_files": 0, "removed_rows": 0}
+            for path in self.atoms.records_dir.glob("*.jsonl"):
+                if path.stem < cutoff:
+                    try:
+                        path.unlink(); removed_files += 1
+                    except OSError:
+                        logger.warning("L1 cleaner could not remove %s", path, exc_info=True)
+            # Keep small stores intact as required by the architecture.
+            count = int(self.atoms._conn.execute("SELECT COUNT(*) FROM l1_records").fetchone()[0])
+            removed_rows = 0
+            if count > max_records:
+                with self.atoms._conn:
+                    rows = self.atoms._conn.execute("SELECT id FROM l1_records WHERE updated_time < ?", (cutoff,)).fetchall()
+                    if len(rows) <= count * 0.8:
+                        for row in rows:
+                            self.atoms._conn.execute("DELETE FROM l1_fts WHERE id=?", (row[0],))
+                            self.atoms._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (row[0],))
+                            self.atoms._delete_vector(row[0])
+                            self.atoms._conn.execute("DELETE FROM l1_records WHERE id=?", (row[0],))
+                        removed_rows = len(rows)
+            return {"removed_files": removed_files, "removed_rows": removed_rows}
 
     def delete_session(self, session_id: str, *, team_id: str = "", user_id: str = "", agent_id: str = "") -> int:
         """Remove current L1 rows derived from one L0 session.
@@ -1973,17 +1990,20 @@ class MemoryPipelineManager:
         """
         if not session_id:
             return 0
-        rows = self.atoms._conn.execute(
-            "SELECT id FROM l1_records WHERE session_id=?"
-            + (" AND team_id=?" if team_id else "")
-            + (" AND user_id=?" if user_id else "")
-            + (" AND agent_id=?" if agent_id else ""),
-            tuple(x for x in (session_id, team_id if team_id else None, user_id if user_id else None, agent_id if agent_id else None) if x is not None),
-        ).fetchall()
-        removed = 0
-        for row in rows:
-            removed += int(self.atoms.delete(str(row[0])))
-        return removed
+        with self.atoms._lock:
+            if self.atoms._closed:
+                return 0
+            rows = self.atoms._conn.execute(
+                "SELECT id FROM l1_records WHERE session_id=?"
+                + (" AND team_id=?" if team_id else "")
+                + (" AND user_id=?" if user_id else "")
+                + (" AND agent_id=?" if agent_id else ""),
+                tuple(x for x in (session_id, team_id if team_id else None, user_id if user_id else None, agent_id if agent_id else None) if x is not None),
+            ).fetchall()
+            removed = 0
+            for row in rows:
+                removed += int(self.atoms.delete(str(row[0])))
+            return removed
 
     def recall(self, query: str, *, team_id: str = "", user_id: str = "", agent_id: str = "", session_id: str = "", task_id: str = "", limit: int | None = None, **options: Any) -> list[Atom]:
         return self.atoms.search(query, limit=limit, team_id=team_id, user_id=user_id, agent_id=agent_id, session_id=session_id, task_id=task_id, **options)
@@ -2004,15 +2024,13 @@ class MemoryPipelineManager:
                 except Exception:
                     pass
             self._scheduler_timers.clear()
-            pending = [
-                (key, dict(state.get("context") or {}))
-                for key, state in self._scheduler_state.items()
-            ]
         # Wait for any timer callback already inside a layer queue, then keep
         # both queues blocked until SQLite has been closed and _closed is set.
         with self._l1_job_lock, self._l2_job_lock:
-            for key, context in pending if flush else ():
-                state = self._scheduler_state.get(key) or {}
+            with self._scheduler_guard:
+                pending = list(self._scheduler_state.items()) if flush else []
+            for key, state in pending:
+                context = dict(state.get("context") or {})
                 try:
                     if state.get("buffer") or (
                         callable(self.l0_reader)
@@ -2030,7 +2048,9 @@ class MemoryPipelineManager:
                 self._persist_scheduler_state()
             with self._scheduler_guard:
                 self._closed = True
-            for store in self._scenes.values():
+            with self._scenes_lock:
+                stores = list(self._scenes.values())
+            for store in stores:
                 store.close()
             self.atoms.close()
 
