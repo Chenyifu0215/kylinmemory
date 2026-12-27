@@ -1,38 +1,39 @@
 # kylinmemory
 
-**给 AI 助手加上跨会话记忆。** 用户今天说「以后请叫我小王」，明天打开新对话，应用仍能查到这个称呼，也能追溯它来自哪条消息。
+**给 AI 助手加上可追溯的跨会话记忆。** 用户今天说「以后请叫我小王」，明天开启新会话时，应用仍能查到这条偏好，并能定位它出自哪一条原始消息。
 
-kylinmemory 是一个可嵌入 Python 应用的本地记忆组件。它负责记录对话、提取事实、整理主题，并在下一次提问时返回相关上下文。你的应用负责把这些信息交给模型，生成回复。
+kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Python 应用，也能通过 CLI、JSON Lines 常驻子进程或 MCP 协议接入任意语言的 AI 应用。它负责记录对话、提取事实、整理主题、维护用户画像，并在每次提问前返回相关上下文；你的应用只需将这些上下文连同问题交给模型生成回复。
 
-[快速上手](#快速上手) · [离线记录](#离线记录与补提交) · [接入应用](#接入应用) · [功能详解](#功能详解) · [如何选择记忆方案](#如何选择记忆方案) · [按模块验证](#按模块验证) · [完整使用参考](docs/usage.md)
+[快速上手](#快速上手) · [离线记录与补提交](#离线记录与补提交) · [接入应用](#接入应用) · [功能全景](#功能全景) · [如何选择记忆方案](#如何选择记忆方案) · [按模块验证](#按模块验证) · [完整使用参考](docs/usage.md)
 
 ## 它能记住什么？
 
-| 用户的需求 | kylinmemory 怎么做 | 应用可以怎么用 |
+| 用户的表达 | kylinmemory 的处理方式 | 应用获得的能力 |
 |---|---|---|
-| 「以后叫我小王，回答尽量简短。」 | 从对话提取带来源的事实，将稳定偏好写入用户画像 | 换会话后沿用称呼和表达偏好 |
-| 「原定周五发布，现在改到下周一。」 | 检测新旧事实的冲突，记录有效时间和替代关系 | 查询当前计划，或按时间回查之前的安排 |
-| 「上次讨论的发布方案进展如何？」 | 将相关事实按主题整理成场景，回顾时补充有来源可核对的摘要 | 同时提供具体决定和项目背景 |
-| 「你为什么认为我同意了？」 | 保留原始消息，并为结构化记忆记录来源消息 ID | 回查用户原话，核实模型的提取结果 |
+| 「以后叫我小王，回答尽量简短。」 | 提取带来源的事实，并将稳定偏好写入加密用户画像 | 换会话后自动沿用称呼与表达习惯 |
+| 「原定周五发布，现在改到下周一。」 | 检测新旧事实冲突，记录有效时间与替代链 | 默认获取最新安排，也可按时间点回查旧计划 |
+| 「上次讨论的发布方案进展如何？」 | 将分散事实按主题归档为 Markdown 场景并校验来源 | 同时召回具体决定与完整项目背景 |
+| 「你为什么认为我同意了？」 | 保留原始会话记录，并为每条记忆绑定来源消息 ID | 一键回溯用户原话，核实模型提取结果 |
 
 ## 快速上手
 
-安装需要 **Python 3.11+**。只想保存对话，可以在安装后直接[离线记录](#离线记录与补提交)。要从对话中提取事实和更新画像，再配置支持工具调用的聊天模型。下面使用全文检索，无需额外部署向量服务。
+运行环境需要 **Python 3.11+**。如果只想先在本地保存对话，安装后可直接看[离线记录与补提交](#离线记录与补提交)；若要自动提取事实与更新画像，再配置一个支持工具调用（Tool Calling）的聊天模型即可。默认示例使用内置全文检索，无需部署向量服务。
 
 ### 1. 安装
 
-在项目根目录执行。以下命令适用于 Bash 或 Zsh。
+在项目根目录执行（适用于 Bash / Zsh）：
 
 ```bash
 python -m pip install .
 kylinmemory --help
 ```
 
-也可以用 `python -m kylinmemory` 运行相同的命令。例如，`python -m kylinmemory observe --help` 会显示写入选项。
+- 如需接入 MCP 客户端或原生 Anthropic 接口，可按需安装可选依赖：`python -m pip install '.[mcp]'` 或 `python -m pip install '.[anthropic]'`。
+- 安装后提供两个命令入口：`kylinmemory`（也可通过 `python -m kylinmemory` 调用）用于记忆读写与服务，`kylinmemory-profile` 用于独立查看与管理加密用户画像。
 
 ### 2. 配置模型
 
-为演示创建独立的数据目录。在同一个终端中执行以下命令，把密钥替换为自己的值。
+先为演示创建一个独立的数据目录，并在当前终端设置模型密钥：
 
 ```bash
 export KYLINMEMORY_HOME="$HOME/.kylinmemory-demo"
@@ -40,7 +41,7 @@ mkdir -p "$KYLINMEMORY_HOME"
 export OPENAI_API_KEY='your-api-key'
 ```
 
-将以下内容保存到 `$KYLINMEMORY_HOME/config.yaml`，把 `your-model-name` 换成模型名，`base_url` 换成服务的 API 基础地址。
+将以下最小配置保存为 `$KYLINMEMORY_HOME/config.yaml`，并将 `your-model-name` 与 `base_url` 替换为你的实际模型服务：
 
 ```yaml
 model:
@@ -60,7 +61,7 @@ user_profile:
   enabled: true
 ```
 
-数据文件保存在本地。使用远程模型时，相关对话和记忆内容会发给你配置的服务。建议先用示例对话试跑。
+> 数据文件默认保存在本地；使用远程模型时，相关对话与记忆文本会发送至你配置的模型服务，建议先用示例对话验证。
 
 ### 3. 写入一轮对话，换个会话查回来
 
@@ -69,29 +70,28 @@ kylinmemory --user demo --session first observe '请记住，以后叫我小王�
 kylinmemory --user demo --session second recall '小王' --limit 3
 ```
 
-两条命令使用同一个用户和数据目录，只改变会话名。模型可用时，第一条命令退出时会提交记忆。第二条返回 JSON 数组，提取成功后可以在 `content` 中看到称呼，在 `source_message_ids` 中看到来源消息编号。
+两条命令共用同一个用户与数据目录，仅切换了会话名。模型可用时，第一条命令退出前会自动提交记忆；第二条返回 JSON 数组，可在 `content` 中看到提取结果，在 `source_message_ids` 中看到来源消息编号。
 
-如果返回 `[]`，先运行 `kylinmemory --user demo --session first status`。若 `l0` 大于 0 而 `l1` 为 0，说明已有对话证据，但还没有结构化记忆。检查模型地址、密钥、工具调用支持和终端日志。开新终端后记得重新设置上面的环境变量。
+若返回 `[]`，请先运行 `kylinmemory --user demo --session first status`：当 `l0 > 0` 且 `l1 == 0` 时，说明原始对话已落盘但尚未完成提取，可检查模型地址、密钥、工具调用支持或重新导出环境变量。
 
 ### 离线记录与补提交
 
-无需额外参数。未指定数据目录时默认使用 `~/.kylinmemory/`。找不到可用的提取模型时，`observe` 和 `ingest`（含 `--backfill`）会在本地保存对话和 L0 证据，提示稍后提交，跳过本轮模型重试。配置好模型后，沿用原来的数据目录、用户和会话名。
+未配置可用模型时，`observe` 和 `ingest`（含 `--backfill`）会自动转为本地记录：仅保存原始对话与 L0 证据，跳过本轮重试并提示稍后提交（默认数据目录为 `~/.kylinmemory/`）。配置好模型后，使用相同的数据目录、用户和会话名执行 `commit` 即可补做提取：
 
 ```bash
 kylinmemory --user demo --session offline observe '请记住，我喜欢简短的周报。'
 kylinmemory --user demo --session offline status
-# 配置好模型后再执行
+# 配置好模型后补提交并检索
 kylinmemory --user demo --session offline commit
 kylinmemory --user demo --session offline recall '周报'
 ```
 
-[查询命令](docs/usage.md#查询已有记忆)不会触发积压对话的提取。离线写入后，`status` 可以看到 L0 记录，`recall` 要等提取完成后才能搜到新事实。
-
-如果已经配好模型，但这一次只想保存对话，可以给 `observe` 或 `ingest` 加上 `--no-flush` 跳过模型检测和调用。[查看离线使用说明](docs/usage.md#离线记录与补提交)
+- [查询命令](docs/usage.md#查询已有记忆)（`status`、`recall`、`context`、`scenes`、`read-scene`）以只读模式运行，不会触发积压对话的提取或产生空会话；离线写入后 `status` 可看到 L0 数量，`recall` 需等 `commit` 完成后才能检索新事实。
+- 即使已配置模型，若本次只想快速落盘对话，也可给 `observe` 或 `ingest` 加上 `--no-flush` 跳过模型探测与提取。详见[离线使用说明](docs/usage.md#离线记录与补提交)。
 
 ## 接入应用
 
-在生成回复**之前**调用 `context()`，在一轮对话**结束后**调用 `observe()`。下面的 Python 示例沿用上面的演示数据，助手回复用固定文本代替。
+在生成回复**之前**调用 `context()` 获取背景，在对话**结束后**调用 `observe()` 记录本轮交互。下面沿用前面的演示数据：
 
 ```python
 from kylinmemory import MemorySystem
@@ -99,135 +99,136 @@ from kylinmemory import MemorySystem
 with MemorySystem(user_id="demo", session_id="third") as memory:
     question = "你还记得我希望你怎么称呼我吗？"
     context = memory.context(question)
-    print(context["system"])           # 用户画像和场景导航
-    print(context["request_context"])  # 仅供本次回答参考的记忆
+    print(context["system"])           # 用户画像与场景导航
+    print(context["request_context"])  # 供本次回答参考的记忆召回
 
-    # 接入时，将上述上下文和问题交给你的模型，再记录实际回复。
+    # 实际接入时，将上述上下文与问题交给模型，再记录真实回复
     memory.observe(question, "你希望我叫你小王。")
 ```
 
-这个例子里，称呼可能已经出现在 `system` 的画像中。全文检索依赖关键词，问题里没出现「小王」时，`request_context` 可能为空。想直接查看匹配的事实，可以调用 `memory.recall("小王")`。
+上例中，称呼通常已出现在 `system` 的用户画像里；全文检索依赖关键词匹配，若问题本身未出现「小王」，`request_context` 可能为空，直接按词查事实可调用 `memory.recall("小王")`。若需在当前实例中立即生效，可在 `observe()` 后显式调用 `memory.commit()`；若需立即归档场景，再调用 `memory.consolidate()`。
 
-需要在同一个实例中立即查看新记忆时，在 `observe()` 后调用 `memory.commit()`。场景整理另行调度，需要立即生成时调用 `memory.consolidate()`。
-
-| 你正在使用 | 接入方式 |
+| 使用场景 | 推荐接入方式 |
 |---|---|
-| 其他语言或常驻进程 | 用 [JSON Lines](docs/usage.md#json-lines-服务) 通过标准输入输出连续读写 |
-| 支持 MCP 的客户端 | 安装 `python -m pip install '.[mcp]'`，按 [MCP 配置](docs/usage.md#mcp) 启动 |
-| 已有聊天记录 | 用 [`ingest()`](docs/usage.md#python-api) 或 [CLI](docs/usage.md#导入历史对话) 导入，首次回填可保留历史时间戳 |
-| 需要按语义搜索 | 参考 [向量检索配置](examples/config.yaml) 接入 Embeddings 服务 |
+| 其他语言或常驻进程 | 通过 [JSON Lines 服务](docs/usage.md#json-lines-服务)（`kylinmemory serve`）经 stdin/stdout 连续读写 |
+| 支持 MCP 的客户端 | 安装 `'.[mcp]'` 后按 [MCP 配置](docs/usage.md#mcp) 启动 `kylinmemory mcp` |
+| 导入已有聊天记录 | 使用 [ingest()](docs/usage.md#python-api) 或 [CLI ingest](docs/usage.md#导入历史对话)，首次导入空会话可加 `--backfill` 保留历史时间戳 |
+| 需要按语义召回 | 参考 [向量检索配置](examples/config.yaml) 接入 OpenAI 兼容 Embeddings 服务 |
+| 独立管理用户画像 | 使用 `kylinmemory-profile`（支持 `init`、`onboard`、`show`、`prompt`、`delete`） |
 
-## 功能详解
+## 功能全景
 
-[四层记忆](#从对话到长期记忆) · [检索与上下文](#从问题到回答上下文) · [调度、技能与集成](#持续运行与应用集成)
+[四层记忆架构](#四层记忆架构) · [检索与上下文构建](#检索与上下文构建) · [调度、工具与集成能力](#调度工具与集成能力)
 
-以项目助手为例。周一，用户说「星桥项目周五发布」。周三又说「支付联调还没完成，发布改到下周一」。应用需要回答三个问题。现在什么时候发布？为什么延期？最初的发布日期出自哪条消息？
+![KylinMemory 四层记忆架构：对话证据、原子事实、场景文档和加密画像的写入、溯源与召回流程][memory-architecture]
 
-下面按功能目录介绍这条信息如何被记录、更新和检索。点击模块名可查看对应源码。
+以一个项目助手场景为例：周一用户说「星桥项目周五发布」，周三又补充「支付联调还没完成，发布改到下周一」。应用需要准确回答**当前发布时间、延期原因，以及最初日期出自哪条原话**。下面按模块说明这条信息如何流经整个系统（点击模块名可查看源码）。
 
-### 从对话到长期记忆
+### 四层记忆架构
 
 #### L0 · 会话记录与证据追溯 — [conversation](src/kylinmemory/conversation/)
 
-- **保留原始对话。** `observe()` 写入一轮消息，`ingest()` 可批量导入已有聊天记录。完整消息存入 `state.db`，支持按会话读取和全文搜索。
-- **增量采集证据。** 记录器从上次采集位置继续处理，过滤已注入的记忆片段和部分消息元数据，将清理后的文本与消息编号写入 `l0_memory.db`。这一步无需调用向量模型。
-- **回查用户原话。** 拿到一条记忆的 ID 后，可通过 `memory_trace_evidence` 查找对应的用户消息和时间。复盘延期原因时，可以核对用户究竟说了什么。
+- **原始对话存储**：`observe()` 记录单轮对话，`ingest()` 批量导入历史消息；完整对话存入 `state.db`，支持按会话读取与全文搜索。
+- **增量证据采集**：记录器按游标增量扫描新消息，自动剥离已注入的记忆标签与冗余元数据，将干净的对话文本和消息 ID 写入 `l0_memory.db`（全程不依赖向量模型）。
+- **原话溯源**：拿到任意记忆 ID 后，可通过 `memory_trace_evidence` 回查原始用户消息与时间戳，方便核验模型提取是否准确。
 
 #### L1 · 事实提取与版本管理 — [atom](src/kylinmemory/atom/)
 
-模型通过工具调用把对话拆成可单独检索的记录。每条记录可携带类型、优先级、实体、来源消息编号和有效期。
+模型通过工具调用将对话拆分为可独立检索的原子记忆，每条记录可携带类型、优先级、实体、来源消息 ID 和有效时间区间。
 
-| 提取模式 | 提取内容 | 适用场景 |
+| 提取模式 | 提取重点 | 适用场景 |
 |---|---|---|
-| `chat` | 用户特征、事件经历、长期指令 | 个人助理、长期对话 |
-| `code` | 工作事实、任务、方法、产物 | 编程助手、项目协作 |
+| `chat` | 用户特征、事件经历、长期指令 | 个人助理、长期伴随对话 |
+| `code` | 工作事实、任务状态、工作方法、产物 | 编程助手、研发协作 |
 
-写入前，系统查找可能重复或冲突的旧记录，支持新增、跳过、更新和合并。若模型将改期识别为更新，新记录会关联被替代的版本。默认查询获取当前有效事实，复盘时可用 `as_of` 查询指定时刻，或用 `include_superseded=True` 检索已被替代的记录。
+写入前系统会自动检索潜在重复或冲突记录，支持新增、跳过、更新与合并。例如改期被识别为更新后，新记录会链接被替代的旧版本；默认检索返回当前有效事实，复盘时可通过 `as_of` 查询历史时刻，或用 `include_superseded=True` 查看已替代记录。
 
 #### L2 · 主题整理与场景归档 — [scene](src/kylinmemory/scene/)
 
-场景把分散在多次对话里的相关事实整理为 Markdown 文档。例如，「星桥发布」可以同时包含原定日期、支付联调进度和改期决定。
+将分散在多轮对话中的相关事实按主题整理为可读的 Markdown 场景文档（例如把原定日期、联调阻塞与改期决定归档到「星桥发布」）。
 
-- **持续整理。** 支持新建、更新和合并场景。`scenes()` 返回导航列表，`read_scene(filename)` 读取正文。活跃场景达到容量上限时，系统将冷门场景移入归档，保留全文。
-- **核对来源。** 在工具读取、请求级召回和画像更新时，系统核对场景修订记录与来源事实。手动修改的 Markdown 仍可在本地查看，但缺少匹配的修订记录时，无法通过这些校验。
+- **持续维护与冷热分层**：支持新建、更新和合并场景；`scenes()` 返回场景导航，`read_scene(filename)` 读取正文。活跃场景超过上限时，冷门场景会自动归档并保留全文。
+- **来源与修订校验**：工具读取、请求级召回和画像更新都会核对场景修订记录与来源事实；手动修改的 Markdown 仍可本地查看，但缺少有效修订记录时不会通过自动注入校验。
 
-#### L3 · 用户画像与偏好管理 — [user_profile](src/kylinmemory/user_profile/)
+#### L3 · 用户画像与偏好管理 — [user\_profile](src/kylinmemory/user_profile/)
 
-用户说「项目周报先给结论，再列风险」，这是后续多个项目都可能用到的偏好。画像模块从已有记忆中提取偏好，按用户保存，并将适用字段提供给后续会话。
+将跨项目通用的稳定偏好（如「周报先给结论，再列风险」）按用户结构化沉淀，并在后续会话中按需注入。
 
-- **明确表达优先。** 低置信度推断会被拒绝。与用户明确填写或确认的信息冲突时，推断不能直接覆盖原值。
-- **动态信息随时间调整。** 生成画像视图时，部分动态字段的推断置信度会随时间衰减。用户明确声明的值不参与这项衰减。
-- **控制画像内容。** 支持按字段限制存储或推断。限制作用于画像层，原始聊天记录需要单独管理。
+- **明确表达优先与时间衰减**：拒绝低置信度推断，且推断不得覆盖用户明确填写或确认的字段；生成画像视图时，部分动态字段的推断置信度会随时间自然衰减，显式声明不受影响。
+- **加密存储与独立管理**：画像文件在本地加密保存，支持按字段限制存储或推断；可通过内置 `kylinmemory-profile` CLI 完成密钥初始化（`init`）、三问引导冷启动（`onboard`）、解密查看（`show`）、提示词渲染（`prompt`）及删除（`delete`）。
 
-### 从问题到回答上下文
+### 检索与上下文构建
 
 #### 混合检索与多跳关联 — [retrieval](src/kylinmemory/retrieval/) · [atom/storage.py](src/kylinmemory/atom/storage.py)
 
-| 查询方式 | 实现方法 | 适合的问题 |
+| 检索方式 | 实现机制 | 典型适用问题 |
 |---|---|---|
-| 全文检索 | SQLite FTS5 匹配关键词，无需向量服务 | 已知项目名「星桥」或具体术语「支付联调」 |
-| 混合检索 | 启用向量后，按加权倒数排名融合（RRF）合并关键词与语义候选，再结合优先级和新近程度排序 | 用「上线推迟」查找原文中写作「发布改期」的记录 |
-| 多跳检索 | 从直接命中的事实出发，沿共享实体、因果或从属关系最多扩展两跳，按图关联度补充一条相关记录 | 从发布计划查找关联的阻塞任务，即使两条记录的措辞不同 |
+| 全文检索 | 基于 SQLite FTS5 匹配关键词，零外部依赖 | 已知项目名「星桥」或术语「支付联调」 |
+| 混合检索 | 启用向量后，用加权倒数排名融合（RRF）合并词法与语义候选，再结合优先级与新近度重排 | 用「上线推迟」命中原文写作「发布改期」的记录 |
+| 多跳检索 | 从直接命中出发，沿共享实体、因果或从属关系最多扩展两跳，按图关联度补充相关事实 | 从发布计划自动关联出措辞不同的阻塞任务 |
 
-多跳检索需要已有直接命中和关联关系，且返回上限至少为 2。可用 `memory.recall("星桥", limit=5, multi_hop=True)` 开启。
+多跳检索要求已有直接命中与图谱关联且返回上限 ≥ 2，可通过 `memory.recall("星桥", limit=5, multi_hop=True)` 或 CLI 的 `recall --multi-hop` 开启。
 
-**核实一条记忆的来源。** 下面沿用快速上手的「小王」示例，逐条对照提取结果和用户原话。检索按相关性排序，第一条不一定是最早的记录。
+**回溯记忆来源示例**（沿用前文「小王」演示数据，按相关性排序）：
 
 ```python
 import json
 from kylinmemory import MemorySystem
 
 with MemorySystem(user_id="demo", session_id="review") as memory:
-    hits = memory.recall("小王", limit=3)
-    for hit in hits:
-        result = memory.call_memory_tool(
-            "memory_trace_evidence", {"atom_id": hit["id"]}
-        )
-        print(hit["content"], json.loads(result))
+    for hit in memory.recall("小王", limit=3):
+        evidence = memory.call_memory_tool("memory_trace_evidence", {"atom_id": hit["id"]})
+        print(hit["content"], json.loads(evidence))
 ```
 
-#### 按请求构建上下文 — [memory](src/kylinmemory/memory/) · [runtime.py](src/kylinmemory/runtime.py)
+#### 按请求构建上下文与内置工具 — [memory](src/kylinmemory/memory/) · [runtime.py](src/kylinmemory/runtime.py)
 
-`context()` 会根据当前问题选择检索策略。纯寒暄或简单确认会跳过本次检索，事实类问题查找具体记录，回顾和规划类问题还可补充通过来源校验的场景摘要。
+`context()` 会先对用户问题做意图路由：寒暄或简单确认直接跳过检索，事实提问精确查找原子记录，回顾或规划类问题再补充通过来源校验的场景摘要。
 
-| 返回字段 | 内容 | 建议用途 |
+| 返回字段 | 内容 | 使用建议 |
 |---|---|---|
-| `system` | 用户画像和场景导航 | 提供相对稳定的背景 |
-| `request_context` | 已标明用途的本次召回内容 | 随当前问题提供给模型，作为参考资料 |
-| `recall` | 包装前的召回文本 | 调试或自行组织提示词，避免与 `request_context` 重复传入 |
+| `system` | 用户画像与 L2 场景导航 | 放入系统提示词，提供稳定的长期背景 |
+| `request_context` | 已加防注入围栏的本次召回内容 | 随当前用户问题一起传给模型作为参考 |
+| `recall` | 未包装的原始召回文本 | 用于调试或自定义拼装，避免与 `request_context` 重复传入 |
 
-### 持续运行与应用集成
+面向 Agent 调用（Python `call_memory_tool`、MCP 及宿主插件），内置 4 个受控记忆工具，返回值均经过脱敏与长度截断：
+- `memory_search`：在当前作用域按关键词、类型、时间点（`as_of`）、历史版本或多跳图谱检索记忆。
+- `memory_read_scene`：按文件名读取已列出且通过校验的 L2 场景正文。
+- `memory_trace_evidence`：根据记忆 ID 回查对应的 L0 用户原话与时间戳。
+- `memory_manage`：在宿主明确授权下执行遗忘（`forget`）或纠正（`correct`，需附带当前会话用户消息证据）。
 
-| 功能模块 | 工作方式与使用建议 |
+### 调度、工具与集成能力
+
+| 模块 | 核心能力与使用方式 |
 |---|---|
-| [pipeline](src/kylinmemory/pipeline/) · 调度与恢复 | 按对话轮数或空闲时间触发提取，单独调度场景整理。持久化处理进度和待办状态，重启后可恢复调度。提取和场景请求遇到临时错误时按配置退避重试。 |
-| [llm](src/kylinmemory/llm/) · 模型接入 | 支持单独配置聊天模型和嵌入模型。已有应用可用 `client=` 复用兼容客户端，或用 `main_runtime=` 回调提供当前模型配置。 |
-| [skills](src/kylinmemory/skills/) · 工作方法导出 | 在 `code` 模式下预览有证据的工作方法。导出同一版本需两个不同会话、不同运行 ID 的用户成功确认。方法或场景变化后需重新确认。导出结果为 JSON，不会执行步骤。[查看确认流程](docs/usage.md#导出已验证的工作方法) |
-| [interfaces](src/kylinmemory/interfaces/) · 外部接口 | 命令行适合单次操作，JSON Lines 适合常驻进程，MCP 提供工具调用。已有宿主可通过[插件模板](src/kylinmemory/plugin_template/)注册记忆服务。[旧插件入口](src/kylinmemory/integration/)保留兼容。 |
-| [security](src/kylinmemory/security/) · 上下文与工具防护 | 清理嵌套的记忆标记，对工具输出和部分错误日志中的敏感字段脱敏。配合[记忆工具](src/kylinmemory/memory/layered.py)限制修改权限。纠正或遗忘需要宿主明确授权，纠正还需当前会话的用户消息作为证据。 |
-| [common](src/kylinmemory/common/) · 运行配置与诊断 | 统一处理数据目录、配置、时区和诊断日志。SQLite 无法启用 WAL 时，对已知兼容性错误回退到传统日志模式。 |
+| [pipeline](src/kylinmemory/pipeline/) · 调度与恢复 | 按对话轮数或空闲时长自动触发 L1 提取，独立调度 L2 场景整理；持久化检查点与待办队列，重启可恢复，临时失败按配置退避重试。 |
+| [llm](src/kylinmemory/llm/) · 多模型接入 | 支持 OpenAI 兼容接口与原生 Anthropic 协议，可分别配置聊天、提取与嵌入模型；也支持通过 `client=` 复用宿主客户端或通过 `main_runtime=` 动态跟随配置。 |
+| [skills](src/kylinmemory/skills/) · 工作方法导出 | 在 `code` 模式下预览有证据支撑的工作方法；导出需满足「两个不同会话、不同运行 ID」的用户成功确认，内容变化后需重新确认，导出结果为纯 JSON 不会自动执行。[查看确认流程](docs/usage.md#导出已验证的工作方法) |
+| [interfaces](src/kylinmemory/interfaces/) · 外部接口 | 提供 CLI、JSON Lines 常驻服务与 MCP stdio 服务；宿主应用可通过 `kylinmemory install-plugin` 或[插件模板](src/kylinmemory/plugin_template/)集成，并保留[旧插件入口](src/kylinmemory/integration/)兼容。 |
+| [security](src/kylinmemory/security/) · 安全防护 | 注入时自动添加上下文围栏并清理嵌套记忆标记，对工具输出与敏感错误日志脱敏，严格约束 `memory_manage` 的写入授权。 |
+| [common](src/kylinmemory/common/) · 配置与运维 | 统一管理数据目录、配置归一化、时区与诊断日志；当 SQLite 无法启用 WAL 时，对已知文件系统兼容性错误自动回退至传统日志模式。 |
 
-日常维护可运行 `kylinmemory --user demo sleep-consolidate`，检查过期临时记忆、疑似重复项和画像状态。巡检仅生成报告，不会自动删除或合并记录。重复项检查依赖已有向量索引，范围和限制见[巡检说明](docs/usage.md#json-lines-服务)。
+日常维护可运行 `kylinmemory --user demo sleep-consolidate` 巡检过期临时记忆、疑似重复项与画像状态。该命令以 `report_only` 模式运行，仅输出报告而不自动删改数据（重复项检测依赖已有向量索引，详见[巡检说明](docs/usage.md#json-lines-服务)）。
 
 ## 如何选择记忆方案
 
-| 常见做法 | 什么时候已经够用 | kylinmemory 增加了什么 |
+| 常见方案 | 已经够用的场景 | kylinmemory 带来的增量价值 |
 |---|---|---|
-| 只保留最近几轮对话 | 问题都围绕当前会话 | 换会话或重启后仍可查找旧事实，无需每次重放整段历史 |
-| 持续改写一份摘要 | 只关心大致进展 | 将事实和主题摘要分开保存，方便核对原话、追踪修订和回查历史 |
-| 只按向量相似度找对话片段 | 主要需求是找到语义相近的原文 | 支持全文检索、可选向量检索和关联图多跳召回，还能按用户、任务和有效时间筛选事实 |
+| 仅保留最近几轮对话 | 问题始终围绕当前会话 | 跨会话、跨重启检索旧事实，无需每次重放整段历史 |
+| 滚动改写单一摘要 | 只关心粗粒度进展 | 事实与主题摘要分层保存，支持原话溯源、冲突修订与历史回查 |
+| 仅按向量找历史片段 | 只需召回语义相近的原文 | 融合全文检索、可选向量检索与图谱多跳关联，并支持按用户、任务与有效时间精确筛选 |
 
-这些能力需要额外的模型调用和本地存储。事实提取、冲突判断和摘要质量取决于所选模型。对于一次性问答，直接保留最近几轮对话通常更简单。
+> 分层提取、冲突裁决与摘要质量依赖所选模型，并会带来额外模型调用与本地存储开销；若只需处理一次性问答，直接保留最近几轮对话会更简单。
 
 ## 数据与隐私
 
-- 默认数据目录为 `~/.kylinmemory/`，可用 `KYLINMEMORY_HOME` 或 `--home` 指定。一个目录由一个运行实例负责调度。
-- 用户画像加密保存，原始对话和其他记忆文件不在该加密范围内。备份时请一并保存画像密钥。
-- 同一团队和助手的场景由多个用户共享。需要完全隔离时，请使用不同的数据目录，详见[存储与隔离说明](docs/usage.md#记忆层与存储)。
+- 默认数据目录为 `~/.kylinmemory/`，可通过 `KYLINMEMORY_HOME` 或 `--home` 指定；同一个数据目录建议由单个运行实例负责调度。
+- 用户画像在本地加密存储，原始对话与其他记忆库不在该加密范围内，备份数据时请一并妥善保存画像密钥。
+- 同一团队与助手下的 L2 场景在多用户间共享；如需完全隔离，请为不同主体分配独立数据目录，详见[存储与隔离说明](docs/usage.md#记忆层与存储)。
 
 ## 按模块验证
 
-在源码仓库根目录安装开发依赖后，可直接选择要验证的模块。以下以检索模块为例。
+在源码仓库根目录安装开发依赖后，可按需单独验证任意模块（以下以 `retrieval` 为例）：
 
 ```bash
 uv sync --locked --extra dev
@@ -236,6 +237,8 @@ bash scripts/run_tests.sh --unit retrieval -q
 bash scripts/run_tests.sh --module retrieval -q
 ```
 
-`--unit` 检查模块本身的行为，`--module` 覆盖该目录下的全部测试。将模块名换成 `all`，脚本会为每组测试启动独立进程。[查看模块清单与验证范围](docs/usage.md#按模块验证) · [完整使用参考](docs/usage.md)
+`--unit` 仅测试模块自身行为，`--module` 覆盖对应目录下的全部测试；将模块名替换为 `all` 时，脚本会为每组套件拉起独立进程以避免状态串扰。[查看模块清单与验证范围](docs/usage.md#按模块验证) · [完整使用参考](docs/usage.md)
 
 kylinmemory 基于 Kylin Agent 的记忆子系统独立封装，采用 [MIT 许可证](LICENSE)。
+
+[memory-architecture]: docs/images/kylinmemory-architecture.png
