@@ -167,7 +167,9 @@ class AtomMemoryProvider(MemoryProvider):
 
     @property
     def writes_allowed(self) -> bool:
-        if self._agent_context == "report_only":
+        # Capture-only turns are recovered from SQLite on the next normal
+        # startup. Never resume or flush the scheduler in this process.
+        if self._agent_context in {"report_only", "capture_only"}:
             return False
         return (self._agent_context not in {"cron", "subagent", "flush"}
                 or self._pipeline.config.get("allow_non_primary_writes") is True)
@@ -202,7 +204,9 @@ class AtomMemoryProvider(MemoryProvider):
     ) -> None:
         """Persist the SessionDB snapshot into the plain-SQLite L0 table."""
         sid = str(session_id or self._session_id or "")
-        if not self.writes_allowed or not sid or self._l0_recorder is None:
+        if self._agent_context != "capture_only" and not self.writes_allowed:
+            return
+        if not sid or self._l0_recorder is None:
             return
         self._l0_capture_ok[sid] = False
         self._l0_recorder.capture(

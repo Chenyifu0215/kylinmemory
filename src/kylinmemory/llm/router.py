@@ -8,10 +8,17 @@ from __future__ import annotations
 from contextvars import ContextVar
 from copy import deepcopy
 import importlib.util
-from types import SimpleNamespace
+import logging
 from pathlib import Path
 
 _active_client = ContextVar('memory_injected_client', default=None)
+
+
+class _DiscoveryLog(logging.LoggerAdapter):
+    """Keep individual provider misses available at debug level during discovery."""
+
+    def warning(self, msg, *args, **kwargs):
+        self.debug(msg, *args, **kwargs)
 
 
 def configure_source():
@@ -76,6 +83,32 @@ class RuntimeRouter:
             return injected('auto', None, main_runtime=main_runtime) or original_auto(main_runtime)
         module._get_cached_client = cached
         module._resolve_auto = auto
+
+    def has_atom_provider(self, runtime, auxiliary):
+        """Resolve the extraction client without sending a completion request.
+
+        Probe only this instance, before any scheduler threads start. A successful
+        lookup primes the same cache used by the extractor.
+        """
+        if runtime.get('client') is not None or callable(runtime.get('call_llm')):
+            return True
+        module = self.module
+        original_log = module.logger
+        module.logger = _DiscoveryLog(original_log, {})
+        try:
+            provider, model, url, key, mode = module._resolve_task_provider_model(
+                'atom_memory', auxiliary.get('provider') or None, auxiliary.get('model') or None,
+                auxiliary.get('base_url') or None, auxiliary.get('api_key') or None)
+            client, _ = module._get_cached_client(
+                provider, model, base_url=url, api_key=key,
+                api_mode=auxiliary.get('api_mode') or mode, main_runtime=runtime)
+            # Match call_llm's fallback for named routes without a pinned URL.
+            # 'auto' already searched the entire provider chain.
+            if client is None and not url and provider.strip().lower() in ('custom', 'openrouter'):
+                client, _ = module._get_cached_client('auto', main_runtime=runtime)
+            return client is not None
+        finally:
+            module.logger = original_log
 
     def call(self, **kwargs):
         token = _active_client.set(kwargs.get('main_runtime'))

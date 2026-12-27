@@ -18,11 +18,18 @@ def pytest_collection_modifyitems(items):
 def isolated_environment(tmp_path, monkeypatch):
     import os
     from pathlib import Path
-    from kylinmemory.llm import client as auxiliary_client
-    monkeypatch.setattr(auxiliary_client, '_default_router', None)
+    import sys
+
+    # Pure storage, policy and routing tests should not import the LLM stack.
+    auxiliary_client = sys.modules.get('kylinmemory.llm.client')
+    if auxiliary_client is not None:
+        monkeypatch.setattr(auxiliary_client, '_default_router', None)
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     for key in list(os.environ):
         if key.endswith(('_API_KEY', '_TOKEN', '_SECRET', '_PASSWORD')):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('KYLINMEMORY_HOME', raising=False)
+    yield
+    if os.environ.get('MEMORY_UNIT_ONLY') == '1':
+        assert 'kylinmemory.runtime' not in sys.modules, 'Move full runtime tests out of the unit suite'

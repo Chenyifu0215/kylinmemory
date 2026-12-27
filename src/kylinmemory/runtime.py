@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import wraps
 from pathlib import Path
+import logging
 import math
 import threading
 import time
@@ -34,20 +35,22 @@ class MemorySystem:
     completed turn, ``context`` supplies recall, ``commit`` matches the original
     session boundary, and ``close`` flushes the original shutdown queues.
     Inject ``main_runtime`` to follow a host's live client/model switches.
+    For short-lived capture, ``defer_if_unconfigured=True`` enables a single
+    provider check at startup. If ``extraction_deferred`` is true, use a new
+    configured instance for the same session to commit the saved turns.
     """
 
     def __init__(self, home: str | Path | None = None, *, config: dict | None = None,
                  session_id: str = 'default', user_id: str | None = None,
                  platform: str = 'cli', team_id: str = 'hermes', agent_id: str = 'default',
                  task_id: str = '', client=None, main_runtime: Callable[[], dict] | dict | None = None,
-                 session_db=None, agent_context: str = 'primary'):
+                 session_db=None, agent_context: str = 'primary', defer_if_unconfigured: bool = False):
         self.home = Path(home or get_hermes_home()).expanduser().resolve()
         self.home.mkdir(parents=True, exist_ok=True)
         self.config = normalize_config(config or {}, base=load_config(self.home / 'config.yaml'))
         self.session_id = session_id
         self.user_id, self.platform = user_id, platform
         self.team_id, self.agent_id, self.task_id = team_id, agent_id, task_id
-        self._report_only = agent_context == 'report_only'
         self._runtime_source, self._client = main_runtime, client
         self._lock = threading.RLock()
         self._closed = False
@@ -57,10 +60,24 @@ class MemorySystem:
         self._client_cache = {}
         self._client_cache_lock = threading.RLock()
         self._router = None
-        if not self._report_only:
+        self.extraction_deferred = False
+        if agent_context not in {'report_only', 'capture_only'}:
             from kylinmemory.llm.router import RuntimeRouter
             self._router = RuntimeRouter()
         with runtime_context(self.home, self.config):
+            atom_config = self.config['memory']['atom']
+            if defer_if_unconfigured and agent_context == 'primary' and atom_config.get('enabled'):
+                # Only a definitive miss should bypass the usual extraction path.
+                # A discovery error must not block the local append or disable retries.
+                try:
+                    auxiliary = (self.config.get('auxiliary') or {}).get('atom_memory') or {}
+                    self.extraction_deferred = not self._router.has_atom_provider(self.current_runtime(), auxiliary)
+                except Exception:
+                    logging.getLogger(__name__).debug('Provider check inconclusive', exc_info=True)
+                if self.extraction_deferred:
+                    agent_context = 'capture_only'
+            self._local_only = agent_context in {'report_only', 'capture_only'}
+            self._capture_only = agent_context == 'capture_only'
             self.session_db = session_db if session_db is not None else SessionDB(self.home / 'state.db')
             self.memory_db = MemoryDB(self.home / 'l0_memory.db')
             self.session_db.ensure_session(session_id, source=platform, user_id=user_id)
@@ -73,15 +90,20 @@ class MemorySystem:
             )
             self.manager = MemoryManager()
             self.agent._memory_manager = self.manager
-            self.provider = create_atom_memory_provider(self.agent, self.config['memory']['atom'])
+            if self._capture_only:
+                # Opening a different embedding model can invalidate the existing
+                # vector index. Deferred capture must leave that choice to commit.
+                atom_config = {**atom_config, 'embedding': {'mode': 'disabled'}}
+            self.provider = create_atom_memory_provider(self.agent, atom_config)
             if self.provider:
                 self.manager.add_provider(self.provider)
                 self.manager.initialize_all(session_id, hermes_home=str(self.home), agent_workspace=team_id,
                                             agent_identity=agent_id, task_id=task_id, platform=platform,
                                             agent_context=agent_context)
-            if not self._report_only:
+            if not self._local_only:
                 self._refresh_profile_client()
-            self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
+            if not self._capture_only:
+                self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
 
     def current_runtime(self):
         from kylinmemory.llm.client import resolve_runtime
@@ -96,7 +118,7 @@ class MemorySystem:
         return values
 
     def _refresh_profile_client(self):
-        if self._report_only or not self.config['user_profile'].get('enabled', True):
+        if self._local_only or not self.config['user_profile'].get('enabled', True):
             return
         from kylinmemory.llm.client import _get_cached_client
         values = self.current_runtime()
@@ -152,7 +174,10 @@ class MemorySystem:
             messages = self.session_db.get_messages(sid)
         if self.manager.capture_l0_all(messages, session_id=sid):
             self._replay_l0.discard(sid)
-        self.manager.sync_all(user, assistant, session_id=self.session_id)
+        elif self._capture_only:
+            raise RuntimeError('Session messages saved, but L0 capture failed')
+        if not self._capture_only:
+            self.manager.sync_all(user, assistant, session_id=self.session_id)
         return {'session_id': self.session_id, 'message_ids': ids}
 
     @scoped
@@ -368,7 +393,7 @@ class MemorySystem:
             if self._closed:
                 return
             try:
-                if not self._report_only:
+                if not self._local_only:
                     self.commit()
                     self.manager.on_session_end(self.session_db.get_messages(self.session_id))
             finally:

@@ -1,0 +1,304 @@
+# kylinmemory 使用参考
+
+[返回快速上手](../README.md) · [配置](#配置) · [JSON Lines](#json-lines-服务) · [Python API](#python-api) · [存储](#记忆层与存储) · [按模块验证](#按模块验证) · [开发](#开发)
+
+## 安装
+
+需要 **Python 3.11 或更高版本**。在项目根目录执行：
+
+```bash
+python -m pip install .
+kylinmemory --help
+```
+
+使用原生 Anthropic 接口时，安装对应的可选依赖：
+
+```bash
+python -m pip install '.[anthropic]'
+```
+
+也可以使用 uv：
+
+```bash
+uv sync --locked
+uv run kylinmemory --help
+```
+
+以下命令以已安装的 `kylinmemory` 为例；使用 uv 时，在命令前加上 `uv run`。Python 导入名为 `kylinmemory`。
+
+## 配置
+
+默认配置文件位于 `~/.kylinmemory/config.yaml`。首次使用时创建目录：
+
+```bash
+mkdir -p ~/.kylinmemory
+```
+
+将下面的内容保存为 `~/.kylinmemory/config.yaml`。这是使用 OpenAI 兼容模型接口和全文检索的最小配置；请将模型名称和地址替换为实际服务的配置，模型需要支持工具调用：
+
+```yaml
+# ~/.kylinmemory/config.yaml
+model:
+  provider: custom
+  model: your-model-name
+  # chat_completions 模式只填域名时自动补 /v1；已有路径保持原样
+  base_url: https://your-model-service.example/v1
+  api_mode: chat_completions
+  api_key_env: OPENAI_API_KEY
+
+memory:
+  atom:
+    enabled: true
+    embedding:
+      mode: disabled
+
+user_profile:
+  enabled: true
+```
+
+上面配置中的 `embedding.mode: disabled` 表示仅使用全文检索；如需启用向量检索，将其改为 `remote`，并配置支持标准 OpenAI Embeddings 协议的模型、地址和密钥变量。`base_url` 可填 `https://服务地址/v1`（自动追加 `/embeddings`）或完整接口地址；`dimensions: auto` 自动识别返回维度，`api_key_env` 填 `.env` 中的变量名。完整示例可参考 [examples/config.yaml](../examples/config.yaml)。
+
+通过环境变量提供 API key，也可以放在数据目录（默认 `~/.kylinmemory/`）的 `.env` 文件中。环境变量优先：
+
+```bash
+export OPENAI_API_KEY='your-api-key'
+```
+
+默认数据目录是 `~/.kylinmemory/`。可用 `--home`、Python 的 `home` 参数或 `KYLINMEMORY_HOME` 指定；未指定时也兼容 `HERMES_HOME`。如果使用自定义数据目录，需要将配置保存为该目录下的 `config.yaml`，并在命令中传入 `--home`。
+
+## 命令行
+
+安装后，`kylinmemory` 和 `python -m kylinmemory` 使用相同入口。全局参数（如 `--home`、`--user`、`--session`）放在子命令之前，子命令参数（如 `--no-flush`、`--limit`）放在之后。
+
+```bash
+kylinmemory --version
+kylinmemory --help
+python -m kylinmemory observe --help
+kylinmemory commit --help
+```
+
+只需记录对话时，可跳过模型配置，直接使用[离线记录与补提交](#离线记录与补提交)。以下示例使用已配置的提取模型。
+
+```bash
+# 写入一轮对话
+kylinmemory --session demo observe '以后请叫我小王。' --assistant '好的，小王。'
+
+# 检索记忆
+kylinmemory --session demo recall '小王' --limit 5
+
+# 获取供模型使用的上下文
+kylinmemory --session demo context '怎么称呼用户？'
+
+# 查看记忆状态和场景列表
+kylinmemory --session demo status
+kylinmemory --session demo scenes
+```
+
+命令输出 JSON。模型可用时，`observe` 退出前会提交记忆。持续处理多轮对话可使用下面的 `serve` 或长期存活的 Python 实例。
+
+### 离线记录与补提交
+
+```bash
+kylinmemory --user demo --session notes observe '我负责星桥项目。' --assistant '记住了。'
+kylinmemory --user demo --session notes observe '请记住，星桥项目每周五发周报。'
+# 接入模型后，在同一数据目录下处理该会话
+kylinmemory --user demo --session notes commit
+kylinmemory --user demo --session notes recall '星桥'
+```
+
+- 默认情况下，CLI `observe` 会通过现有模型路由查找记忆提取客户端，包括任务专用配置和允许的备用路由。所有可选路由都没有客户端时，命令自动转为本地记录，标准错误输出一条提示，标准输出仍返回 `session_id` 和 `message_ids`。
+- 检测只解析客户端，不发送试探性对话请求。客户端已创建但请求超时、密钥无效或服务不可达时，仍按原有错误处理和重试策略执行。希望完全跳过检测时，使用 `observe --no-flush`。
+- 本地记录模式跳过调度恢复、提取和画像更新。默认配置下，原始消息和符合采集条件的 L0 证据都会写入 SQLite。显式关闭 `memory.atom.enabled` 时仅保留原始会话。
+- 自动切换仅适用于单次 CLI `observe`。其他命令（包括 `status`）仍可能恢复任务并调用模型。常驻服务和 Python API 的默认行为保持不变。
+- 配置模型后，保持数据目录、平台、用户、团队、助手和会话名一致。多个会话需分别提交。提取按批次处理，大量积压可通过常驻服务继续处理。无需重新导入原始消息。
+
+## JSON Lines 服务
+
+启动持续运行的本地服务：
+
+```bash
+kylinmemory --session demo serve
+```
+
+标准输入每行接收一个 JSON 请求，标准输出每行返回一个 JSON 结果，日志写入标准错误。`serve` 使用项目自己的 JSONL 协议，不是 HTTP 或 MCP；MCP 客户端应使用独立的 `mcp` 子命令。
+
+例如，依次输入：
+
+```json
+{"id":1,"method":"observe","params":{"user":"以后请叫我小王。","assistant":"好的，小王。"}}
+{"id":2,"method":"commit"}
+{"id":3,"method":"consolidate"}
+{"id":4,"method":"commit"}
+{"id":5,"method":"recall","params":{"query":"小王","limit":5}}
+{"id":6,"method":"context","params":{"query":"怎么称呼用户？"}}
+```
+
+成功响应格式为 `{"id":1,"result":...}`，失败响应格式为 `{"id":1,"error":{"type":"...","message":"..."}}`。非法请求不会终止服务，输入结束（EOF）时正常提交并关闭。
+
+| 方法 | 用途 |
+|---|---|
+| `observe` | 写入一轮用户与助手对话 |
+| `ingest` | 追加导入历史消息 |
+| `recall` | 按查询检索结构化记忆 |
+| `context` | 获取画像、场景导航和查询相关上下文 |
+| `commit` | 提交 L1 提取，并从已有 L1/L2 更新画像 |
+| `consolidate` | 显式执行场景整理 |
+| `sleep_consolidate` | 检查过期临时记忆、疑似重复记忆、待确认场景和画像健康状况；只报告，不删除或合并记录 |
+| `scenes` / `read_scene` | 列出场景或读取场景正文 |
+| `status` | 查看当前会话和记忆状态 |
+| `switch_session` | 提交旧会话并切换到新会话 |
+| `skill_candidate` / `export_skill` | 预览及导出有用户验证记录的版本化工作方法（仅 `code` 模式） |
+
+定时巡检可直接执行 `kylinmemory --home <数据目录> sleep-consolidate --retention-days 30`。专用命令退出时不提交会话，也不消费已持久化的待处理队列；初始化仍可能创建或迁移 SQLite 表，因此不是文件系统级只读。JSONL `sleep_consolidate` 请求本身只生成报告，但 `serve` 仍按正常生命周期在 EOF 时提交。
+
+报告中的 `duplicates` 只比较当前 team/user/agent/task 下已有向量索引的有效记忆，不调用 Embedding 服务。按更新时间选取最多 256 条记忆，仅报告同类型、余弦相似度严格大于 0.92 的候选，最多返回 100 对。`scanned` 是纳入比较的记忆数；`truncated` 表示采样或候选对达到上限且还有未纳入的结果；`vector_unavailable` 表示无法使用向量索引。结果不是全库去重，也不代表候选事实可以合并。
+
+## MCP
+
+在项目根目录执行 `python -m pip install '.[mcp]'` 后，将客户端的 stdio 启动命令设为 `kylinmemory`，参数设为 `--home <专用数据目录> --session <会话名> mcp`。服务固定使用启动时选择的作用域，不是多租户授权服务。只向有权读取和写入该数据目录的客户端开放：`observe` 和 `consolidate` 会写入记忆；`memory_manage` 不接受客户端自行声明的用户授权。
+
+## Python API
+
+`from kylinmemory import MemorySystem` 是应用集成入口。单次 CLI 写入默认检测模型。Python 中可在创建实例时显式选择相同的行为。
+
+```python
+from kylinmemory import MemorySystem
+
+with MemorySystem(user_id="demo", session_id="notes", defer_if_unconfigured=True) as memory:
+    memory.observe("请记住，星桥项目每周五发周报。")
+    if memory.extraction_deferred:
+        print("本次只保存对话，配置好模型后请在同一会话提交。")
+```
+
+检测只在实例创建时进行。若已延迟提取，配置模型后重新创建同一用户、同一会话的实例，或运行 `kylinmemory --user demo --session notes commit`。已运行的实例不会自动切换模式。
+
+### 使用已配置的模型
+
+```python
+from kylinmemory import MemorySystem
+
+with MemorySystem(
+    session_id="session-1",
+    user_id="user-1",
+    platform="api",
+) as memory:
+    memory.observe("以后请叫我小王。", "好的，小王。")
+    memory.commit()
+    memory.consolidate()
+    memory.commit()
+
+    atoms = memory.recall("小王", limit=5)
+    context = memory.context("怎么称呼用户？")
+
+    print(atoms)
+    print(context["system"])
+    print(context["request_context"])
+```
+
+`context["system"]` 包含画像和场景导航；`context["request_context"]` 包含当前查询的记忆召回，供调用方作为参考信息传给模型。
+
+`commit()` 不等待后台 L2 整理。如果需要立即得到场景并将其用于画像，按示例执行 `commit()`、`consolidate()`、`commit()`。持续交互时也可使用自动调度。
+
+按时间查询时，给 `recall()` 传入带时区的时间，例如 `memory.recall("发布", as_of="2026-01-01T00:00:00Z")`。如需查看已被替代的记录，使用 `include_superseded=True`。需要沿关联图扩展查询时，使用 `multi_hop=True` 或命令行的 `recall --multi-hop`。
+
+导入历史对话时，向 `ingest()` 传入消息列表：
+
+```python
+with MemorySystem(session_id="history-1") as memory:
+    memory.ingest(
+        [
+            {"role": "user", "content": "以后请叫我小王。", "timestamp": 1700000000},
+            {"role": "assistant", "content": "好的，小王。", "timestamp": 1700000001},
+        ],
+        backfill=True,
+    )
+    memory.commit()
+```
+
+`backfill=True` 仅用于新建的空会话，保留历史时间戳。导入为追加操作，重复导入会重复写入。也可使用 `kylinmemory --session history-1 ingest messages.json --backfill` 导入 JSON 文件。
+
+已有应用可通过 `client=` 注入 OpenAI 兼容客户端，或通过 `main_runtime=` 回调提供实时模型配置。
+
+### 导出已验证的工作方法
+
+设置 `memory.atom.prompt_mode: code` 后，`skill_candidate(filename, atom_id)` 返回该场景中的工作方法、来源引用和精确版本。用户在独立完成一次运行后，可在同一 team/user/agent/task 作用域的会话中发送 `CONFIRM SKILL SUCCESS <version> <run_id>`。至少需要两个不同会话、不同运行 ID 的用户确认。用 `export_skill(filename, atom_id, confirmations)` 导出 JSON；`confirmations` 是 `{session_id, message_id}` 列表，两个方法也可经 JSONL 调用。
+
+工具输出或重复确认不算独立验证，场景或方法版本变更后需要重新确认。导出只返回数据，不执行或注册步骤。仅将可信宿主收到的真实用户消息写入 `observe` / `ingest`；本地导入端并不验证消息作者的身份。
+
+## 记忆层与存储
+
+| 层级 | 内容 | 存储 |
+|---|---|---|
+| L0 | 从原始会话整理得到的证据 | `l0_memory.db`；完整消息保存在 `state.db` |
+| L1 | 带类型、优先级和来源的结构化记忆 | `vectors.db`、`records/*.jsonl` |
+| L2 | 按主题组织的场景 | `profiles/<scope>/scene_blocks/` |
+| L3 | 用户画像 | `user_profile/profiles/*.profile.enc` |
+
+数据保存在指定的 home 目录中。L2 按 team/agent 共享，L3 按用户隔离；需要完全隔离数据时，应使用不同的 home。一个数据目录应由一个运行实例负责调度。
+
+L2 主动读取、按请求召回和画像投影会核对场景修订与 L1 来源。旧场景若只有历史批次日志，或 Markdown 被手动修改而没有对应的修订记录，仍可通过本地导航查看，但不会通过这些来源校验。归档移动不会改变场景修订。
+
+画像加密不覆盖原始对话和其他记忆文件。备份时需同时保存数据文件及画像密钥。
+
+## 开发
+
+下列命令在项目根目录运行。
+
+```bash
+uv sync --locked --extra dev
+bash scripts/run_tests.sh -q
+```
+
+核心源码位于 `src/kylinmemory/`，按功能组织。公开入口为 `from kylinmemory import MemorySystem`，由 `runtime.py` 管理实例生命周期。
+
+### 按模块验证
+
+验证入口是源码仓库内的 [scripts/run_tests.sh](../scripts/run_tests.sh)。`--list` 从源码目录发现模块，并单独列出集成、回归与内置依赖测试组。以修改检索逻辑为例，可以先验证查询路由和向量校验，再检查检索与存储的配合，最后运行跨模块流程。
+
+```bash
+bash scripts/run_tests.sh --help
+bash scripts/run_tests.sh --list
+bash scripts/run_tests.sh --unit retrieval -q
+bash scripts/run_tests.sh --module retrieval -q
+bash scripts/run_tests.sh --module integration -q
+```
+
+| 模块名 | 单元测试重点 | 模块目录的测试范围 |
+|---|---|---|
+| `conversation` | 重启后增量采集、去重与游标 | 证据迁移、SQLite 持久化、消息搜索 |
+| `atom` | 有效时间边界、类型约束和来源编号 | 提取契约、跨会话冲突和历史查询 |
+| `scene` | 修订记录更新、删除及作用域 | 归档恢复、写入失败回滚和来源校验 |
+| `user_profile` | 推断不能覆盖明确偏好 | 画像运行时和独立 CLI |
+| `retrieval` | 查询分类、异常向量拒绝 | 图谱多跳、向量索引和组合检索 |
+| `pipeline` | 临时错误重试、永久错误终止 | 定时任务、失败重放和检查点恢复 |
+| `memory` | 采集失败反馈与恢复 | 提供者生命周期与会话切换 |
+| `llm` | 本地端点、备用路由和固定端点 | 模型地址解析与嵌入请求 |
+| `interfaces` | JSON Lines 请求分发与错误恢复 | CLI、离线补提交和宿主插件 |
+| `skills` | 场景变更使旧确认失效 | 工作方法导出与用户证据 |
+| `security` | 分块上下文过滤、嵌套标记、脱敏 | 当前与单元测试相同 |
+| `common` | 原子写入失败、路径隔离、时区 | 当前与单元测试相同 |
+
+- `--unit all` 为每个功能包启动独立的 pytest 进程，只运行 `tests/<模块名>/test_<模块名>_unit.py`。测试会检查当前进程没有加载 `kylinmemory.runtime`。可使用模块依赖、临时文件和模拟客户端。
+- `--module all` 分组运行各模块目录的全部测试，另含 `integration`、`regression` 和 `vendor`。一组失败后继续检查其他组，最后汇总失败组并返回非零退出码。
+- `bash scripts/run_tests.sh -q` 在同一进程运行全量测试，可发现共享状态和测试顺序引起的问题。以上检查不能替代真实模型质量评测。
+
+脚本优先使用 `MEMORY_PYTHON` 指定的解释器，其次使用项目的 `.venv/bin/python` 或系统的 `python3`。设置 `MEMORY_TEST_INSTALLED=1` 可验证该解释器中已安装的包。查看 pytest 自身参数请运行 `bash scripts/run_tests.sh -- --help`。
+
+新增功能包时，在 `src/kylinmemory/<模块名>/` 添加 `__init__.py`，并创建对应的单元测试文件。脚本自动发现功能包，缺失测试会报错。需要完整 `MemorySystem` 的测试放在模块的其他测试文件或 `tests/integration/`。旧插件入口及插件模板由 `interfaces` 覆盖，内置依赖由 `vendor` 单独验证。
+
+内部导入路径已调整。旧版宿主插件仍可通过 `integration/plugin.py` 加载。插件模板与内置适配代码分别位于 `plugin_template/` 和 `_vendor/`。数据目录和文件格式保持不变。
+
+宿主每个记忆管理器只接受一个 provider：第一个注册者生效，后续注册会被拒绝并记录警告；本地四层 provider 和外部 provider 不会同时启用。
+
+独立画像命令 `kylinmemory-profile observe` 使用 `KYLINMEMORY_PROFILE_LLM_*` 配置。已有部署请将 `OPENAI_API_KEY`、`OPENAI_PROFILE_MODEL`、`OPENAI_API_MODE`、`OPENAI_TRUST_ENV` 和 `OPENAI_PROXY_URL` 分别迁移到此前缀下的 `API_KEY`、`MODEL`、`API_MODE`、`TRUST_ENV` 和 `PROXY_URL`。旧代理变量的警告只提示迁移，不会应用旧设置；不希望使用环境代理时，请显式设置 `KYLINMEMORY_PROFILE_LLM_TRUST_ENV=false`。
+
+### 离线评测
+
+```bash
+python benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
+python benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
+```
+
+`--compare-multi-hop` 在同一份已导入记忆上分别关闭、开启图谱召回，每题调用答题后端两次，分开报告结果。它比较的是当前版本的两个检索模式，不是与旧版本对比。
+
+`--backend` 指定一个可导入的 Python 模块，须提供 `answer(question, context)` 与 `count_tokens(text)`，可选提供 `is_correct(prediction, expected)` 和 `make_memory(home, session_id)`。每题在独立临时目录重放历史；输出单跳、多跳、知识更新、拒答四类准确率及平均注入 Token 数。没有样本的类别返回 `null`。数据可能被送到所配置的模型后端；评测敏感数据时须使用本地后端或已获准接收该数据的后端。

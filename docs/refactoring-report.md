@@ -4,7 +4,7 @@
 
 ## 一、功能目录与入口
 
-原来的 `ingestion/` 归入 `conversation/`。命令行、JSON Lines、MCP 与宿主插件归入 `interfaces/`。记忆服务归入 `memory/`。原来的 `support/` 按职责拆入 `common/`、`security/`、`llm/` 和 `memory/`。完整目录说明见 [README 开发章节](../README.md#开发)。
+原来的 `ingestion/` 归入 `conversation/`。命令行、JSON Lines、MCP 与宿主插件归入 `interfaces/`。记忆服务归入 `memory/`。原来的 `support/` 按职责拆入 `common/`、`security/`、`llm/` 和 `memory/`。完整目录说明见 [使用参考的开发章节](usage.md#开发)。
 
 `tests/ported/` 和原来直接放在测试根目录的用例已按功能迁移。跨模块测试共用 `tests/helpers.py` 的模拟模型与宿主。原有测试函数全部保留，新增会话存储重启和旧插件入口两项测试。
 

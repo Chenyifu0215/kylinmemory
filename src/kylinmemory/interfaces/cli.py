@@ -1,4 +1,4 @@
-"""Command line and persistent JSON-lines service for benchmark adapters."""
+"""Command-line entry point for local memory, JSON Lines and MCP."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,8 @@ import logging
 import shutil
 import sys
 from pathlib import Path
+
+from kylinmemory import __version__
 
 from .jsonl import emit, serve
 
@@ -26,38 +28,57 @@ def install_plugin(destination):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='kylinmemory', description='kylinmemory: standalone four-layer memory')
-    parser.add_argument('--home', type=Path, help='isolated data/config directory')
-    parser.add_argument('--config', type=Path)
-    parser.add_argument('--session', default='default')
-    parser.add_argument('--user')
-    parser.add_argument('--platform', default='cli')
-    parser.add_argument('--team', default='hermes')
-    parser.add_argument('--agent', default='default')
-    sub = parser.add_subparsers(dest='command', required=True)
-    sub.add_parser('serve', help='persistent JSON-lines requests on stdin/stdout')
-    sub.add_parser('status')
-    sub.add_parser('mcp', help='serve memory tools over MCP stdio')
-    sub.add_parser('scenes')
-    sub.add_parser('commit')
-    sub.add_parser('consolidate')
-    sleep_parser = sub.add_parser('sleep-consolidate')
-    sleep_parser.add_argument('--retention-days', type=int, default=30)
-    observe = sub.add_parser('observe')
-    observe.add_argument('user_text')
-    observe.add_argument('--assistant', default='')
-    ingest = sub.add_parser('ingest')
+    parser = argparse.ArgumentParser(
+        prog='kylinmemory',
+        description='Record conversations locally and recall memories across sessions.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  kylinmemory --session demo observe "Please call me Alex."
+  kylinmemory --session demo commit
+  kylinmemory --session demo recall Alex
+
+If no provider is available, observe saves locally and defers extraction.
+Use observe --no-flush to skip provider discovery even when configured.
+For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
+    parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    parser.add_argument('--home', type=Path, help='data and configuration directory')
+    parser.add_argument('--config', type=Path, help='configuration file override')
+    parser.add_argument('--session', default='default', help='session ID (default: %(default)s)')
+    parser.add_argument('--user', help='user ID for memory and profile lookup')
+    parser.add_argument('--platform', default='cli', help='identity platform (default: %(default)s)')
+    parser.add_argument('--team', default='hermes', help='team ID (default: %(default)s)')
+    parser.add_argument('--agent', default='default', help='agent ID (default: %(default)s)')
+    sub = parser.add_subparsers(dest='command', required=True, metavar='COMMAND', title='commands')
+    observe = sub.add_parser(
+        'observe', help='record a turn, deferring extraction if no provider is available',
+        description='Record a completed turn. If no provider is available, save locally and '
+                    'run commit later with the same data directory, identity and session.')
+    observe.add_argument('user_text', help='user message')
+    observe.add_argument('--assistant', default='', help='assistant reply, if available')
+    observe.add_argument('--no-flush', action='store_true',
+                         help='skip provider discovery and extraction for this invocation')
+    ingest = sub.add_parser('ingest', help='append historical messages from a JSON file')
     ingest.add_argument('file', type=Path, help='JSON message array, or {messages: [...]}')
-    ingest.add_argument('--backfill', action='store_true')
-    recall = sub.add_parser('recall')
+    ingest.add_argument('--backfill', action='store_true', help='preserve timestamps in a new empty session')
+    sub.add_parser('commit', help='process pending turns in this session and update the profile',
+                   description='Process pending turns with a configured model. Use the same data '
+                               'directory, identity and session as observe. Run consolidate to build scenes.')
+    recall = sub.add_parser('recall', help='search structured memories across sessions')
     recall.add_argument('query')
-    recall.add_argument('--limit', type=int, default=5)
-    recall.add_argument('--multi-hop', action='store_true')
-    context = sub.add_parser('context')
+    recall.add_argument('--limit', type=int, default=5, help='maximum results (default: %(default)s)')
+    recall.add_argument('--multi-hop', action='store_true', help='expand the search along related memories')
+    context = sub.add_parser('context', help='build model context for a question')
     context.add_argument('query')
-    read_scene = sub.add_parser('read-scene')
+    sub.add_parser('status', help='show session, memory counts and profile status')
+    sub.add_parser('consolidate', help='organize extracted memories into scenes')
+    sub.add_parser('scenes', help='list active scenes')
+    read_scene = sub.add_parser('read-scene', help='read a scene by filename')
     read_scene.add_argument('filename')
-    install = sub.add_parser('install-plugin')
+    sleep_parser = sub.add_parser('sleep-consolidate', help='report maintenance candidates without deleting them')
+    sleep_parser.add_argument('--retention-days', type=int, default=30, help='retention period (default: %(default)s days)')
+    sub.add_parser('serve', help='process JSON Lines requests over stdin/stdout')
+    sub.add_parser('mcp', help='serve memory tools over MCP stdio')
+    install = sub.add_parser('install-plugin', help='install the host plugin into a directory')
     install.add_argument('directory', type=Path)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
@@ -73,9 +94,14 @@ def main(argv=None):
     from kylinmemory.common.config import load_config
     from kylinmemory.runtime import MemorySystem
     config = load_config(args.config) if args.config else None
+    agent_context = 'primary'
+    if args.command == 'sleep-consolidate':
+        agent_context = 'report_only'
+    elif args.command == 'observe' and args.no_flush:
+        agent_context = 'capture_only'
     system = MemorySystem(args.home, config=config, session_id=args.session, user_id=args.user,
                           platform=args.platform, team_id=args.team, agent_id=args.agent,
-                          agent_context='report_only' if args.command == 'sleep-consolidate' else 'primary')
+                          agent_context=agent_context, defer_if_unconfigured=args.command == 'observe')
     try:
         if args.command == 'mcp':
             from kylinmemory.interfaces.mcp import run
@@ -84,6 +110,9 @@ def main(argv=None):
             serve(system)
         elif args.command == 'observe':
             emit(system.observe(args.user_text, args.assistant))
+            if system.extraction_deferred:
+                print('No model provider available. Saved locally. Configure a provider and run '
+                      'commit for the same session to extract memories.', file=sys.stderr)
         elif args.command == 'ingest':
             payload = json.loads(args.file.read_text())
             emit(system.ingest(payload['messages'] if isinstance(payload, dict) else payload, backfill=args.backfill))
