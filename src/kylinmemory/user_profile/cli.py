@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Sequence
 
-from kylinmemory.support.config import get_hermes_home
+from kylinmemory.common.config import get_hermes_home
 
 from .extractors import OpenAICompatibleProfileExtractor
 from .inspection import load_profile, show_profile_markdown

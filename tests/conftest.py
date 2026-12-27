@@ -10,7 +10,7 @@ UPSTREAM_FAILURES = {
 
 def pytest_collection_modifyitems(items):
     for item in items:
-        if '/ported/' in str(item.path) and item.name in UPSTREAM_FAILURES:
+        if item.path.name == 'test_extraction_contract.py' and item.name in UPSTREAM_FAILURES:
             item.add_marker(pytest.mark.xfail(strict=True, reason=UPSTREAM_FAILURES[item.name]))
 
 
@@ -18,7 +18,7 @@ def pytest_collection_modifyitems(items):
 def isolated_environment(tmp_path, monkeypatch):
     import os
     from pathlib import Path
-    from kylinmemory.support import auxiliary_client
+    from kylinmemory.llm import client as auxiliary_client
     monkeypatch.setattr(auxiliary_client, '_default_router', None)
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     for key in list(os.environ):

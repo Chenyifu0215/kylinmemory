@@ -587,7 +587,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_chat_precheck(
         self, payload: str, instructions: str
     ) -> object | None:
-        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.common.diagnostics import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -628,7 +628,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_responses_precheck(
         self, user_id: str, payload: str, instructions: str
     ) -> object | None:
-        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.common.diagnostics import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -755,7 +755,7 @@ class OpenAICompatibleProfileExtractor:
         payload: dict[str, object],
         instructions: str,
     ) -> ExtractionBatch | None:
-        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.common.diagnostics import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -802,7 +802,7 @@ class OpenAICompatibleProfileExtractor:
     def _request_chat_completions(
         self, payload: dict[str, object], instructions: str
     ) -> ExtractionBatch:
-        from kylinmemory.support.memory_debug import log_memory_llm_input, log_memory_llm_output
+        from kylinmemory.common.diagnostics import log_memory_llm_input, log_memory_llm_output
 
         kwargs = {
             "model": self.model,
@@ -1236,5 +1236,3 @@ def _configured_proxy() -> str | None:
 
 def _is_unsupported_endpoint(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in {404, 405}
-
-

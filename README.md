@@ -216,17 +216,26 @@ uv sync --locked --extra dev
 bash scripts/run_tests.sh -q
 ```
 
-核心源码位于 `src/kylinmemory/`，按写入流程分为以下子包：
+核心源码位于 `src/kylinmemory/`，按功能组织。公开入口为 `from kylinmemory import MemorySystem`，由 `runtime.py` 管理实例生命周期。
 
-| 目录 | 职责 |
+| 目录 | 负责的功能 |
 |---|---|
-| `integration/` | CLI、JSONL、MCP、宿主插件，以及记忆组件注册和初始化 |
-| `ingestion/` | 原始会话存储与 L0 证据采集 |
-| `pipeline/` | L1 提取、L2 场景整理及持久化，也包含检索、图谱和 Skill 导出 |
+| `conversation/` | 会话与消息存储、全文搜索、L0 证据采集 |
+| `atom/` | L1 原子记忆提取、冲突处理和存储 |
+| `scene/` | L2 场景整合、存储、检索和来源校验 |
 | `user_profile/` | L3 用户画像、加密持久化及画像 CLI |
-| `support/` | 配置、模型客户端、脱敏等公共支撑 |
+| `retrieval/` | 查询路由、关联图排序和向量索引 |
+| `pipeline/` | 跨层流程编排、调度、检查点和重试 |
+| `memory/` | 记忆提供者接口、分层实现、注册与工具定义 |
+| `llm/` | 模型客户端、路由、嵌入及工具 Schema 适配 |
+| `interfaces/` | CLI、JSON Lines、MCP 和宿主插件 |
+| `skills/` | 导出经证据验证的工作方法 |
+| `security/` | 敏感信息脱敏与上下文隔离 |
+| `common/` | 配置、时间、诊断及共享存储工具 |
 
-`runtime.py` 保留对外的 `MemorySystem` 和会话生命周期。内部模块直接从对应子包导入。`plugin_template/` 和 `_vendor/` 仍在原位置，数据目录和文件格式不变。测试位于 `tests/`；内置适配代码随包发布，无需安装原 Agent 仓库。
+测试按功能放在 `tests/` 下，跨模块流程见 `tests/integration/`，回归用例见 `tests/regression/`。可用 `bash scripts/run_tests.sh tests/scene -q` 单独验证场景模块。
+
+内部导入路径已调整。旧版宿主插件仍可通过 `integration/plugin.py` 加载。插件模板与内置适配代码分别位于 `plugin_template/` 和 `_vendor/`。数据目录和文件格式保持不变。
 
 宿主每个记忆管理器只接受一个 provider：第一个注册者生效，后续注册会被拒绝并记录警告；本地四层 provider 和外部 provider 不会同时启用。
 

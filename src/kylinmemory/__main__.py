@@ -1,3 +1,3 @@
-from kylinmemory.integration.cli import main
+from kylinmemory.interfaces.cli import main
 
 main()

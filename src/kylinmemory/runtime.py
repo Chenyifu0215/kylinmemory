@@ -9,11 +9,11 @@ import time
 from types import SimpleNamespace
 from typing import Callable
 
-from kylinmemory.support.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
-from kylinmemory.integration.memory_manager import MemoryManager, build_memory_context_block
-from kylinmemory.pipeline.l1_memory_provider import create_atom_memory_provider
-from kylinmemory.ingestion.l0_store import MemoryDB
-from kylinmemory.ingestion.state import SessionDB
+from kylinmemory.common.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
+from kylinmemory.memory.manager import MemoryManager, build_memory_context_block
+from kylinmemory.memory.layered import create_atom_memory_provider
+from kylinmemory.conversation.evidence import MemoryDB
+from kylinmemory.conversation.storage import SessionDB
 from kylinmemory.user_profile.runtime import initialize_user_profile, commit_user_profile_session, build_user_profile_prompt
 
 
@@ -58,7 +58,7 @@ class MemorySystem:
         self._client_cache_lock = threading.RLock()
         self._router = None
         if not self._report_only:
-            from kylinmemory.support.vendor_bridge import RuntimeRouter
+            from kylinmemory.llm.router import RuntimeRouter
             self._router = RuntimeRouter()
         with runtime_context(self.home, self.config):
             self.session_db = session_db if session_db is not None else SessionDB(self.home / 'state.db')
@@ -84,7 +84,7 @@ class MemorySystem:
             self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
 
     def current_runtime(self):
-        from kylinmemory.support.auxiliary_client import resolve_runtime
+        from kylinmemory.llm.client import resolve_runtime
         source = self._runtime_source() if callable(self._runtime_source) else self._runtime_source
         with runtime_context(self.home, self.config):
             values = resolve_runtime(source)
@@ -98,7 +98,7 @@ class MemorySystem:
     def _refresh_profile_client(self):
         if self._report_only or not self.config['user_profile'].get('enabled', True):
             return
-        from kylinmemory.support.auxiliary_client import _get_cached_client
+        from kylinmemory.llm.client import _get_cached_client
         values = self.current_runtime()
         model = str(values.get('model') or '')
         mode = values.get('api_mode') or 'chat_completions'
@@ -177,7 +177,7 @@ class MemorySystem:
                 trace = {key: item[key] for key in ('command', 'path', 'exit_code', 'status')
                          if type(item.get(key)) in (str, int)}
                 if trace:
-                    from kylinmemory.ingestion.l0_recorder import _content_text
+                    from kylinmemory.conversation.recorder import _content_text
 
                     payload = record.get('content')
                     record['content'] = ({**payload, **trace} if isinstance(payload, dict)
@@ -245,7 +245,7 @@ class MemorySystem:
     @scoped
     def skill_candidate(self, filename: str, atom_id: str):
         """Preview the exact work method and version a user can confirm."""
-        from kylinmemory.pipeline.skill_export import candidate
+        from kylinmemory.skills.export import candidate
 
         content, atoms = self._skill_scene(filename)
         _, preview = candidate(self.memory_db, filename, content, atoms, atom_id)
@@ -254,7 +254,7 @@ class MemorySystem:
     @scoped
     def export_skill(self, filename: str, atom_id: str, confirmations: list[dict]):
         """Export a versioned work method; never execute or register its steps."""
-        from kylinmemory.pipeline.skill_export import export_skill
+        from kylinmemory.skills.export import export_skill
 
         content, atoms = self._skill_scene(filename)
         return export_skill(self.memory_db, filename, content, atoms, atom_id, confirmations)
@@ -334,7 +334,7 @@ class MemorySystem:
     @scoped
     def call_memory_tool(self, name: str, arguments: dict):
         """Invoke a public read tool; the standalone API grants no management authority."""
-        from kylinmemory.support.memory_tools import response, schemas
+        from kylinmemory.memory.tools import response, schemas
 
         if not self.provider or name not in {tool['name'] for tool in schemas()}:
             return response(error='tool_not_enabled')

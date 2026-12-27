@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Any, Callable, Iterable
 
-from kylinmemory.support.config import get_hermes_home
+from kylinmemory.common.config import get_hermes_home
 
 from kylinmemory.user_profile import (
     EncryptedFileProfileStore,
@@ -424,7 +424,7 @@ def _emit_terminal_status(agent: Any, event: dict[str, Any]) -> None:
 def _error_summary(exc: Exception, *, max_chars: int = 300) -> str:
     summary = " ".join(str(exc).split()) or type(exc).__name__
     try:
-        from kylinmemory.support.redact import redact_sensitive_text
+        from kylinmemory.security.redact import redact_sensitive_text
 
         summary = redact_sensitive_text(summary, force=True)
     except Exception:

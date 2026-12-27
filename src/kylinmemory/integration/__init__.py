@@ -1,1 +1,1 @@
-"""CLI, MCP and host integration."""
+"""Compatibility for existing installations of the host plugin."""
