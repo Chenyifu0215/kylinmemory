@@ -75,16 +75,19 @@ kylinmemory --user demo --session second recall '小王' --limit 3
 
 ### 离线记录与补提交
 
-无需额外参数。未指定数据目录时默认使用 `~/.kylinmemory/`。找不到可用的提取模型时，命令会在本地保存对话和 L0 证据，提示稍后提交，跳过本轮模型重试。配置好模型后，沿用原来的数据目录、用户和会话名。
+无需额外参数。未指定数据目录时默认使用 `~/.kylinmemory/`。找不到可用的提取模型时，`observe` 和 `ingest`（含 `--backfill`）会在本地保存对话和 L0 证据，提示稍后提交，跳过本轮模型重试。配置好模型后，沿用原来的数据目录、用户和会话名。
 
 ```bash
 kylinmemory --user demo --session offline observe '请记住，我喜欢简短的周报。'
+kylinmemory --user demo --session offline status
 # 配置好模型后再执行
 kylinmemory --user demo --session offline commit
 kylinmemory --user demo --session offline recall '周报'
 ```
 
-如果已经配好模型，但这一次只想保存对话，可以用 `observe --no-flush` 跳过模型检测和调用。[查看离线使用说明](docs/usage.md#离线记录与补提交)
+[查询命令](docs/usage.md#查询已有记忆)不会触发积压对话的提取。离线写入后，`status` 可以看到 L0 记录，`recall` 要等提取完成后才能搜到新事实。
+
+如果已经配好模型，但这一次只想保存对话，可以给 `observe` 或 `ingest` 加上 `--no-flush` 跳过模型检测和调用。[查看离线使用说明](docs/usage.md#离线记录与补提交)
 
 ## 接入应用
 
@@ -111,7 +114,7 @@ with MemorySystem(user_id="demo", session_id="third") as memory:
 |---|---|
 | 其他语言或常驻进程 | 用 [JSON Lines](docs/usage.md#json-lines-服务) 通过标准输入输出连续读写 |
 | 支持 MCP 的客户端 | 安装 `python -m pip install '.[mcp]'`，按 [MCP 配置](docs/usage.md#mcp) 启动 |
-| 已有聊天记录 | 用 [`ingest()` 或 CLI](docs/usage.md#python-api) 导入，首次回填可保留历史时间戳 |
+| 已有聊天记录 | 用 [`ingest()`](docs/usage.md#python-api) 或 [CLI](docs/usage.md#导入历史对话) 导入，首次回填可保留历史时间戳 |
 | 需要按语义搜索 | 参考 [向量检索配置](examples/config.yaml) 接入 Embeddings 服务 |
 
 ## 功能详解

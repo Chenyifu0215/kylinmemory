@@ -80,7 +80,8 @@ class MemorySystem:
             self._capture_only = agent_context == 'capture_only'
             self.session_db = session_db if session_db is not None else SessionDB(self.home / 'state.db')
             self.memory_db = MemoryDB(self.home / 'l0_memory.db')
-            self.session_db.ensure_session(session_id, source=platform, user_id=user_id)
+            if agent_context != 'report_only':
+                self.session_db.ensure_session(session_id, source=platform, user_id=user_id)
             self.agent = SimpleNamespace(
                 platform=platform, _user_id=user_id, session_id=session_id,
                 client=None, model='', api_mode='', _session_db=self.session_db,
@@ -151,6 +152,15 @@ class MemorySystem:
         # Avoid binary rounding back below the strict millisecond cursor.
         return math.nextafter(max(int(time.time() * 1000), floor + 1) / 1000, math.inf)
 
+    def _capture_messages(self, messages, user='', assistant=''):
+        """Share L0 capture and deferred scheduling across turns and imports."""
+        if self.manager.capture_l0_all(messages, session_id=self.session_id):
+            self._replay_l0.discard(self.session_id)
+        elif self._capture_only:
+            raise RuntimeError('Session messages saved, but L0 capture failed')
+        if not self._capture_only:
+            self.manager.sync_all(user, assistant, session_id=self.session_id)
+
     @scoped
     def observe(self, user: str, assistant: str = '', *, timestamp: float | None = None):
         """Commit one completed turn, then capture L0 and notify L1 scheduling."""
@@ -172,12 +182,7 @@ class MemorySystem:
         # snapshot contract for externally registered providers.
         if replay or any(p is not self.provider for p in self.manager.providers):
             messages = self.session_db.get_messages(sid)
-        if self.manager.capture_l0_all(messages, session_id=sid):
-            self._replay_l0.discard(sid)
-        elif self._capture_only:
-            raise RuntimeError('Session messages saved, but L0 capture failed')
-        if not self._capture_only:
-            self.manager.sync_all(user, assistant, session_id=self.session_id)
+        self._capture_messages(messages, user, assistant)
         return {'session_id': self.session_id, 'message_ids': ids}
 
     @scoped
@@ -218,10 +223,7 @@ class MemorySystem:
         try:
             if backfill and recorder:
                 recorder.plugin_start_ms = 0
-            snapshot = self.session_db.get_messages(self.session_id)
-            if self.manager.capture_l0_all(snapshot, session_id=self.session_id):
-                self._replay_l0.discard(self.session_id)
-            self.manager.sync_all('', '', session_id=self.session_id)
+            self._capture_messages(self.session_db.get_messages(self.session_id))
         finally:
             if recorder:
                 recorder.plugin_start_ms = old_start

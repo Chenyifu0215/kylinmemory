@@ -74,6 +74,7 @@ export OPENAI_API_KEY='your-api-key'
 kylinmemory --version
 kylinmemory --help
 python -m kylinmemory observe --help
+kylinmemory ingest --help
 kylinmemory commit --help
 ```
 
@@ -94,7 +95,13 @@ kylinmemory --session demo status
 kylinmemory --session demo scenes
 ```
 
-命令输出 JSON。模型可用时，`observe` 退出前会提交记忆。持续处理多轮对话可使用下面的 `serve` 或长期存活的 Python 实例。
+命令输出 JSON。模型可用时，`observe` 和 `ingest` 退出前会提交记忆。持续处理多轮对话可使用下面的 `serve` 或长期存活的 Python 实例。
+
+### 查询已有记忆
+
+单次 CLI 查询（`status`、`recall`、`context`、`scenes`、`read-scene`）不会恢复待处理的提取任务、更新画像或在退出时提交会话。即使已配置聊天模型，也可以先检查现有数据，再决定何时执行 `commit`。
+
+开启向量检索时，`recall` 和 `context` 仍可能请求已配置的嵌入服务。需要纯本地查询时，将 `memory.atom.embedding.mode` 设为 `disabled`。初始化仍可能创建目录、密钥、数据库表或索引，因此查询不保证文件系统零写入。
 
 ### 离线记录与补提交
 
@@ -106,11 +113,31 @@ kylinmemory --user demo --session notes commit
 kylinmemory --user demo --session notes recall '星桥'
 ```
 
-- 默认情况下，CLI `observe` 会通过现有模型路由查找记忆提取客户端，包括任务专用配置和允许的备用路由。所有可选路由都没有客户端时，命令自动转为本地记录，标准错误输出一条提示，标准输出仍返回 `session_id` 和 `message_ids`。
-- 检测只解析客户端，不发送试探性对话请求。客户端已创建但请求超时、密钥无效或服务不可达时，仍按原有错误处理和重试策略执行。希望完全跳过检测时，使用 `observe --no-flush`。
+- 默认情况下，CLI `observe` 和 `ingest`（含 `--backfill`）会通过现有模型路由查找记忆提取客户端，包括任务专用配置和允许的备用路由。所有可选路由都没有客户端时，命令自动转为本地记录，标准错误输出一条提示，标准输出仍返回 `session_id` 和 `message_ids`。
+- 检测只解析客户端，不发送试探性对话请求。客户端已创建但请求超时、密钥无效或服务不可达时，仍按原有错误处理和重试策略执行。希望完全跳过检测时，给 `observe` 或 `ingest` 加上 `--no-flush`。
 - 本地记录模式跳过调度恢复、提取和画像更新。默认配置下，原始消息和符合采集条件的 L0 证据都会写入 SQLite。显式关闭 `memory.atom.enabled` 时仅保留原始会话。
-- 自动切换仅适用于单次 CLI `observe`。其他命令（包括 `status`）仍可能恢复任务并调用模型。常驻服务和 Python API 的默认行为保持不变。
+- 自动切换适用于单次 CLI 写入。显式执行 `commit` 或 `consolidate` 仍会尝试处理待办任务。常驻服务和 Python API 的默认行为保持不变。
 - 配置模型后，保持数据目录、平台、用户、团队、助手和会话名一致。多个会话需分别提交。提取按批次处理，大量积压可通过常驻服务继续处理。无需重新导入原始消息。
+
+### 导入历史对话
+
+在新的空会话中首次导入历史记录时，可以使用 `--backfill` 保留原始时间戳，用 `--no-flush` 主动推迟提取。两个参数可以独立使用。若当前没有可用模型，省略 `--no-flush` 也会自动延后提取。
+
+将以下示例保存为 `messages.json`。时间戳以秒为单位。
+
+```json
+[
+  {"role": "user", "content": "以后请叫我小王。", "timestamp": 1700000000},
+  {"role": "assistant", "content": "好的，小王。", "timestamp": 1700000001}
+]
+```
+
+```bash
+kylinmemory --session history-1 ingest messages.json --backfill --no-flush
+kylinmemory --session history-1 status
+# 模型可用后补提交，无需再次导入
+kylinmemory --session history-1 commit
+```
 
 ## JSON Lines 服务
 
@@ -215,7 +242,7 @@ with MemorySystem(session_id="history-1") as memory:
     memory.commit()
 ```
 
-`backfill=True` 仅用于新建的空会话，保留历史时间戳。导入为追加操作，重复导入会重复写入。也可使用 `kylinmemory --session history-1 ingest messages.json --backfill` 导入 JSON 文件。
+`backfill=True` 仅用于新建的空会话，保留历史时间戳。导入为追加操作，重复导入会重复写入。使用 CLI 时可参考[导入历史对话](#导入历史对话)。
 
 已有应用可通过 `client=` 注入 OpenAI 兼容客户端，或通过 `main_runtime=` 回调提供实时模型配置。
 

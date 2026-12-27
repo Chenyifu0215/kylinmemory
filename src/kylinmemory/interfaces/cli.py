@@ -37,8 +37,9 @@ def main(argv=None):
   kylinmemory --session demo commit
   kylinmemory --session demo recall Alex
 
-If no provider is available, observe saves locally and defers extraction.
-Use observe --no-flush to skip provider discovery even when configured.
+If no provider is available, observe and ingest save locally and defer extraction.
+Use --no-flush with either command to skip provider discovery.
+Queries read existing memories without starting pending extraction jobs.
 For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('--home', type=Path, help='data and configuration directory')
@@ -55,14 +56,18 @@ For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
                     'run commit later with the same data directory, identity and session.')
     observe.add_argument('user_text', help='user message')
     observe.add_argument('--assistant', default='', help='assistant reply, if available')
-    observe.add_argument('--no-flush', action='store_true',
-                         help='skip provider discovery and extraction for this invocation')
-    ingest = sub.add_parser('ingest', help='append historical messages from a JSON file')
+    ingest = sub.add_parser(
+        'ingest', help='append messages from a JSON file, deferring extraction if offline',
+        description='Append messages locally. If no provider is available, run commit later '
+                    'with the same data directory, identity and session.')
+    for command in (observe, ingest):
+        command.add_argument('--no-flush', action='store_true',
+                             help='skip provider discovery and extraction for this invocation')
     ingest.add_argument('file', type=Path, help='JSON message array, or {messages: [...]}')
     ingest.add_argument('--backfill', action='store_true', help='preserve timestamps in a new empty session')
     sub.add_parser('commit', help='process pending turns in this session and update the profile',
                    description='Process pending turns with a configured model. Use the same data '
-                               'directory, identity and session as observe. Run consolidate to build scenes.')
+                               'directory, identity and session as observe or ingest. Run consolidate to build scenes.')
     recall = sub.add_parser('recall', help='search structured memories across sessions')
     recall.add_argument('query')
     recall.add_argument('--limit', type=int, default=5, help='maximum results (default: %(default)s)')
@@ -94,28 +99,32 @@ For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
     from kylinmemory.common.config import load_config
     from kylinmemory.runtime import MemorySystem
     config = load_config(args.config) if args.config else None
+    capture = args.command in {'observe', 'ingest'}
     agent_context = 'primary'
-    if args.command == 'sleep-consolidate':
+    if args.command in {'status', 'recall', 'context', 'scenes', 'read-scene', 'sleep-consolidate'}:
         agent_context = 'report_only'
-    elif args.command == 'observe' and args.no_flush:
+    elif capture and args.no_flush:
         agent_context = 'capture_only'
     system = MemorySystem(args.home, config=config, session_id=args.session, user_id=args.user,
                           platform=args.platform, team_id=args.team, agent_id=args.agent,
-                          agent_context=agent_context, defer_if_unconfigured=args.command == 'observe')
+                          agent_context=agent_context, defer_if_unconfigured=capture)
     try:
         if args.command == 'mcp':
             from kylinmemory.interfaces.mcp import run
             run(system)
         elif args.command == 'serve':
             serve(system)
-        elif args.command == 'observe':
-            emit(system.observe(args.user_text, args.assistant))
+        elif capture:
+            if args.command == 'observe':
+                result = system.observe(args.user_text, args.assistant)
+            else:
+                payload = json.loads(args.file.read_text(encoding='utf-8'))
+                messages = payload['messages'] if isinstance(payload, dict) else payload
+                result = system.ingest(messages, backfill=args.backfill)
+            emit(result)
             if system.extraction_deferred:
                 print('No model provider available. Saved locally. Configure a provider and run '
                       'commit for the same session to extract memories.', file=sys.stderr)
-        elif args.command == 'ingest':
-            payload = json.loads(args.file.read_text())
-            emit(system.ingest(payload['messages'] if isinstance(payload, dict) else payload, backfill=args.backfill))
         elif args.command in {'recall', 'context'}:
             emit(system.recall(args.query, limit=args.limit, multi_hop=args.multi_hop) if args.command == 'recall' else system.context(args.query))
         elif args.command == 'sleep-consolidate':
