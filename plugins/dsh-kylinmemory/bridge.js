@@ -1,0 +1,77 @@
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+
+const worker = fileURLToPath(new URL('./worker.py', import.meta.url))
+
+// One ordered JSONL stream. Timed-out reads are ignored, never attached to a later turn.
+export class Bridge {
+  constructor(python, home, warn) {
+    this.python = python
+    this.home = home
+    this.warn = warn
+    this.pending = new Map()
+    this.sequence = 0
+    this.stopped = false
+    this.retryAt = 0
+  }
+
+  start() {
+    if (this.stopped || this.child || Date.now() < this.retryAt) return
+    const proc = spawn(this.python, ['-I', '-u', '-X', 'utf8', worker, this.home],
+      { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    this.child = proc
+    const fail = () => {
+      if (this.child !== proc) return
+      this.child = null
+      this.retryAt = Date.now() + 3000
+      for (const { finish } of this.pending.values()) finish(null)
+      if (!this.stopped) this.warn('worker unavailable; check setup.ps1')
+      if (proc.exitCode === null) proc.kill()
+    }
+    proc.once('error', fail)
+    proc.once('close', fail)
+    proc.stdin.on('error', fail)
+    const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+    lines.on('error', fail)
+    lines.on('line', line => {
+      if (proc !== this.child) return
+      let reply
+      try { reply = JSON.parse(line) } catch { return }
+      const pending = this.pending.get(reply?.id)
+      if (!pending) return
+      if (reply.error) this.warn('worker error: ' + reply.error)
+      pending.finish(reply.result ?? null)
+    })
+  }
+
+  async request(method, params, timeout = 500) {
+    this.start()
+    const proc = this.child
+    if (this.stopped || !proc || this.pending.size >= 64 || proc.stdin.writableNeedDrain) return null
+    const id = ++this.sequence
+    return new Promise(resolve => {
+      const finish = result => {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        resolve(result)
+      }
+      const timer = setTimeout(() => {
+        finish(null)
+        if (method !== 'context' && proc === this.child) proc.kill()
+      }, timeout)
+      this.pending.set(id, { finish })
+      proc.stdin.write(JSON.stringify({ id, method, params }) + '\n')
+    })
+  }
+
+  close() {
+    this.stopped = true
+    const proc = this.child
+    if (!proc) return
+    proc.stdin.end()
+    const timer = setTimeout(() => proc.kill(), 5000)
+    timer.unref()
+    proc.once('close', () => clearTimeout(timer))
+  }
+}

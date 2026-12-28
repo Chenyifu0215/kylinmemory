@@ -1,0 +1,22 @@
+[CmdletBinding()]
+param([string]$Python, [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'KylinMemory\DSH'))
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$venv = Join-Path $InstallRoot 'venv'
+$exe = Join-Path $venv 'Scripts\python.exe'
+function Invoke-Checked([string]$Program, [string[]]$Arguments) {
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Command failed: $Program (exit $LASTEXITCODE)" }
+}
+if (!(Test-Path -LiteralPath $exe)) {
+    if (!$Python) {
+        if (Get-Command py.exe -ErrorAction SilentlyContinue) {
+            $Python = & py.exe -3 -I -c 'import sys; print(sys.executable)'
+        } else { $Python = 'python.exe' }
+    }
+    Invoke-Checked $Python @('-I','-c','import sys; assert sys.version_info >= (3,11) and sys.maxsize > 2**32')
+    Invoke-Checked $Python @('-I','-m','venv',$venv)
+}
+Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input',$repo)
+Invoke-Checked $exe @('-I','-u','-X','utf8',(Join-Path $PSScriptRoot 'worker.py'),'--self-test')
+Write-Output "Python runtime ready. Plugin directory for DSH install_bundle: $PSScriptRoot"

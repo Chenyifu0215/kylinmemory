@@ -1,5 +1,7 @@
 # kylinmemory
 
+> **DSH NEXT 插件分支** · [Windows 安装与 DSH AI 操作说明](plugins/dsh-kylinmemory/README.md)。插件目录为 `plugins/dsh-kylinmemory`。先运行该目录中的 `setup.ps1`，再由 DSH 插件管理器安装此目录。
+
 **给 AI 助手加上可追溯的跨会话记忆。** 用户今天说「以后请叫我小王」，明天开启新会话时，应用仍能查到这条偏好，并能定位它出自哪一条原始消息。
 
 kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Python 应用，也能通过 CLI、JSON Lines 常驻子进程或 MCP 协议接入任意语言的 AI 应用。它负责记录对话、提取事实、整理主题、维护用户画像，并在每次提问前返回相关上下文；你的应用只需将这些上下文连同问题交给模型生成回复。

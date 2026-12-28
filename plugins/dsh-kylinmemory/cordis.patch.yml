@@ -1,0 +1,4 @@
+- insert:
+    - id: kylinmemory
+      name: '@local/dsh-kylinmemory'
+      config: {}

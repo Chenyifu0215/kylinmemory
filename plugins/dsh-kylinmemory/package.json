@@ -1,0 +1,11 @@
+{
+  "name": "@local/dsh-kylinmemory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Automatic, workspace-scoped conversation memory for DSH NEXT",
+  "exports": { ".": "./index.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": ["index.js", "bridge.js", "worker.py", "cordis.patch.yml", "locale", "icon.svg", "README.md"],
+  "scripts": { "test": "node --test test/plugin.test.js" }
+}
