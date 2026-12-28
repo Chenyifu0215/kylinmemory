@@ -76,6 +76,17 @@ def test_old_fts_rebuilt_once_for_both_layers(tmp_path):
         query_terms("studied studies running boxes"))
 
 
+def test_bare_month_ignores_update_time_without_event_timestamps():
+    cue = parse_temporal_cue("12月发生了什么？")
+    item = fact("发布计划已确认")
+    item.timestamps = []
+    item.updatedAt = "2026-12-15T10:00:00Z"
+    assert temporal_match_bonus(item, cue) == 0
+
+    item.content = "12月发布新版本"
+    assert temporal_match_bonus(item, cue) == .35
+
+
 def test_month_without_year_does_not_widen_exact_date(tmp_path):
     item = fact("Conference on 21 March 2024", timestamps=["2025-02-01"])
     assert temporal_match_bonus(item, parse_temporal_cue("March 21, 2024")) == .5

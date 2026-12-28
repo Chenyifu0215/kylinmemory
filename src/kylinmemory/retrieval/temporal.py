@@ -71,7 +71,7 @@ def temporal_match_bonus(atom, cue, now=None):
     if cue.explicit_dates or cue.months:
         if any(t.startswith(cue.explicit_dates) for t in dates):
             return 0.5
-        month_match = any(t[4:7] in cue.months for t in dates)
+        month_match = any(t[4:7] in cue.months for t in (atom.timestamps or ()))
         if not month_match or cue.explicit_dates:
             for term in _calendar_terms(atom.content):
                 if term.startswith(cue.explicit_dates):
