@@ -404,7 +404,7 @@ class AtomMemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         try:
             store = self._pipeline.scene_store(team_id=self._team_id, agent_id=self._agent_id)
-            nav = store.navigation(absolute=False)
+            nav = store.navigation(absolute=False, max_entries=self._pipeline.max_navigation_scenes)
             if not nav:
                 return ""
             return (

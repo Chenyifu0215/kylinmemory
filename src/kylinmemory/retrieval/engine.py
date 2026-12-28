@@ -182,8 +182,11 @@ class RetrievalEngine:
                           deferred=deferred)
         if use_assist:
             try:
-                low = is_low_confidence(hits, float(assist.get('confidence_threshold', .0175)),
-                                        int(assist.get('min_results', 1)))
+                low = is_low_confidence(
+                    hits, threshold=float(assist.get('confidence_threshold', .0175)),
+                    min_results=int(assist.get('min_results', 1)),
+                    only_on_empty={'confidence_threshold', 'min_results'}.isdisjoint(assist),
+                )
                 terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
                                               main_runtime=self.runtime, **self.hints(scope)) if low else []
                 if not terms:

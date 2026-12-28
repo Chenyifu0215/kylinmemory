@@ -96,9 +96,16 @@ class ScenarioStore:
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 return self.rebuild_index()
 
-    def navigation(self, *, absolute: bool = False) -> str:
-        rows = self.index(); prefix = str(self.scene_dir) + "/" if absolute else "scene_blocks/"
-        return "\n".join(f"- {prefix}{x.filename} | heat={x.heat} | updated={x.updated} | {x.summary}" for x in rows)
+    def navigation(self, *, absolute: bool = False, max_entries: int | None = None) -> str:
+        rows = self.index()
+        total = len(rows)
+        if max_entries and 0 < max_entries < total:
+            rows = sorted(rows, key=lambda row: (row.heat, row.updated), reverse=True)[:max_entries]
+        prefix = str(self.scene_dir) + "/" if absolute else "scene_blocks/"
+        lines = [f"- {prefix}{x.filename} | heat={x.heat} | updated={x.updated} | {x.summary}" for x in rows]
+        if total > len(rows):
+            lines.append(f"另有 {total - len(rows)} 个低频场景已省略，可用 memory_search 或 memory_read_scene 查阅。")
+        return "\n".join(lines)
 
     def read(self, filename: str) -> str:
         raw = str(filename or "")

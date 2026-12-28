@@ -58,6 +58,8 @@ class AtomStore:
           timestamp_end TEXT, created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
           metadata_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_l1_scene_recent
+          ON l1_records(scene_name,team_id,agent_id,user_id,task_id,updated_time DESC,id);
         CREATE INDEX IF NOT EXISTS idx_l1_updated ON l1_records(updated_time, id);
         CREATE INDEX IF NOT EXISTS idx_l1_scope ON l1_records(team_id,agent_id,user_id,session_id,updated_time);
         """)
@@ -347,6 +349,27 @@ class AtomStore:
                     valid_from=row["valid_from"], valid_until=row["valid_until"],
                     ingested_at=row["ingested_at"] or row["created_time"],
                     superseded_by=row["superseded_by"], is_ephemeral=bool(row["is_ephemeral"]))
+
+    def list_recent_by_scene(
+        self, *, scene_name: str, team_id: str, agent_id: str, user_id: str,
+        task_id: str, session_id: str | None, limit: int,
+    ) -> list[Atom]:
+        """Only a None session may widen the write scope."""
+        if limit <= 0 or not scene_name:
+            return []
+        active, bounds = _validity_clause("r", utc_iso())
+        sql = f"""SELECT r.* FROM l1_records r
+                  WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? AND scene_name=?
+                  AND superseded_by IS NULL AND {active}"""
+        params = [team_id, agent_id, user_id, task_id, scene_name, *bounds]
+        if session_id is not None:
+            sql += " AND session_id=?"
+            params.append(session_id)
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(sql + " ORDER BY updated_time DESC, id LIMIT ?", (*params, limit))
+            return self._rows(rows.fetchall())
 
     def duplicate_candidates(self, *, team_id: str, agent_id: str, user_id: str,
                              task_id: str) -> dict[str, Any]:

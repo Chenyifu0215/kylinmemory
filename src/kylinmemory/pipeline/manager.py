@@ -49,6 +49,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         self.l0_reader = l0_reader
         self.enable_dedup = bool(self.config.get("enable_dedup", True))
         self.cross_session_conflict_detection = bool(self.config.get("cross_session_conflict_detection", True))
+        self.conflict_scene_recent_k = max(0, int(self.config.get("conflict_scene_recent_k", 6) or 0))
         self.conflict_recall_top_k = max(
             1, int(self.config.get("conflict_recall_top_k", 5) or 5)
         )
@@ -58,6 +59,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                                main_runtime=main_runtime, extra_channels=extra_channels, assist_fn=assist_fn)
         scenario = self.config.get("scenario") if isinstance(self.config.get("scenario"), Mapping) else {}
         self.max_scenes = int(scenario.get("max_scenes", 15))
+        self.max_navigation_scenes = max(0, int(scenario.get("max_navigation_scenes", 20) or 0))
         self.candidate_fulltext_k = int(scenario.get("candidate_fulltext_k", 3))
         self.prompt_mode = str(self.config.get("prompt_mode", "chat") or "chat").lower()
         self._scenes: dict[str, ScenarioStore] = {}

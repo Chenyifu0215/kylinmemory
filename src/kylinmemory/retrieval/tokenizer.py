@@ -24,8 +24,24 @@ def _tokens(text):
                     yield part.casefold()
 
 
+# Put spaces at query boundaries before building bigrams. Keep the index
+# contiguous and avoid splitting words such as 目的地, 的确 and 了解.
+_ZH_QUERY_SPLIT = re.compile(
+    r"请问|帮我|告诉我|关于|平时|通常|之前|最近|一下|我的|我们|这个|那个|时候|"
+    r"有没有|能不能|是不是|怎么样|为什么|是什么|有什么|有哪些|在哪里|在哪儿|"
+    r"什么|哪些|哪个|怎么|如何|哪里|哪儿|(?<!目)的(?![确士])|了(?![解不])|[吗呢呀啊哦嘛呗啦咯]"
+)
+
+
 def query_terms(text, limit=24):
-    distinct = dict.fromkeys(t for t in _tokens(text[:4096]) if t not in _STOP and len(t) <= 128)
+    def collect(value):
+        return dict.fromkeys(t for t in _tokens(value) if t not in _STOP and len(t) <= 128)
+
+    raw = text[:4096]
+    segmented = _ZH_QUERY_SPLIT.sub(" ", raw)
+    distinct = collect(segmented)
+    if not distinct and segmented != raw:
+        distinct = collect(raw)
     return list(distinct)[:limit]
 
 

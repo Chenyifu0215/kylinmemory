@@ -17,9 +17,28 @@ from kylinmemory.common.files import atomic_write_text
 from kylinmemory.pipeline.retry import request_with_retry
 
 try:
-    from pydantic import BaseModel, ConfigDict, Field
+    from pydantic import BaseModel, ConfigDict, Field, field_validator
 except Exception:  # pragma: no cover - pydantic is a core dependency
     BaseModel = None
+
+
+_KEYWORD_LIMIT = 6
+_GENERIC_KEYWORDS = frozenset(
+    "生活 日常 偏好 喜好 信息 记录 记忆 用户 其他 其它 一般 通用 general other info information note notes memory".split()
+)
+
+
+def _clean_keywords(raw: Any) -> list[str]:
+    terms = {}
+    if isinstance(raw, (list, tuple)):
+        for value in raw:
+            term = value.strip() if isinstance(value, str) else ""
+            key = term.casefold()
+            if 0 < len(term) <= 32 and key not in _GENERIC_KEYWORDS:
+                terms.setdefault(key, term)
+                if len(terms) == _KEYWORD_LIMIT:
+                    break
+    return list(terms.values())
 
 
 if BaseModel is not None:
@@ -45,6 +64,11 @@ if BaseModel is not None:
         is_ephemeral: bool = False
         entities: list[str] = Field(default_factory=list)
         keywords: list[str] = Field(default_factory=list)
+
+        @field_validator("keywords", mode="before")
+        @classmethod
+        def normalize_keywords(cls, value: Any) -> list[str]:
+            return _clean_keywords(value)
 
     class ExtractionBatch(_AtomModel):
         memories: list[AtomCandidate] = Field(default_factory=list)
@@ -119,8 +143,12 @@ _L1_MEMORY_PROPERTIES = {
         ),
     },
     "metadata": {"type": "object"},
-    "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
-                 "description": "Short search terms, synonyms and aliases grounded in this fact."},
+    "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
+                 "description": (
+                     "Predict 3-5 short phrases a user might search for later. Include colloquial "
+                     "wording, aliases, a relevant broader topic or a likely follow-up question. "
+                     "Ground them in this fact. Avoid generic labels like preference, note, 日常 or 偏好."
+                 )},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
                  "description": "Up to five explicitly evidenced core entities or project names."},
     "valid_from": {"type": "string", "description": "ISO 8601 with timezone; use the evidence date when explicit."},

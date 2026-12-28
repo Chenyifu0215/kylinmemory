@@ -115,7 +115,7 @@ with MemorySystem(user_id="demo", session_id="third") as memory:
 | 其他语言或常驻进程 | 通过 [JSON Lines 服务](docs/usage.md#json-lines-服务)（`kylinmemory serve`）经 stdin/stdout 连续读写 |
 | 支持 MCP 的客户端 | 安装 `'.[mcp]'` 后按 [MCP 配置](docs/usage.md#mcp) 启动 `kylinmemory mcp` |
 | 导入已有聊天记录 | 使用 [ingest()](docs/usage.md#python-api) 或 [CLI ingest](docs/usage.md#导入历史对话)，首次导入空会话可加 `--backfill` 保留历史时间戳 |
-| 希望用别名找到事实 | 在写入时提供关键词或同义词，详见[本地检索与升级说明](docs/usage.md#本地检索与升级) |
+| 希望用别名找到事实 | 模型提取时会尝试预测问法，也可以手动提供关键词。可选的查询改写默认关闭，开启后默认仅在事实零命中时触发。详见[本地检索与升级说明](docs/usage.md#本地检索与升级) |
 | 独立管理用户画像 | 使用 `kylinmemory-profile`（支持 `init`、`onboard`、`show`、`prompt`、`delete`） |
 
 ## 功能全景
