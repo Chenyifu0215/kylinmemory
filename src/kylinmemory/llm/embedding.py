@@ -8,10 +8,11 @@ import random
 import re
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from kylinmemory.retrieval.vector import EmbeddingError, _normalize_embedding
 
@@ -80,6 +81,7 @@ class OpenAICompatibleEmbedding:
             if self._closed:
                 raise EmbeddingError("embedding client closed")
             if self._http_client is None:
+                import httpx
                 self._http_client = httpx.Client(
                     timeout=self.timeout,
                     limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
@@ -105,6 +107,8 @@ class OpenAICompatibleEmbedding:
         return min(base + random.uniform(0.0, base * 0.25), 15.0)
 
     def _request(self, texts: Sequence[str]) -> list[list[float]]:
+        import httpx
+
         if not texts:
             return []
         headers = {"Accept": "application/json", "Content-Type": "application/json"}

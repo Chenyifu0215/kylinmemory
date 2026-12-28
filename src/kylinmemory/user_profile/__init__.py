@@ -1,9 +1,5 @@
 """Public API for the Kylin-independent user profile module."""
 
-from .extractors import (
-    OpenAICompatibleProfileExtractor,
-    ProfileExtractor,
-)
 from .inspection import load_profile, show_profile_markdown
 from .models import InteractionMessage, UserProfile
 from .prompting import render_profile_prompt
@@ -23,3 +19,10 @@ __all__ = [
     "show_profile_markdown",
     "UserProfile",
 ]
+
+
+def __getattr__(name):
+    if name in {"OpenAICompatibleProfileExtractor", "ProfileExtractor"}:
+        from . import extractors
+        return getattr(extractors, name)
+    raise AttributeError(name)

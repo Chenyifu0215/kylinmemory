@@ -123,6 +123,10 @@ kylinmemory --user demo --session notes recall '星桥'
 
 在新的空会话中首次导入历史记录时，可以使用 `--backfill` 保留原始时间戳，用 `--no-flush` 主动推迟提取。两个参数可以独立使用。若当前没有可用模型，省略 `--no-flush` 也会自动延后提取。
 
+内置会话库在同一个事务中写入整批消息和计数。若写入中途失败，可以直接重试。若命令提示会话已经保存、L0 采集失败，请保留原会话，避免重复导入。排查常见输入错误时，将全局参数 `--debug` 放在子命令之前。
+
+L1 每次提取最多处理 10 轮用户消息。`memory.atom.max_input_chars` 默认值为 24000，按系统提示和格式化后的用户提示合计字符数计算，不含工具定义和传输封装。超长用户文本会分段，空间不足时优先保留用户原文，缩短或省略助手上下文。若预算连固定提示和消息头都容纳不了，提取会报错。一次导入可能触发多次模型请求，`max_memories_per_job` 按提取批次计算，重试不增加额度。
+
 将以下示例保存为 `messages.json`。时间戳以秒为单位。
 
 ```json
@@ -183,6 +187,8 @@ kylinmemory --session demo serve
 ## MCP
 
 在项目根目录执行 `python -m pip install '.[mcp]'` 后，将客户端的 stdio 启动命令设为 `kylinmemory`，参数设为 `--home <专用数据目录> --session <会话名> mcp`。服务固定使用启动时选择的作用域，不是多租户授权服务。只向有权读取和写入该数据目录的客户端开放：`observe` 和 `consolidate` 会写入记忆；`memory_manage` 不接受客户端自行声明的用户授权。
+
+新增的只读工具 `status()` 返回当前数据目录、会话和各层计数，`scenes()` 列出可用场景。将选中的文件名传给 `memory_read_scene(filename)` 即可读取对应场景。
 
 ## Python API
 

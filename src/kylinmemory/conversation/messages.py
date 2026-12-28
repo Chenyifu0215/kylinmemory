@@ -88,6 +88,58 @@ class MessageMixin:
         platform-specific flows like yuanbao's recall guard to redact a
         message by its platform-side identifier.
         """
+        row = self._prepare_message(
+            session_id, role, content, tool_name, tool_calls, tool_call_id, token_count,
+            finish_reason, reasoning, reasoning_content, reasoning_details,
+            codex_reasoning_items, codex_message_items, platform_message_id, timestamp,
+        )
+        return self._append_rows(session_id, [row])[0]
+
+    def append_messages(self, session_id: str, records: List[Dict[str, Any]], *,
+                        require_empty: bool = False) -> List[int]:
+        """Encode before acquiring the write lock, commit the whole import together."""
+        rows = [self._prepare_message(session_id, **record) for record in records]
+        return self._append_rows(session_id, rows, require_empty=require_empty)
+
+    def _append_rows(self, session_id, rows, *, require_empty=False):
+        def insert(conn):
+            if require_empty and conn.execute(
+                "SELECT 1 FROM messages WHERE session_id=? LIMIT 1", (session_id,)
+            ).fetchone():
+                raise ValueError("Backfill requires a new empty session")
+            sql = """INSERT INTO messages (session_id, role, content, tool_call_id,
+                   tool_calls, tool_name, timestamp, token_count, finish_reason,
+                   reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
+                   codex_message_items, platform_message_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+            ids = [conn.execute(sql, values).lastrowid for values, _ in rows]
+            conn.execute(
+                """UPDATE sessions SET message_count=message_count+?,
+                   tool_call_count=tool_call_count+? WHERE id=?""",
+                (len(ids), sum(count for _, count in rows), session_id),
+            )
+            return ids
+
+        return self._execute_write(insert)
+
+    def _prepare_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str = None,
+        tool_name: str = None,
+        tool_calls: Any = None,
+        tool_call_id: str = None,
+        token_count: int = None,
+        finish_reason: str = None,
+        reasoning: str = None,
+        reasoning_content: str = None,
+        reasoning_details: Any = None,
+        codex_reasoning_items: Any = None,
+        codex_message_items: Any = None,
+        platform_message_id: str = None,
+        timestamp: float = None,
+    ):
         # Serialize structured fields to JSON before entering the write txn
         reasoning_details_json = (
             json.dumps(reasoning_details)
@@ -113,48 +165,11 @@ class MessageMixin:
 
         message_timestamp = timestamp if timestamp is not None and timestamp > 0 else time.time()
 
-        def _do(conn):
-            cursor = conn.execute(
-                """INSERT INTO messages (session_id, role, content, tool_call_id,
-                   tool_calls, tool_name, timestamp, token_count, finish_reason,
-                   reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
-                   codex_message_items, platform_message_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    session_id,
-                    role,
-                    stored_content,
-                    tool_call_id,
-                    tool_calls_json,
-                    tool_name,
-                    message_timestamp,
-                    token_count,
-                    finish_reason,
-                    reasoning,
-                    reasoning_content,
-                    reasoning_details_json,
-                    codex_items_json,
-                    codex_message_items_json,
-                    platform_message_id,
-                ),
-            )
-            msg_id = cursor.lastrowid
-
-            # Update counters
-            if num_tool_calls > 0:
-                conn.execute(
-                    """UPDATE sessions SET message_count = message_count + 1,
-                       tool_call_count = tool_call_count + ? WHERE id = ?""",
-                    (num_tool_calls, session_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
-                    (session_id,),
-                )
-            return msg_id
-
-        return self._execute_write(_do)
+        return (
+            session_id, role, stored_content, tool_call_id, tool_calls_json, tool_name,
+            message_timestamp, token_count, finish_reason, reasoning, reasoning_content,
+            reasoning_details_json, codex_items_json, codex_message_items_json, platform_message_id,
+        ), num_tool_calls
 
     def replace_messages(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Atomically replace every message for a session.

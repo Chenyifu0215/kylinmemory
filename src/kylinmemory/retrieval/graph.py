@@ -24,23 +24,62 @@ def associate(conn, atom, targets):
     conn.execute('DELETE FROM l1_edges WHERE src_id=? AND relation=?', (atom.id, 'RELATES_TO'))
     scope = (atom.teamId, atom.userId, atom.agentId, atom.taskId)
     neighbors = set()
-    for entity in dict.fromkeys(atom.entities):
-        neighbors.update(row[0] for row in conn.execute('''
-            SELECT r.id FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id
-            WHERE e.entity=? AND r.team_id=? AND r.user_id=? AND r.agent_id=? AND r.task_id=?
-            ORDER BY r.updated_time DESC, r.id LIMIT 12
-        ''', (entity, *scope)))
-        conn.execute('INSERT INTO l1_entities VALUES (?, ?, ?)', (atom.id, entity, 'mention'))
+    entities = list(dict.fromkeys(atom.entities))
+    for offset in range(0, len(entities), 500):
+        part = entities[offset:offset + 500]
+        params = ",".join("?" for _ in part)
+        neighbors.update(row[0] for row in conn.execute(f"""
+            SELECT id FROM (
+                SELECT r.id, row_number() OVER (
+                    PARTITION BY e.entity ORDER BY r.updated_time DESC, r.id
+                ) AS position
+                FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id
+                WHERE e.entity IN ({params}) AND r.team_id=? AND r.user_id=?
+                  AND r.agent_id=? AND r.task_id=?
+            ) WHERE position <= 12
+        """, (*part, *scope)))
+    conn.executemany("INSERT INTO l1_entities VALUES (?, ?, 'mention')",
+                     ((atom.id, entity) for entity in entities))
     neighbors.discard(atom.id)
     links = {(target, 'RELATES_TO') for target in sorted(neighbors)[:60]}
     links.update((target, relation) for target, relation in targets[:20] if relation in RELATIONS)
-    for target, relation in sorted(links):
-        if target == atom.id:
-            continue
-        row = conn.execute('SELECT team_id,user_id,agent_id,task_id FROM l1_records WHERE id=?', (target,)).fetchone()
-        if row and tuple(row) == scope:
-            conn.execute('INSERT OR IGNORE INTO l1_edges VALUES (?, ?, ?, ?, ?)',
-                         (atom.id, target, relation, 1.0, atom.updatedAt))
+    if not links:
+        return
+    ids = sorted({target for target, _ in links})
+    params = ",".join("?" for _ in ids)
+    allowed = {row[0] for row in conn.execute(
+        f"SELECT id FROM l1_records WHERE id IN ({params}) AND team_id=? AND user_id=? AND agent_id=? AND task_id=?",
+        (*ids, *scope),
+    )}
+    allowed.discard(atom.id)
+    conn.executemany(
+        "INSERT OR IGNORE INTO l1_edges VALUES (?, ?, ?, ?, ?)",
+        ((atom.id, target, relation, 1.0, atom.updatedAt)
+         for target, relation in sorted(links) if target in allowed),
+    )
+
+
+def _neighbors(conn, frontier, valid_at):
+    """Stream edges in original frontier order so the global node cap is stable."""
+    from itertools import groupby
+
+    for offset in range(0, len(frontier), 200):
+        part = frontier[offset:offset + 200]
+        values = ",".join(f"({i},?)" for i in range(len(part)))
+        rows = conn.execute(f"""
+            WITH anchors(pos, node) AS (VALUES {values}),
+            adjacent AS (
+                SELECT pos, node, dst_id AS neighbor, weight
+                FROM anchors JOIN l1_edges ON src_id=node WHERE created_time<=?
+                UNION ALL
+                SELECT pos, node, src_id, weight
+                FROM anchors JOIN l1_edges ON dst_id=node WHERE created_time<=?
+            )
+            SELECT r.*, a.weight, a.node AS anchor
+            FROM adjacent a JOIN l1_records r ON r.id=a.neighbor
+            ORDER BY a.pos, a.weight DESC, r.id
+        """, (*part, valid_at, valid_at))
+        yield from groupby(rows, key=lambda row: row["anchor"])
 
 
 def expand(conn, seeds, allowed, valid_at, size=128):
@@ -50,15 +89,8 @@ def expand(conn, seeds, allowed, valid_at, size=128):
     frontier = list(nodes)
     for _ in range(2):
         following = []
-        for node in frontier:
-            for row in conn.execute('''
-                SELECT r.*, e.weight FROM (
-                    SELECT dst_id AS neighbor, weight FROM l1_edges WHERE src_id=? AND created_time<=?
-                    UNION ALL
-                    SELECT src_id AS neighbor, weight FROM l1_edges WHERE dst_id=? AND created_time<=?
-                ) e JOIN l1_records r ON r.id=e.neighbor
-                ORDER BY e.weight DESC, r.id
-            ''', (node, valid_at, node, valid_at)):
+        for node, rows in _neighbors(conn, frontier, valid_at):
+            for row in rows:
                 key = row['id']
                 if key not in nodes:
                     if len(nodes) >= size:

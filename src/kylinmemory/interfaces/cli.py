@@ -42,6 +42,7 @@ Use --no-flush with either command to skip provider discovery.
 Queries read existing memories without starting pending extraction jobs.
 For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    parser.add_argument('--debug', action='store_true', help='show tracebacks for input errors')
     parser.add_argument('--home', type=Path, help='data and configuration directory')
     parser.add_argument('--config', type=Path, help='configuration file override')
     parser.add_argument('--session', default='default', help='session ID (default: %(default)s)')
@@ -86,6 +87,16 @@ For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
     install = sub.add_parser('install-plugin', help='install the host plugin into a directory')
     install.add_argument('directory', type=Path)
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        if args.debug:
+            raise
+        detail = ' '.join(str(exc).splitlines())
+        parser.exit(2, f'{parser.prog}: error: {detail}\n')
+
+
+def _run(args, parser):
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     if args.command == 'install-plugin':
         emit(install_plugin(args.directory))
@@ -119,7 +130,9 @@ For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
                 result = system.observe(args.user_text, args.assistant)
             else:
                 payload = json.loads(args.file.read_text(encoding='utf-8'))
-                messages = payload['messages'] if isinstance(payload, dict) else payload
+                messages = payload.get('messages') if isinstance(payload, dict) else payload
+                if not isinstance(messages, list) or not all(isinstance(row, dict) for row in messages):
+                    raise ValueError('Expected a JSON array of messages or a messages object')
                 result = system.ingest(messages, backfill=args.backfill)
             emit(result)
             if system.extraction_deferred:

@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any, Protocol, Sequence
 
@@ -44,6 +44,8 @@ if BaseModel is not None:
 
     class ExtractionBatch(_AtomModel):
         memories: list[AtomCandidate] = Field(default_factory=list)
+        # Internal accounting only, never part of the model-facing schema.
+        _request_count: int = 1
 else:  # pragma: no cover
     class AtomCandidate: pass
     class ExtractionBatch: pass
@@ -566,10 +568,8 @@ def preprocess_messages(
 ) -> list[dict[str, Any]]:
     """Keep auditable conversational text while excluding internal prompt data.
 
-    ``max_chars`` is the extraction *chunk* budget, not a transcript-wide
-    truncation limit.  Long sessions must reach :func:`chunk_messages` in
-    full; otherwise only the first chunk can ever be extracted.  The argument
-    remains in the signature for callers written against the original helper.
+    Keep all turns here. The extractor applies the character budget after
+    rendering the headers and the scene context for each request.
     """
     result = []
     for raw in messages:
@@ -723,6 +723,11 @@ def _user_anchored_messages(
     max_user_turns: int = 10,
 ) -> list[dict[str, Any]]:
     """Keep each user message with only its nearest assistant context."""
+    selected = _anchored_turns(messages)[-max(1, int(max_user_turns)):]
+    return [message for turn in selected for message in turn]
+
+
+def _anchored_turns(messages):
     turns: list[list[dict[str, Any]]] = []
     pending_assistant: dict[str, Any] | None = None
     for message in messages:
@@ -738,8 +743,53 @@ def _user_anchored_messages(
         turn.append(message)
         turns.append(turn)
         pending_assistant = None
-    selected = turns[-max(1, int(max_user_turns)):]
-    return [message for turn in selected for message in turn]
+    return turns
+
+
+def _batch_user_anchored_messages(messages, *, max_user_turns=10, max_input_chars=24000,
+                                  mode="chat", previous_scene=lambda: "无"):
+    """Recompute the budget after each response changes the previous scene."""
+    turns = deque(_anchored_turns(messages))
+    while turns:
+        yield _next_request(turns, max_input_chars, mode, previous_scene(), max_user_turns)
+
+
+def _next_request(turns, budget, mode, previous, max_user_turns):
+    """Consume whole turns, counting the exact rendered system and user text."""
+    from kylinmemory.atom.prompts import (
+        _render_message, format_extraction_prompt, get_extract_memories_system_prompt,
+    )
+
+    remaining = budget - len(get_extract_memories_system_prompt(mode))
+    remaining -= len(format_extraction_prompt([], [], previous))
+    batch = []
+    for _ in range(min(max(1, max_user_turns), len(turns))):
+        turn = turns[0]
+        length = sum(len(_render_message({**m, "content": ""})) + len(m["content"]) + 2 for m in turn)
+        if not batch:
+            length -= 2  # No separator before the first message.
+        if length <= remaining:
+            remaining -= length
+            batch.extend(turns.popleft())
+            continue
+        if batch:
+            break
+        # Keep user evidence intact before spending space on optional context.
+        user = turn[-1]
+        room = remaining - len(_render_message({**user, "content": ""}))
+        if room <= 0:
+            raise ValueError("max_input_chars cannot fit the L1 prompt and message header")
+        content = user["content"]
+        if len(content) > room:
+            turns[0] = [{**user, "content": content[room:]}]
+            return [{**user, "content": content[:room]}]
+        turns.popleft()
+        context = turn[0]
+        tail = room - len(content) - 2 - len(_render_message({**context, "content": ""}))
+        if len(turn) == 2 and tail > 0:
+            return [{**context, "content": context["content"][-tail:]}, user]
+        return [user]
+    return batch
 
 
 class OpenAICompatibleAtomExtractor:
@@ -842,56 +892,40 @@ class OpenAICompatibleAtomExtractor:
         if not any(m["role"] == "user" for m in prepared):
             logger.info("L1 semantic extraction skipped: no_user_messages")
             return ExtractionBatch()
-        # The extraction boundary counts user turns rather than raw rows.
-        # Assistant messages are useful only as the nearest context preceding
-        # a user answer; tool output and progress narration are excluded.
-        new_messages = _user_anchored_messages(
-            prepared, max_user_turns=10
-        )
         previous = previous_scene_name or self._previous_scene(session_id)
-        candidates = request_with_retry(
-            "L1",
-            lambda: self._request(new_messages, background_messages=[], previous_scene_name=previous,
-                                  mode=mode, session_id=session_id),
-            self.max_attempts, self.retry_base_delay_seconds,
-        )
-        logger.info(
-            "L1 semantic extraction returned %d candidates from %d user turns "
-            "(+%d assistant context messages)",
-            len(candidates),
-            sum(1 for message in new_messages if message["role"] == "user"),
-            sum(
-                1
-                for message in new_messages
-                if message["role"] == "assistant"
-            ),
-        )
-        valid_ids = {int(m["message_id"]) for m in new_messages}
-        user_ids = {
-            int(m["message_id"])
-            for m in new_messages
-            if m["role"] == "user"
-        }
-        candidates = [
-            candidate for candidate in candidates
-            if candidate.source_message_ids
-            and set(candidate.source_message_ids) <= valid_ids
-            and set(candidate.source_message_ids) & user_ids
-        ]
+        candidates = []
+        batches = 0
+        for batch in _batch_user_anchored_messages(
+            prepared, max_input_chars=self.max_input_chars, mode=mode, previous_scene=lambda: previous
+        ):
+            found = request_with_retry(
+                "L1",
+                lambda: self._request(batch, background_messages=[], previous_scene_name=previous,
+                                      mode=mode, session_id=session_id),
+                self.max_attempts, self.retry_base_delay_seconds,
+            )
+            valid = {m["message_id"] for m in batch}
+            users = {m["message_id"] for m in batch if m["role"] == "user"}
+            accepted = [item for item in found
+                        if item.source_message_ids and set(item.source_message_ids) <= valid
+                        and users.intersection(item.source_message_ids)]
+            if accepted:
+                previous = accepted[-1].scene_name
+                candidates.extend(accepted)
+            batches += 1
+
         if candidates:
-            self._remember_scene(session_id, candidates[-1].scene_name)
-        # Enforce the same bounded per-session output as MemoryCore.  The
-        # dedupe pass also protects retries and overlapping capture windows.
-        selected = _deduplicate_and_select_candidates(
-            candidates,
-            limit=min(max(0, int(self.max_memories)), _EXTRACTION_BATCH_LIMIT),
-        )
+            self._remember_scene(session_id, previous)
+        per_batch = min(max(0, int(self.max_memories)), _EXTRACTION_BATCH_LIMIT)
+        selected = _deduplicate_and_select_candidates(candidates, limit=batches * per_batch)
         logger.info(
             "L1 semantic extraction total candidates: raw=%d selected=%d",
             len(candidates),
             len(selected),
         )
-        return ExtractionBatch(memories=selected)
+        result = ExtractionBatch(memories=selected)
+        result._request_count = batches
+        return result
 
     def _request(
         self,

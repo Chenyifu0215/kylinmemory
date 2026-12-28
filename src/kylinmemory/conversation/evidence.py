@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS l0_conversations (
 CREATE TABLE IF NOT EXISTS l0_capture_checkpoints (
     session_key TEXT PRIMARY KEY,
     last_captured_timestamp INTEGER NOT NULL DEFAULT 0,
+    last_captured_message_id INTEGER NOT NULL DEFAULT 0,
+    capture_floor INTEGER,
     last_recorded_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
@@ -58,7 +60,17 @@ class MemoryDB(SessionDB):
 
     def _init_schema(self):
         self._conn.executescript(L0_MEMORY_SQL)
-        self._conn.commit()
+
+        def migrate(conn):
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(l0_capture_checkpoints)")}
+            if "last_captured_message_id" not in columns:
+                conn.execute("ALTER TABLE l0_capture_checkpoints ADD COLUMN last_captured_message_id INTEGER NOT NULL DEFAULT 0")
+                conn.execute("""UPDATE l0_capture_checkpoints AS c SET last_captured_message_id =
+                    COALESCE((SELECT MAX(message_id) FROM l0_conversations WHERE session_key=c.session_key), 0)""")
+            if "capture_floor" not in columns:
+                conn.execute("ALTER TABLE l0_capture_checkpoints ADD COLUMN capture_floor INTEGER")
+
+        self._execute_write(migrate)
 
     def __init__(self, db_path: Path = None):
         super().__init__(db_path=db_path or DEFAULT_MEMORY_DB_PATH)
@@ -86,7 +98,7 @@ class MemoryDB(SessionDB):
 
         def _do(conn):
             checkpoint = conn.execute(
-                "SELECT last_captured_timestamp, last_recorded_at_ms "
+                "SELECT last_captured_timestamp, last_recorded_at_ms, last_captured_message_id, capture_floor "
                 "FROM l0_capture_checkpoints WHERE session_key = ?",
                 (key,),
             ).fetchone()
@@ -95,11 +107,20 @@ class MemoryDB(SessionDB):
                 if checkpoint is not None
                 else int(initial_cursor or 0)
             )
-            eligible = [
-                dict(record)
-                for record in records
-                if int(record.get("timestamp") or 0) > cursor
-            ]
+            # A restart changes plugin_start_ms. Keep the original cutoff for
+            # late arrivals, and use record_id to distinguish them from replay.
+            floor = checkpoint["capture_floor"] if checkpoint else cursor
+            last_id = checkpoint["last_captured_message_id"] if checkpoint else 0
+            eligible = []
+            for record in records:
+                ts = int(record.get("timestamp") or 0)
+                if floor is None:
+                    # Legacy checkpoints never stored their startup cutoff.
+                    if ts < cursor and int(record["id"]) <= last_id:
+                        continue
+                elif ts <= floor:
+                    continue
+                eligible.append(record)
             if not eligible:
                 return [], cursor
 
@@ -117,21 +138,13 @@ class MemoryDB(SessionDB):
 
             stored: List[Dict[str, Any]] = []
             for record in eligible:
-                conn.execute(
+                inserted = conn.execute(
                     """INSERT INTO l0_conversations (
                            record_id, message_id, session_key, session_id,
                            team_id, task_id, user_id, agent_id, role,
                            message_text, recorded_at, recorded_at_ms, timestamp
                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(record_id) DO UPDATE SET
-                           message_text = excluded.message_text,
-                           recorded_at = excluded.recorded_at,
-                           recorded_at_ms = excluded.recorded_at_ms,
-                           timestamp = excluded.timestamp,
-                           team_id = excluded.team_id,
-                           task_id = excluded.task_id,
-                           user_id = excluded.user_id,
-                           agent_id = excluded.agent_id""",
+                       ON CONFLICT(record_id) DO NOTHING""",
                     (
                         str(record["record_id"]),
                         int(record["id"]),
@@ -148,6 +161,8 @@ class MemoryDB(SessionDB):
                         int(record.get("timestamp") or 0),
                     ),
                 )
+                if not inserted.rowcount:
+                    continue
                 stored.append(
                     {
                         **record,
@@ -156,15 +171,19 @@ class MemoryDB(SessionDB):
                     }
                 )
 
-            newest = max(int(record["timestamp"]) for record in eligible)
+            if not stored:
+                return [], cursor
+            newest = max(cursor, max(int(row["timestamp"]) for row in stored))
+            last_id = max(last_id, max(int(row["id"]) for row in stored))
             conn.execute(
                 """INSERT INTO l0_capture_checkpoints (
-                       session_key, last_captured_timestamp, last_recorded_at_ms
-                   ) VALUES (?, ?, ?)
+                       session_key, last_captured_timestamp, last_recorded_at_ms, last_captured_message_id, capture_floor
+                   ) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(session_key) DO UPDATE SET
                        last_captured_timestamp = excluded.last_captured_timestamp,
+                       last_captured_message_id = excluded.last_captured_message_id,
                        last_recorded_at_ms = excluded.last_recorded_at_ms""",
-                (key, newest, recorded_at_ms),
+                (key, newest, recorded_at_ms, last_id, floor),
             )
             return stored, newest
 

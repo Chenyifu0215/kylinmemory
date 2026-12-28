@@ -61,6 +61,16 @@ def create_server(system):
 
         return json.loads(response(**system.consolidate()))
 
+    @server.tool()
+    def status() -> dict:
+        """Inspect the active session and memory counts."""
+        return system.status()
+
+    @server.tool()
+    def scenes() -> list[dict]:
+        """List scenes and their filenames for memory_read_scene."""
+        return system.scenes()
+
     return server
 
 

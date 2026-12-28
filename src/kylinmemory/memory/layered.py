@@ -122,6 +122,7 @@ class AtomMemoryProvider(MemoryProvider):
         self._prefetch_generation = 0
         self._prefetch_closed = False
         self._committed: set[str] = set()
+        self._boundary_snapshot: tuple[str, list[dict[str, Any]]] | None = None
         self._l0_capture_ok: dict[str, bool] = {}
 
     def _scheduler_key(self, session_id: str) -> str:
@@ -135,7 +136,7 @@ class AtomMemoryProvider(MemoryProvider):
         *,
         mode: str = "chat",
         session_id: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         try:
             result = self._extractor.extract(
                 batch,
@@ -153,7 +154,7 @@ class AtomMemoryProvider(MemoryProvider):
             result = self._extractor.extract(
                 batch, session_id=session_id, mode=mode
             )
-        return [
+        memories = [
             item
             for item in (
                 _candidate_to_atom(candidate, session_id=session_id, mode=mode)
@@ -161,6 +162,7 @@ class AtomMemoryProvider(MemoryProvider):
             )
             if item
         ]
+        return {"memories": memories, "extraction_requests": getattr(result, "_request_count", 1)}
 
     def is_available(self) -> bool:
         return self._pipeline is not None
@@ -519,10 +521,13 @@ class AtomMemoryProvider(MemoryProvider):
         # The SQLite-backed provider accepts only rows already committed to
         # SessionDB. The direct-message fallback belongs solely to legacy
         # providers which do not own the built-in L0 recorder.
-        durable = self._l0_messages(
-            session_id,
-            [] if self._l0_recorder is not None else messages,
-        )
+        snapshot = self._boundary_snapshot
+        if snapshot is not None and snapshot[0] == session_id:
+            durable = snapshot[1]
+        else:
+            durable = self._l0_messages(
+                session_id, [] if self._l0_recorder is not None else messages
+            )
         if not durable:
             self._committed.add(session_id)
             return {"status": "skipped", "written": []}

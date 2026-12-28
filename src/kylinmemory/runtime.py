@@ -12,10 +12,8 @@ from typing import Callable
 
 from kylinmemory.common.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
 from kylinmemory.memory.manager import MemoryManager, build_memory_context_block
-from kylinmemory.memory.layered import create_atom_memory_provider
 from kylinmemory.conversation.evidence import MemoryDB
 from kylinmemory.conversation.storage import SessionDB
-from kylinmemory.user_profile.runtime import initialize_user_profile, commit_user_profile_session, build_user_profile_prompt
 
 
 def scoped(method):
@@ -95,7 +93,10 @@ class MemorySystem:
                 # Opening a different embedding model can invalidate the existing
                 # vector index. Deferred capture must leave that choice to commit.
                 atom_config = {**atom_config, 'embedding': {'mode': 'disabled'}}
-            self.provider = create_atom_memory_provider(self.agent, atom_config)
+            self.provider = None
+            if atom_config.get("enabled"):
+                from kylinmemory.memory.layered import create_atom_memory_provider
+                self.provider = create_atom_memory_provider(self.agent, atom_config)
             if self.provider:
                 self.manager.add_provider(self.provider)
                 self.manager.initialize_all(session_id, hermes_home=str(self.home), agent_workspace=team_id,
@@ -103,7 +104,8 @@ class MemorySystem:
                                             agent_context=agent_context)
             if not self._local_only:
                 self._refresh_profile_client()
-            if not self._capture_only:
+            if not self._capture_only and self.config['user_profile'].get('enabled', True):
+                from kylinmemory.user_profile.runtime import initialize_user_profile
                 self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
 
     def current_runtime(self):
@@ -193,7 +195,8 @@ class MemorySystem:
         offline benchmark to retain historical timestamps without the live
         recorder's startup cutoff. Repeated calls append; they are not snapshots.
         """
-        if backfill and self.session_db.get_messages(self.session_id):
+        builtin_batch = getattr(type(self.session_db), "append_messages", None) is SessionDB.append_messages
+        if backfill and not builtin_batch and self.session_db.get_messages(self.session_id):
             raise ValueError('Backfill requires a new empty session')
         allowed = {'role', 'content', 'tool_name', 'tool_calls', 'tool_call_id', 'timestamp', 'reasoning', 'reasoning_content'}
         records = []
@@ -217,7 +220,13 @@ class MemorySystem:
             floor = max(floor, int(record['timestamp'] * 1000))
             records.append(record)
         self._replay_l0.add(self.session_id)
-        ids = [self.session_db.append_message(self.session_id, **record) for record in records]
+        append_many = getattr(self.session_db, "append_messages", None)
+        if builtin_batch:
+            ids = append_many(self.session_id, records, require_empty=backfill)
+        elif callable(append_many):
+            ids = append_many(self.session_id, records)
+        else:
+            ids = [self.session_db.append_message(self.session_id, **record) for record in records]
         recorder = self.provider._l0_recorder if self.provider else None
         old_start = recorder.plugin_start_ms if recorder else None
         try:
@@ -232,6 +241,7 @@ class MemorySystem:
     @scoped
     def context(self, query: str, *, multi_hop: bool = False):
         """Return distinct static context and request-only informational recall."""
+        from kylinmemory.user_profile.runtime import build_user_profile_prompt
         static = '\n\n'.join(filter(None, [build_user_profile_prompt(self.agent), self.manager.build_system_prompt()]))
         if multi_hop and self.provider:
             recall = self.provider.prefetch(query, session_id=self.session_id, multi_hop=True)
@@ -289,9 +299,25 @@ class MemorySystem:
     @scoped
     def commit(self):
         """Original boundary: flush L1, project available L1/L2 into L3."""
+        return self._commit_snapshot(self.session_db.get_messages(self.session_id))
+
+    def _end_session(self):
+        snapshot = self.session_db.get_messages(self.session_id)
+        self._commit_snapshot(snapshot)
+        self.manager.on_session_end(snapshot)
+
+    def _commit_snapshot(self, messages):
+        from kylinmemory.user_profile.runtime import commit_user_profile_session
         self._refresh_profile_client()
-        result = commit_user_profile_session(self.agent, self.session_db.get_messages(self.session_id))
-        return {'profile': result}
+        # Only the standalone runtime has just read this snapshot from the
+        # owning store. Host callbacks must continue to verify their own rows.
+        if self.provider:
+            self.provider._boundary_snapshot = (self.session_id, messages)
+        try:
+            return {'profile': commit_user_profile_session(self.agent, messages)}
+        finally:
+            if self.provider:
+                self.provider._boundary_snapshot = None
 
     @scoped
     def consolidate(self):
@@ -374,8 +400,7 @@ class MemorySystem:
         previous = self.session_id
         # The host commits while the old ID is still active, before emitting
         # on_session_switch. The standalone API must own that boundary too.
-        self.commit()
-        self.manager.on_session_end(self.session_db.get_messages(previous))
+        self._end_session()
         self.session_db.ensure_session(session_id, source=self.platform, user_id=self.user_id)
         self.session_id = self.agent.session_id = session_id
         self.manager.on_session_switch(session_id, parent_session_id=previous, reset=reset)
@@ -396,8 +421,7 @@ class MemorySystem:
                 return
             try:
                 if not self._local_only:
-                    self.commit()
-                    self.manager.on_session_end(self.session_db.get_messages(self.session_id))
+                    self._end_session()
             finally:
                 self.manager.shutdown_all()
                 profile = self.agent._user_profile_runtime

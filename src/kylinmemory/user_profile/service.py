@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Protocol, Sequence
+from typing import TYPE_CHECKING, Protocol, Sequence
 
-from .extractors import ProfileExtractor
 from .models import ApplyResult, InteractionMessage, OnboardingPrompt, UserProfile
 from .onboarding import next_prompt, submit_answer
 from .policy import apply_updates, effective_profile
 from .prompting import DEFAULT_MAX_CHARS, DEFAULT_MIN_CONFIDENCE, render_profile_prompt
 from .storage import ProfileNotFoundError
+
+
+if TYPE_CHECKING:
+    from .extractors import ProfileExtractor
 
 
 class ProfileStore(Protocol):

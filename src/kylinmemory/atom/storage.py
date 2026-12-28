@@ -64,6 +64,7 @@ class AtomStore:
           timestamp_end TEXT, created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
           metadata_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_l1_updated ON l1_records(updated_time, id);
         CREATE INDEX IF NOT EXISTS idx_l1_scope ON l1_records(team_id,agent_id,user_id,session_id,updated_time);
         CREATE VIRTUAL TABLE IF NOT EXISTS l1_fts USING fts5(content, content_original UNINDEXED, id UNINDEXED, type UNINDEXED, scene_name UNINDEXED, team_id UNINDEXED, user_id UNINDEXED, agent_id UNINDEXED, session_id UNINDEXED);
         CREATE VIRTUAL TABLE IF NOT EXISTS l1_fts_trigram USING fts5(content, content_original UNINDEXED, id UNINDEXED, type UNINDEXED, scene_name UNINDEXED, team_id UNINDEXED, user_id UNINDEXED, agent_id UNINDEXED, session_id UNINDEXED, tokenize='trigram');
@@ -191,37 +192,30 @@ class AtomStore:
             f"{key}:{value}" for key, value in sorted(atom.metadata.items())
         )
 
-    def _delete_vector(self, record_id: str) -> None:
-        """Remove all derived vector representations for one Atom.
-
-        sqlite-vec uses the stable SQLite rowid of ``l1_records`` as its
-        primary key.  Using that rowid avoids Python's process-randomized
-        ``hash()`` and means a database can be closed and reopened without
-        losing the record/vector mapping.
-        """
-        row = self._conn.execute(
-            "SELECT rowid FROM l1_records WHERE id=?", (record_id,)
-        ).fetchone()
-        if row is not None and self._vec_table:
-            self._conn.execute(
-                f"DELETE FROM {self._vec_table} WHERE rowid=?", (int(row[0]),)
+    def _remove_indexes(self, record_id: str) -> bool:
+        row = self._conn.execute("SELECT rowid FROM l1_records WHERE id=?", (record_id,)).fetchone()
+        if row is None:
+            return False
+        if self._vec_table:
+            self._conn.execute(f"DELETE FROM {self._vec_table} WHERE rowid=?", (row[0],))
+        for table in ("l1_fts", "l1_fts_trigram"):
+            # A legacy FTS rowid may belong to a completely different Atom.
+            removed = self._conn.execute(
+                f"DELETE FROM {table} WHERE rowid=? AND id=?", (row[0], record_id)
             )
+            if not removed.rowcount:
+                self._conn.execute(f"DELETE FROM {table} WHERE id=?", (record_id,))
+        return True
 
     def _table_exists(self, name: str) -> bool:
         return self._conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
 
-    def _insert_vector(self, atom: Atom, vector: Sequence[float]) -> None:
+    def _insert_vector(self, rowid: int, vector: Sequence[float]) -> None:
         if not self.embedding_meta or not self._vec_table or self._sqlite_vec is None:
             return
-        row = self._conn.execute(
-            "SELECT rowid FROM l1_records WHERE id=?", (atom.id,)
-        ).fetchone()
-        if row is None:
-            raise sqlite3.IntegrityError("L1 record is missing before vector insert")
         normalized = _normalize_embedding(
             vector, int(self.embedding_meta["dimensions"])
         )
-        rowid = int(row[0])
         self._conn.execute(f"DELETE FROM {self._vec_table} WHERE rowid=?", (rowid,))
         self._conn.execute(
             f"INSERT INTO {self._vec_table}(rowid,embedding) VALUES(?,?)",
@@ -250,23 +244,37 @@ class AtomStore:
                 return {"success": False, "embedded": 0, "reason": "embedding_unavailable"}
             size = max(1, min(int(batch_size or getattr(self.embedding, "batch_size", 32) or 32), 256))
             version = self._conn.execute("PRAGMA data_version").fetchone()[0]
-            rows = self._conn.execute("SELECT * FROM l1_records ORDER BY updated_time,id").fetchall()
-            if not rows:
+            total = self._conn.execute("SELECT count(*) FROM l1_records").fetchone()[0]
+            if not total:
                 with self._conn:
                     if self._vec_table:
                         self._conn.execute(f"DELETE FROM {self._vec_table}")
                 self.needs_reindex = False
                 return {"success": True, "embedded": 0,
                         "model_id": self.embedding_meta["model_id"] if self.embedding_meta else None}
-            # Embedding text does not use entities. Avoid retaining a second full copy of the store.
             changes = self._conn.total_changes
             self.needs_reindex = True
 
         embedded = 0
-        total = len(rows)
+        cursor = None
         try:
-            for start in range(0, total, size):
-                atoms = [self._row(row, entities=[]) for row in rows[start:start + size]]
+            while embedded < total:
+                with self._lock:
+                    if self._closed:
+                        return {"success": False, "embedded": embedded, "total": total, "reason": "store_closed"}
+                    where = "WHERE (updated_time,id) > (?,?)" if cursor else ""
+                    rows = self._conn.execute(
+                        "SELECT rowid,id,updated_time,type,scene_name,content,metadata_json "
+                        f"FROM l1_records {where} ORDER BY updated_time,id LIMIT ?",
+                        (*(cursor or ()), size),
+                    ).fetchall()
+                    if (not rows or self._conn.total_changes != changes
+                            or self._conn.execute("PRAGMA data_version").fetchone()[0] != version):
+                        return {"success": False, "embedded": embedded, "total": total, "reason": "store_changed"}
+                cursor = (rows[-1]["updated_time"], rows[-1]["id"])
+                atoms = [Atom(row["id"], row["content"], row["type"], 0,
+                              scene_name=row["scene_name"] or "", metadata=json.loads(row["metadata_json"] or "{}"))
+                         for row in rows]
                 vectors = self.embedding.embed_documents([self._atom_embedding_text(a) for a in atoms])
                 if len(vectors) != len(atoms):
                     raise EmbeddingError("embedding batch length mismatch")
@@ -283,8 +291,8 @@ class AtomStore:
                             return {"success": False, "embedded": embedded, "total": total, "reason": "store_changed"}
                         if not embedded:
                             self._conn.execute(f"DELETE FROM {self._vec_table}")
-                        for atom, vector in zip(atoms, vectors):
-                            self._insert_vector(atom, vector)
+                        for row, vector in zip(rows, vectors):
+                            self._insert_vector(row["rowid"], vector)
                     changes = self._conn.total_changes
                     embedded += len(atoms)
                     if embedded == total:
@@ -309,8 +317,8 @@ class AtomStore:
     def _write_jsonl(self, atom: Atom, *, event: dict | None = None) -> None:
         self._write_jsonl_many([atom], event=event)
 
-    def _write_record(self, atom: Atom) -> None:
-        self._conn.execute("""INSERT OR REPLACE INTO l1_records (
+    def _write_record(self, atom: Atom) -> int:
+        inserted = self._conn.execute("""INSERT OR REPLACE INTO l1_records (
             id,content,type,priority,scene_name,session_key,session_id,task_id,team_id,user_id,agent_id,
             version,timestamp_str,timestamp_start,timestamp_end,created_time,updated_time,metadata_json,
             source_message_ids_json,timestamps_json,valid_from,valid_until,ingested_at,superseded_by,is_ephemeral
@@ -322,55 +330,64 @@ class AtomStore:
             json.dumps(atom.metadata, ensure_ascii=False), json.dumps(atom.source_message_ids), json.dumps(atom.timestamps),
             atom.valid_from, atom.valid_until, atom.ingested_at or atom.createdAt, atom.superseded_by, int(atom.is_ephemeral),
         ))
+        return inserted.lastrowid
 
-    def _expire(self, record_id: str, at: str, replacement: str | None, reason: str = "") -> bool:
+    def _expire(self, record_id: str, at: str, replacement: str | None) -> Atom | None:
         changed = self._conn.execute(
             """UPDATE l1_records SET valid_until=?,superseded_by=? WHERE id=?
                AND (valid_until IS NULL OR julianday(valid_until)>julianday(?))""",
             (at, replacement, record_id, at),
         ).rowcount
-        if changed:
-            row = self._conn.execute("SELECT * FROM l1_records WHERE id=?", (record_id,)).fetchone()
-            historical = self._row(row)
-            self._write_jsonl(historical, event={"action": "supersede" if replacement else "forget", "reason": reason})
-        return bool(changed)
+        return self.get(record_id) if changed else None
 
     def expire(self, record_id: str, *, reason: str = "") -> bool:
         with self._lock:
             if self._closed:
                 return False
             with self._conn:
-                return self._expire(record_id, utc_iso(), None, reason)
+                expired = self._expire(record_id, utc_iso(), None)
+            if expired:
+                self._write_jsonl(expired, event={"action": "forget", "reason": reason})
+            return expired is not None
 
     def upsert(self, atom: Atom, *, replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
         self._require_open()
         vector = self._embed_atom(atom)
         with self._lock:
             self._require_open()
-            self._write_jsonl(atom)
+            expired = []
             with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
                 for old_id in replace_ids:
                     if old_id != atom.id:
-                        self._expire(old_id, utc_iso(), atom.id, reason)
+                        old = self._expire(old_id, utc_iso(), atom.id)
+                        if old:
+                            expired.append(old)
                 self._index_atom(atom, vector, relations)
+            self._write_jsonl(atom)
+            if expired:
+                self._write_jsonl_many(expired, event={"action": "supersede", "reason": reason})
         return atom
 
     def _index_atom(self, atom: Atom, vector: list[float] | None,
                     relations: Sequence[tuple[str, str]] = ()) -> None:
         """Update all derived indexes inside the caller's locked transaction."""
         # REPLACE can change the rowid, so remove the previous vector first.
-        self._delete_vector(atom.id)
-        self._write_record(atom)
+        self._remove_indexes(atom.id)
+        rowid = self._write_record(atom)
         memory_graph.associate(self._conn, atom, relations)
         fields = (_index_text(atom.content), atom.content, atom.id, atom.type,
                   atom.scene_name, atom.teamId, atom.userId, atom.agentId, atom.sessionId)
         for table in ("l1_fts", "l1_fts_trigram"):
-            self._conn.execute(f"DELETE FROM {table} WHERE id=?", (atom.id,))
-            self._conn.execute(
-                f"INSERT INTO {table}(content,content_original,id,type,scene_name,team_id,user_id,agent_id,session_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?)", fields)
+            insert = (f"INSERT INTO {table}(rowid,content,content_original,id,type,scene_name,"
+                      "team_id,user_id,agent_id,session_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            try:
+                self._conn.execute(insert, (rowid, *fields))
+            except sqlite3.IntegrityError:
+                # The old independent FTS sequence may still occupy this slot.
+                self._conn.execute(insert, (None, *fields))
         if vector is not None:
-            self._insert_vector(atom, vector)
+            self._insert_vector(rowid, vector)
         elif self._vec_table:
             self.needs_reindex = True
 
@@ -394,10 +411,11 @@ class AtomStore:
                 logger.warning("L1 batch embedding failed; retaining metadata/FTS (%s)", type(exc).__name__)
         with self._lock:
             self._require_open()
-            self._write_jsonl_many(values)
             with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
                 for atom, vector in zip(values, vectors_per_atom):
                     self._index_atom(atom, vector)
+            self._write_jsonl_many(values)
         return values
 
     def count_atoms(self, *, team_id: str, agent_id: str, user_id: str) -> int:
@@ -676,14 +694,9 @@ class AtomStore:
             if self._closed:
                 return False
             with self._conn:
-                exists = self._conn.execute(
-                    "SELECT 1 FROM l1_records WHERE id=?", (record_id,)
-                ).fetchone()
-                if exists is None:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if not self._remove_indexes(record_id):
                     return False
-                self._conn.execute("DELETE FROM l1_fts WHERE id=?", (record_id,))
-                self._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (record_id,))
-                self._delete_vector(record_id)
                 self._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (record_id,))
                 self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (record_id, record_id))
                 self._conn.execute("DELETE FROM l1_records WHERE id=?", (record_id,))
@@ -798,8 +811,8 @@ class AtomStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 if self.get(record_id) != current:
                     raise RuntimeError("Atom changed during atomic_update")
-                self._write_jsonl(atom)
                 self._index_atom(atom, vector)
+            self._write_jsonl(atom)
         return atom
 
     def find_equivalent(self, atom: Atom) -> Atom | None:

@@ -136,11 +136,16 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         if not clean:
             return {"success": True, "written": [], "skipped": True}
         raw = self.extractor(clean, mode=mode, session_id=session_id) if self.extractor else []
-        if isinstance(raw, Mapping): raw = raw.get("memories", raw.get("atoms", []))
+        limit = int(self.config.get("max_memories_per_job", 20))
+        if isinstance(raw, Mapping):
+            # One durable cursor can cover several independent extraction jobs.
+            # Apply the existing job budget once per request, excluding retries.
+            limit *= max(1, int(raw.get("extraction_requests", 1)))
+            raw = raw.get("memories", raw.get("atoms", []))
         written: list[str] = []
         accepted: list[Atom] = []
         candidate_matches: list[tuple[Atom, Sequence[Atom]]] = []
-        for item in list(raw or [])[: int(self.config.get("max_memories_per_job", 20))]:
+        for item in list(raw or [])[:limit]:
             try:
                 value = item.as_dict() if isinstance(item, Atom) else dict(item)
                 value.update(sessionKey=session_key, sessionId=session_id, taskId=task_id, teamId=team_id, userId=user_id, agentId=agent_id)

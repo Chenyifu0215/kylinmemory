@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from kylinmemory.common.config import get_hermes_home
 
@@ -13,11 +13,13 @@ from kylinmemory.user_profile import (
     EncryptedFileProfileStore,
     FileKeyProvider,
     InteractionMessage,
-    OpenAICompatibleProfileExtractor,
     ProfileService,
 )
 from kylinmemory.user_profile.identity import pseudonymous_user_id
 
+
+if TYPE_CHECKING:
+    from .extractors import OpenAICompatibleProfileExtractor
 
 logger = logging.getLogger(__name__)
 _MAX_PROFILE_EXTRACTION_ATTEMPTS = 10
@@ -467,6 +469,7 @@ def _extractor_for_agent(agent: Any) -> OpenAICompatibleProfileExtractor | None:
         api_mode = "responses"
     elif not hasattr(getattr(client, "chat", None), "completions"):
         return None
+    from .extractors import OpenAICompatibleProfileExtractor
     return OpenAICompatibleProfileExtractor(
         model=model,
         client=client,
