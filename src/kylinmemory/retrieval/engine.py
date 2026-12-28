@@ -1,9 +1,9 @@
 """Scoped candidate generation and reciprocal-rank fusion for the memory layers."""
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import replace
 from datetime import datetime, timezone
 import logging
+import re
 from threading import Lock
 
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
@@ -14,6 +14,10 @@ from .temporal import parse_temporal_cue, temporal_match_bonus
 from .tokenizer import build_fts_match, query_terms
 
 logger = logging.getLogger(__name__)
+# Bare years and software names are weak evidence of a raw-message lookup.
+_RAW_CUE = re.compile(
+    r"[/\\_#]|(?<![a-z])[a-z]+-[a-z0-9]+|(?<!\d)\d+[a-z]+|原话|报错|错误码|取件码|验证码|密码|日志"
+    r"|\b(?:logs?|verbatim|error code|tracking number)\b", re.I | re.ASCII)
 _FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId",
                session_id="sessionId")
 
@@ -47,11 +51,15 @@ def _allowed(atom, scope):
 
 def _copy_hits(hits):
     # Atom and diagnostics are mutable public results. Share only immutable fields.
-    return [(replace(atom, entities=atom.entities.copy(), keywords=atom.keywords.copy(),
-                     source_message_ids=atom.source_message_ids.copy(), timestamps=atom.timestamps.copy(),
-                     metadata=deepcopy(atom.metadata)),
-             {k: v.copy() if isinstance(v, dict) else v for k, v in info.items()})
-            for atom, info in hits]
+    result = []
+    for atom, info in hits:
+        # as_dict already copies all list fields. Only metadata can nest containers.
+        fields = atom.as_dict()
+        if atom.metadata:
+            fields['metadata'] = deepcopy(atom.metadata)
+        scores = {k: v.copy() if isinstance(v, dict) else v for k, v in info.items()}
+        result.append((type(atom)(**fields), scores))
+    return result
 
 
 class RetrievalEngine:
@@ -147,7 +155,7 @@ class RetrievalEngine:
         # L0 is never searched across tenants or tasks, even in a wildcard L1 query.
         raw = raw and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
         key = (query, team_id, user_id, agent_id, task_id, session_id, scope['types'], exact_scope,
-               size, local, multi_hop, at, include_superseded, threshold, raw, l0_limit,
+               size, local, multi_hop, at, include_superseded, threshold, raw, include_l0, l0_limit,
                now.date(), repr(cfg))
         cacheable = not (self.channels or use_assist) and len(query) <= 4096
         if cacheable:
@@ -156,12 +164,22 @@ class RetrievalEngine:
             if cached is not None:
                 return _copy_hits(cached[0]), list(cached[1])
         evidence = []
-        if raw:
-            evidence = self.store.l0_db.search_l0_scoped(
+
+        def load_evidence():
+            rows = self.store.l0_db.search_l0_scoped(
                 query, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
                 session_id=session_id, limit=min(50, l0_limit), as_of=at)
-            evidence = self._current_evidence(evidence, scope)
-        hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, now)
+            evidence.extend(self._current_evidence(rows, scope))
+
+        deferred = None
+        if raw:
+            always = str(cfg.get('l0_recall_mode', 'adaptive')).lower() == 'always'
+            if include_l0 is True or always or _RAW_CUE.search(query):
+                load_evidence()
+            else:
+                deferred = load_evidence
+        hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, now,
+                          deferred=deferred)
         if use_assist:
             try:
                 low = is_low_confidence(hits, float(assist.get('confidence_threshold', .0175)),
@@ -186,33 +204,42 @@ class RetrievalEngine:
                         self._cache.popitem(last=False)
         return hits, evidence
 
-    def _candidates(self, query, terms, scope, evidence, cue, pool):
+    def _candidates(self, query, terms, scope, cue, pool, size, multi):
         store = self.store
         where, args = _filters(scope)
 
         def fetch(source, condition, params, order="r.priority DESC,r.updated_time DESC,r.id"):
-            sql = f"""SELECT r.* FROM {source} JOIN l1_records r ON {condition}
+            sql = f"""SELECT r.id FROM {source} JOIN l1_records r ON {condition}
                       WHERE {where} ORDER BY {order} LIMIT ?"""
-            return store._rows(store._conn.execute(sql, (*params, *args, pool)).fetchall())
+            return [row[0] for row in store._conn.execute(sql, (*params, *args, pool))]
 
         if terms:
-            yield 'fts', 1, fetch('l1_fts', 'r.rowid=l1_fts.rowid AND l1_fts MATCH ?',
-                                  [build_fts_match(terms)],
-                                  'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
+            def lexical(strict):
+                return fetch('l1_fts', 'r.rowid=l1_fts.rowid AND l1_fts MATCH ?',
+                             [build_fts_match(terms, require_all=strict)],
+                             'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
+
+            fts = lexical(True) if 2 <= len(terms) <= 6 else []
+            if len(fts) < pool:
+                fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
+            yield 'fts', 1, fts
             names = list(dict.fromkeys([query.strip().casefold(), *terms]))
             conditions = ' OR '.join('(entity>=? AND entity<?)' for _ in names)
             params = [bound for name in names for bound in (name, name + chr(0x10ffff))]
             entities = fetch(f'(SELECT DISTINCT atom_id FROM l1_entities WHERE {conditions}) e',
                              'r.id=e.atom_id', params)
             if entities:
-                whole = query.strip().casefold()
-                direct = any(e.startswith(whole) for a in entities for e in a.entities)
+                whole = names[0]
+                slots = ','.join('?' for _ in entities)
+                direct = set(entities) if len(names) == 1 else {row[0] for row in store._conn.execute(
+                    f"SELECT atom_id FROM l1_entities WHERE atom_id IN ({slots}) AND entity>=? AND entity<?",
+                    (*entities, whole, whole + chr(0x10ffff)))}
                 if direct:
-                    entities.sort(key=lambda a: not any(e.startswith(whole) for e in a.entities))
+                    entities.sort(key=lambda uid: uid not in direct)
                 yield 'entity', 1.15 if direct else .85, entities
-                # Only the highest ranked entities seed automatic expansion.
-                # Keep two-hop personalized ranking for explicit multi_hop queries.
-                seeds = [a.id for a in entities[:4]]
+            saturated = len(fts) >= size and len(entities) >= size
+            if entities and (multi or not saturated or not store.retrieval.get('adaptive_neighbor', True)):
+                seeds = entities[:4]
                 marks = ','.join('?' for _ in seeds)
                 cutoff = scope['valid_at'] or utc_iso()
                 edges = f'''(SELECT neighbor, sum(weight) AS support FROM (
@@ -226,14 +253,26 @@ class RetrievalEngine:
                                   [*seeds, cutoff, *seeds, cutoff, *seeds], 'edges.support DESC,r.id')
                 yield 'neighbor', .22, neighbors
         if cue.explicit_dates:
-            conditions = ' OR '.join("t.value LIKE ?" for _ in cue.explicit_dates)
-            yield 'date', .85, fetch('l1_records d', f"""r.id=d.id AND EXISTS (
-                SELECT 1 FROM json_each(d.timestamps_json) t WHERE {conditions})""",
-                [d+'%' for d in cue.explicit_dates])
-        if evidence:
-            matches = ' OR '.join('(s.message_id=? AND r.session_id=?)' for _ in evidence)
-            yield 'source', .8, fetch('l1_sources s', f'r.id=s.atom_id AND ({matches})',
-                                     [v for hit in evidence for v in (hit.message_id, hit.session_id)])
+            # ISO timestamps sharing a date prefix form a contiguous text interval.
+            # Keep windows separate: an event in February must not match Jan OR Mar.
+            windows, params = [], []
+            for prefix in cue.explicit_dates:
+                windows.append("""(r.timestamp_end>=? AND r.timestamp_start<?
+                    AND (r.timestamp_start=r.timestamp_end OR EXISTS (
+                        SELECT 1 FROM json_each(r.timestamps_json) WHERE value LIKE ?)))""")
+                params.extend((prefix, prefix + '\uffff', prefix + '%'))
+            sql = f"""SELECT r.id FROM l1_records r WHERE ({" OR ".join(windows)}) AND {where}
+                      ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""
+            rows = store._conn.execute(sql, (*params, *args, pool))
+            yield 'date', .85, [r[0] for r in rows]
+
+    def _sources(self, evidence, scope, pool):
+        where, args = _filters(scope)
+        keys = ' OR '.join('(s.message_id=? AND r.session_id=?)' for _ in evidence)
+        ids = [v for hit in evidence for v in (hit.message_id, hit.session_id)]
+        sql = f"""SELECT DISTINCT r.id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
+                  WHERE ({keys}) AND {where} ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""
+        return [row[0] for row in self.store._conn.execute(sql, (*ids, *args, pool))]
 
     def _expand(self, atoms, scope, limit):
         store = self.store
@@ -253,17 +292,16 @@ class RetrievalEngine:
             atom.entities = entities.get(atom.id, [])
         return result[:limit]
 
-    def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now):
+    def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now, *, deferred=None):
         cue = parse_temporal_cue(query)
         terms = query_terms(query)
-        candidates, scores = {}, {}
+        scores, external = {}, {}
 
-        def vote(name, weight, atoms):
-            for rank, atom in enumerate(atoms, 1):
-                info = scores.setdefault(atom.id, dict(lexical_rank=None, channel_ranks={}, final_score=0.0))
+        def vote(name, weight, ids):
+            for rank, uid in enumerate(ids, 1):
+                info = scores.setdefault(uid, dict(lexical_rank=None, channel_ranks={}, final_score=0.0))
                 if name in info['channel_ranks']:
                     continue
-                candidates.setdefault(atom.id, atom)
                 info['channel_ranks'][name] = rank
                 if name == 'fts':
                     info['lexical_rank'] = rank
@@ -272,20 +310,59 @@ class RetrievalEngine:
         with self.store._lock:
             if self.store._closed:
                 return []
-            for name, weight, atoms in self._candidates(query, terms, scope, evidence, cue, pool):
-                vote(name, weight, atoms)
+            for channel in self._candidates(query, terms, scope, cue, pool, size, multi):
+                vote(*channel)
+            if evidence:
+                vote('source', .8, self._sources(evidence, scope, pool))
+        local_ids = set(scores)
         if not local:
             for channel in self.channels:
                 try:
                     pairs = [(a, score) for a, score in channel.search(query, limit=pool, scope=scope.copy())
                              if score >= threshold and _allowed(a, scope)][:pool]
-                    vote(channel.name, channel.weight, [a for a, _ in pairs])
+                    vote(channel.name, channel.weight, [a.id for a, _ in pairs])
                     for a, score in pairs:
+                        external.setdefault(a.id, a)
                         scores[a.id].setdefault('external_scores', {})[channel.name] = score
                 except Exception:
                     logger.debug('External search unavailable')
+        # Reuse votes and already loaded rows when a sparse result needs evidence.
+        # Never call external channels twice for the same request.
+        loaded = {}
+
+        def finish():
+            ordered = sorted(scores, key=lambda uid: (-scores[uid]['final_score'], uid))
+            selected = ordered[:max(24, 4 * size)]
+            missing = [uid for uid in selected if uid in local_ids and uid not in loaded]
+            if missing:
+                for atom in self.store.get_many(missing):
+                    # Another connection can replace an ID in between the two reads.
+                    if _allowed(atom, scope):
+                        loaded[atom.id] = atom
+            candidates = {uid: loaded.get(uid) if uid in local_ids else external.get(uid)
+                          for uid in selected}
+            return self._rerank(candidates, scores, cue, size, multi, scope, now)
+
+        hits = finish()
+        if deferred and len(hits) < size:
+            deferred()
+            if evidence:
+                with self.store._lock:
+                    if self.store._closed:
+                        return []
+                    linked = self._sources(evidence, scope, pool)
+                if linked:
+                    local_ids.update(linked)
+                    vote('source', .8, linked)
+                    hits = finish()
+        return hits
+
+    def _rerank(self, candidates, scores, cue, size, multi, scope, now):
+        ranked = []
         for uid, atom in candidates.items():
-            info = scores[uid]
+            if atom is None:
+                continue
+            info = scores[uid].copy()
             half = 180 if atom.type in ('instruction', 'persona') else 30
             try:
                 stamp = datetime.fromisoformat((atom.updatedAt or atom.createdAt).replace('Z', '+00:00'))
@@ -295,8 +372,8 @@ class RetrievalEngine:
             info['temporal_bonus'] = temporal_match_bonus(atom, cue, now)
             priority = 100 if atom.priority == -1 else atom.priority
             info['final_score'] *= 1 + .06*2**(-age/half) + .0006*priority + info['temporal_bonus']
-        ranked = sorted(((a, scores[a.id]) for a in candidates.values()),
-                        key=lambda item: (-item[1]['final_score'], item[0].id))
+            ranked.append((atom, info))
+        ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))
         threshold = float(self.store.retrieval.get('dedup_threshold', .9))
         hits = []
         for candidate in deduplicate_atoms(ranked, threshold):

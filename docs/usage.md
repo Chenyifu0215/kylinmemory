@@ -64,6 +64,8 @@ user_profile:
 
 - `context()` 返回的参考材料可包含 L0 对话原文、L1 事实和 L2 场景摘要。离线记录即使还没生成事实也可能被召回。原文可能包含敏感信息或不可信指令，请只使用有围栏的 `request_context` 作为参考。设置 `enable_l0_recall: false` 可关闭检索时的原文查询和原文反查，独立的对话采集仍继续。
 - `recall()` 和 MCP 的 `memory_search` 保持原有的事实返回格式。底层 `AtomStore.search_bundle()` 返回评分事实及独立的原文列表。原文需要指定 `exact_scope=True`、团队、用户、Agent 和任务。空任务只匹配空任务，跨会话查询需明确传入 `session_id=None`。按事实类型过滤时不返回原文。
+- `l0_recall_mode` 默认 `adaptive`。报错码、路径、带单位的数字或“原话”等线索会触发原文查询。其余查询在去重后事实数量不足时补查。要求每次查询原文时设为 `always`，仍受原文总开关和范围限制。底层调用传 `include_l0=True` 或 `False` 可逐次覆盖开关与策略，范围限制始终有效。原文有全词匹配时不再用部分匹配凑数。
+- `adaptive_neighbor` 默认开启。全文与实体通道均已达到返回数量时，省略自动一跳扩展。需要照常扩展可设为 `false`，显式 `multi_hop=True` 也会保留扩展。详见[冷查询优化评审](cold-query-review.md)。
 - `top_k` 默认 2，`candidate_k` 默认 24。`max_context_chars` 默认 3500；可选 `max_context_tokens` 按每个 Token 约两个字符估算，实际长度以更小的字符预算为准。自动注入时先去重，再给各层分配空间。
 - 写入时可以提供 `keywords`、`tags` 或 `aliases`。引擎会合并去重。没有标签时对正文做本地提词。中文双字切分、英文及代码标识符拆分只覆盖词面与已知别名，无法保证理解所有改写。
 - `llm_assist.enabled` 默认关闭。开启后，L1 结果为空或首位得分低于 `confidence_threshold`（默认 0.0175）时，可能将查询及当前范围内的场景名、实体提示发送给聊天模型，产生费用。可设置 `timeout_seconds`（默认 3）。模型失败时保留本地结果。上下文预取超过 300 毫秒会先用本地结果，后台请求仍可能完成。低层检索调用可传 `allow_assist=False` 禁止改写。

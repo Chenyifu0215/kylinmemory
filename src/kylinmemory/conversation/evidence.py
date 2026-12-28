@@ -367,19 +367,17 @@ class MemoryDB(SessionDB):
             sql += " AND timestamp<=?"
             args.append(int(datetime.fromisoformat(as_of.replace('Z','+00:00')).timestamp()*1000))
         sql += " ORDER BY rank, timestamp DESC, c.rowid LIMIT ?"
-        hits = {}
-        limit = min(50, limit)
+        args.append(min(50, limit))
         with self._lock:
             if self._conn is None:
                 return []
-            for strict in ([True, False] if 2 <= len(terms) <= 6 else [False]):
-                match = build_fts_match(terms, require_all=strict)
-                for row in self._conn.execute(sql, (match, *args, limit)):
-                    hit = L0Hit(row["record_id"], row["message_id"], row["session_id"], row["role"],
-                                row["message_text"], row["timestamp"], -row["rank"])
-                    hits.setdefault(hit.record_id, hit)
-                    if len(hits) == limit:
-                        break
-                if len(hits) == limit:
-                    break
-        return list(hits.values())
+            # A partial match is a fallback, never padding for an exact hit.
+            if 2 <= len(terms) <= 6:
+                match = build_fts_match(terms, require_all=True)
+                rows = self._conn.execute(sql, (match, *args)).fetchall()
+            else:
+                rows = []
+            if not rows:
+                rows = self._conn.execute(sql, (build_fts_match(terms), *args)).fetchall()
+        return [L0Hit(r["record_id"], r["message_id"], r["session_id"], r["role"],
+                      r["message_text"], r["timestamp"], -r["rank"]) for r in rows]
