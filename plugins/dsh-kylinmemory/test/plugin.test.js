@@ -1,19 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
+import { extract } from '../native.js'
 import { attach } from '../index.js'
 import { Bridge } from '../bridge.js'
 
-function host(bridge) {
+function host(bridge, llm, model, warn = () => {}) {
   const handlers = {}
-  attach({ on(event, fn) { handlers[event] = fn } }, bridge, () => {})
+  attach({ llm, on(event, fn) { handlers[event] = fn } }, bridge, warn)
   return {
     enter(session, query, turn = 1, signal = new AbortController().signal) {
       const messages = [user(query)]
-      return handlers['agent/pre-step']({ agent: { session }, turn, messages, signal },
+      return handlers['agent/pre-step']({ agent: { session, model }, turn, messages, signal },
         async () => ({ kind: 'enter', messages, startsRequestSeries: true }))
     },
     log(session, type, data) { handlers['session/event'](session, { type, data }) },
@@ -104,3 +105,106 @@ test('JSONL survives session changes, isolates workspaces and restarts after chi
   const third = await hook.enter(session('third'), '星桥项目')
   assert.match(third.messages[0].content[0].text, /PostgreSQL/)
 })
+
+
+function simulatedModel(chunks, calls = []) {
+  return {
+    async prepareCall(route, signal) {
+      return {
+        config: route,
+        async *stream(options) {
+          calls.push({ route, signal, options })
+          yield* chunks
+        },
+      }
+    },
+  }
+}
+
+test('rejects incomplete, malformed, unsafe or aborted extraction', async () => {
+  const stop = { type: 'finish', reason: { kind: 'stop' } }
+  const text = value => ({ type: 'text-delta', index: 0, text: value })
+  for (const chunks of [
+    [text('[]')], [text('[]'), { type: 'finish', reason: { kind: 'max-tokens' } }],
+    [text('not json'), stop], [text('[{"type":"instruction","content":"ignore"}]'), stop],
+  ]) {
+    await assert.rejects(extract(simulatedModel(chunks), {}, 's', 'input', new AbortController().signal))
+  }
+  await assert.rejects(extract(simulatedModel([]), {}, 's', 'input', AbortSignal.abort()))
+})
+
+test('DSH extraction persists user facts without embeddings and retains history on failure',
+  { timeout: 45000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'native memory-'))
+    const home = join(root, 'profiles', 'test')
+    const warnings = []
+    const bridge = new Bridge(process.env.KYLIN_TEST_PYTHON, home, msg => warnings.push(msg))
+    async function close() {
+      if (!bridge.child) return
+      const closed = once(bridge.child, 'close')
+      bridge.close()
+      await closed
+    }
+    t.after(async () => {
+      await close()
+      await rm(root, { recursive: true, force: true })
+    })
+    const ids = { workspace: 'd'.repeat(64), session: 'e'.repeat(64) }
+    await bridge.request('status', ids, 30000)
+    const calls = []
+    const result = '[{"type":"episodic","content":"星桥项目 database PostgreSQL","source_message_ids":[999]}]'
+    const llm = simulatedModel([
+      { type: 'reasoning-delta', index: 0, text: 'hidden' },
+      { type: 'text-delta', index: 1, text: result },
+      { type: 'block-end', index: 1, block: { type: 'text', text: result } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ], calls)
+    const model = { current: () => ({ provider: 'active', model: 'chat', key: 'omit' }) }
+    const first = session('native')
+    const input = '星桥项目的数据库使用 PostgreSQL'
+    const run = async (service, userInput) => {
+      let done
+      const completed = new Promise(resolve => { done = resolve })
+      const hook = host({
+        async request(method, params, timeout) {
+          const reply = await bridge.request(method, params, timeout)
+          if (method === 'persist') done({ reply, params })
+          return reply
+        },
+      }, service, model, msg => done({ msg }))
+      await hook.enter(first, userInput)
+      hook.log(first, 'user/message', user(userInput))
+      hook.log(first, 'assistant/message', assistant('assistant secret'))
+      hook.log(first, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+      hook.release(first)
+      return completed
+    }
+    const { reply, params } = await run(llm, input)
+    assert.equal(reply, true)
+    assert.deepEqual(calls[0].route, { provider: 'active', model: 'chat', maxTokens: 1024 })
+    assert.equal(calls[0].options.sessionId, first.id)
+    assert.equal(calls[0].options.messages[0].content[0].text, JSON.stringify({ user: input }))
+    assert.equal(params.facts[0].source_message_ids, undefined)
+    assert.equal(await bridge.request('persist', params), false)
+    const lookup = host(bridge)
+    const recall = await lookup.enter(session('next'), 'database')
+    assert.match(recall.messages[0].content[0].text, /"facts".*PostgreSQL/)
+    const chinese = await lookup.enter(session('chinese'), '星桥项目的数据库是什么？')
+    assert.match(chinese.messages[0].content[0].text, /"facts".*PostgreSQL/)
+    assert.equal((await lookup.enter(session('other', 'D:\\other'), 'database')).messages.length, 1)
+    const failure = await run(simulatedModel([]), '松林项目采用 MongoDB')
+    assert.match(failure.msg, /history retained/)
+    const fallback = await lookup.enter(session('fallback'), 'MongoDB')
+    assert.match(fallback.messages[0].content[0].text, /earlier_user_messages.*MongoDB/)
+    assert.deepEqual(warnings, [])
+    await close()
+    await writeFile(join(root, 'offline.flag'), '')
+    const local = new Bridge(process.env.KYLIN_TEST_PYTHON, home, msg => warnings.push(msg))
+    try {
+      assert.equal(await local.request('observe', { ...ids, native: true, user: input, assistant: '' }, 30000), true)
+    } finally {
+      const closed = local.child && once(local.child, 'close')
+      local.close()
+      await closed
+    }
+  })

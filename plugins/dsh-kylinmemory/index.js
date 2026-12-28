@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { extract, selection } from './native.js'
 import { Bridge } from './bridge.js'
 
 export const name = 'kylinmemory'
-export const inject = ['agents']
+export const inject = ['agents', 'llm']
 
 function digest(value) {
   return createHash('sha256').update(value).digest('hex')
@@ -41,7 +42,29 @@ function recallMessage(value) {
   })
 }
 
-export function attach(ctx, bridge, warn) {
+export function attach(ctx, bridge, warn, lifetime = new AbortController().signal) {
+  const busy = new Set()
+  async function save(state, sessionId) {
+    const { ids, user, assistant, route } = state
+    const native = Boolean(route && busy.size < 3 && !busy.has(ids.session))
+    if (native) busy.add(ids.session)
+    let saved = false
+    try {
+      const job = await bridge.request('observe', { ...ids, user, assistant, native }, 120000)
+      if (!job) return warn('observe did not complete')
+      saved = true
+      if (!native || !job.ticket) return
+      const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30000)])
+      const facts = await extract(ctx.llm, route, sessionId, job.input, signal)
+      if (facts.length && !await bridge.request('persist', { ...ids, ticket: job.ticket, facts }, 120000)) {
+        warn('facts unavailable, local history retained')
+      }
+    } catch {
+      warn(saved ? 'DSH extraction failed, local history retained' : 'observe failed')
+    } finally {
+      if (native) busy.delete(ids.session)
+    }
+  }
   const turns = new WeakMap()
   const background = (method, params) => {
     void bridge.request(method, params, 120000)
@@ -58,7 +81,7 @@ export function attach(ctx, bridge, warn) {
       if (!ids || turns.get(session)?.turn === turn) return decision
       const query = messages.map(userText).filter(Boolean).join('\n').slice(0, 4000)
       if (!query) return decision
-      turns.set(session, { turn, ids, user: '', assistant: '' })
+      turns.set(session, { turn, ids, route: selection(agent), user: '', assistant: '' })
       const recall = await bridge.request('context', { ...ids, query })
       if (!recall || signal.aborted) return decision
       const index = decision.messages.findIndex(m => userText(m))
@@ -83,7 +106,7 @@ export function attach(ctx, bridge, warn) {
     } else if (type === 'turn/end' && data.turn === state.turn) {
       turns.delete(session)
       if (data.reason?.kind === 'completed' && state.user) {
-        background('observe', { ...state.ids, user: state.user, assistant: state.assistant })
+        void save(state, session.id)
       }
     }
   }, { global: true })
@@ -102,9 +125,10 @@ export function apply(ctx) {
   const python = path.join(root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
   const warn = message => console.warn('[kylinmemory]', message)
   const bridge = new Bridge(python, path.join(root, 'profiles', digest(profile)), warn)
+  const lifetime = new AbortController()
   ctx.effect(() => {
     bridge.start()
-    return () => bridge.close()
+    return () => { lifetime.abort(); bridge.close() }
   })
-  attach(ctx, bridge, warn)
+  attach(ctx, bridge, warn, lifetime.signal)
 }
