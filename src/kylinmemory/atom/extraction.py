@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -9,8 +10,10 @@ import threading
 import unicodedata
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol, Sequence
 
+from kylinmemory.common.files import atomic_write_text
 from kylinmemory.pipeline.retry import request_with_retry
 
 try:
@@ -751,7 +754,8 @@ def _batch_user_anchored_messages(messages, *, max_user_turns=10, max_input_char
     """Recompute the budget after each response changes the previous scene."""
     turns = deque(_anchored_turns(messages))
     while turns:
-        yield _next_request(turns, max_input_chars, mode, previous_scene(), max_user_turns)
+        batch = _next_request(turns, max_input_chars, mode, previous_scene(), max_user_turns)
+        yield batch, bool(turns)
 
 
 def _next_request(turns, budget, mode, previous, max_user_turns):
@@ -792,6 +796,56 @@ def _next_request(turns, budget, mode, previous, max_user_turns):
     return batch
 
 
+def _digest(value) -> str:
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class _BatchProgress:
+    """Replay only a contiguous prefix of validated responses for this job."""
+
+    def __init__(self, root: Path, scope, job):
+        self.directory = Path(root) / _digest(scope)
+        self.signature = _digest((scope, job))
+        self.replaying = True
+
+    def read(self, index: int, batch, previous: str) -> list[AtomCandidate] | None:
+        self.signature = _digest((self.signature, index, batch, previous))
+        if not self.replaying:
+            return None
+        try:
+            raw = (self.directory / f"{index}.json").read_text(encoding="utf-8")
+            payload = json.loads(raw)
+            if payload["signature"] == _digest((self.signature, payload["result"])):
+                return ExtractionBatch.model_validate(payload["result"]).memories
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.replaying = False
+        self.clear(start=index)
+        return None
+
+    def save(self, index: int, accepted: list[AtomCandidate]) -> None:
+        try:
+            result = ExtractionBatch(memories=accepted).model_dump(mode="json")
+            payload = {"signature": _digest((self.signature, result)), "result": result}
+            atomic_write_text(self.directory / f"{index}.json", json.dumps(payload, ensure_ascii=False))
+        except (OSError, TypeError, ValueError):
+            logger.warning("Could not save L1 extraction progress; retry may repeat requests")
+
+    def clear(self, start: int = 0) -> None:
+        # A second failure must not discard the prefix recovered on this run.
+        try:
+            for path in self.directory.glob("*.json"):
+                if path.stem.isdecimal() and int(path.stem) >= start:
+                    path.unlink(missing_ok=True)
+            if not start:
+                self.directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not remove temporary L1 extraction progress")
+
+
 class OpenAICompatibleAtomExtractor:
     """MemoryCore-compatible scene segmentation + L1 extractor."""
 
@@ -817,7 +871,9 @@ class OpenAICompatibleAtomExtractor:
         max_tracked_sessions: int = 256,
         precheck_enabled: bool = False,
         previous_scene_name: str = "",
+        checkpoint_dir: Path | None = None,
     ):
+        self.checkpoint_dir = checkpoint_dir
         self.model = model
         self.provider = provider
         self.base_url = base_url
@@ -878,6 +934,23 @@ class OpenAICompatibleAtomExtractor:
             return value if isinstance(value, dict) else None
         return runtime if isinstance(runtime, dict) else None
 
+    def _progress(self, messages, prepared, user_key, scope_key, session_id, mode):
+        if self.checkpoint_dir is None or not session_id:
+            return None
+        # Store only validated candidates and digests, never the full prompt
+        # or connection settings. Credential rotation alone can reuse results.
+        runtime = self._current_main_runtime() or {}
+        route = tuple(runtime.get(k) for k in ("provider", "model", "base_url", "api_mode"))
+        first = next(m for m in messages if isinstance(m, dict))
+        identity = tuple(first.get(k) for k in ("team_id", "user_id", "agent_id", "task_id"))
+        job = (self.version, mode, self.max_input_chars, self.max_memories, self.model,
+               self.provider, self.base_url, self.api_mode, self.extra_body, route, prepared)
+        try:
+            return _BatchProgress(self.checkpoint_dir, (scope_key, user_key, session_id, identity), job)
+        except (TypeError, ValueError):
+            logger.warning("Skipping L1 checkpoints for an unserializable job")
+            return None
+
     def extract(
         self,
         messages: Sequence[dict[str, Any]],
@@ -895,20 +968,28 @@ class OpenAICompatibleAtomExtractor:
         previous = previous_scene_name or self._previous_scene(session_id)
         candidates = []
         batches = 0
-        for batch in _batch_user_anchored_messages(
+        progress = None
+        for batch, more in _batch_user_anchored_messages(
             prepared, max_input_chars=self.max_input_chars, mode=mode, previous_scene=lambda: previous
         ):
-            found = request_with_retry(
-                "L1",
-                lambda: self._request(batch, background_messages=[], previous_scene_name=previous,
-                                      mode=mode, session_id=session_id),
-                self.max_attempts, self.retry_base_delay_seconds,
-            )
+            if more and batches == 0:
+                progress = self._progress(messages, prepared, user_key, scope_key, session_id, mode)
+            found = progress.read(batches, batch, previous) if progress and more else None
+            cached = found is not None
+            if not cached:
+                found = request_with_retry(
+                    "L1",
+                    lambda: self._request(batch, background_messages=[], previous_scene_name=previous,
+                                          mode=mode, session_id=session_id),
+                    self.max_attempts, self.retry_base_delay_seconds,
+                )
             valid = {m["message_id"] for m in batch}
             users = {m["message_id"] for m in batch if m["role"] == "user"}
             accepted = [item for item in found
                         if item.source_message_ids and set(item.source_message_ids) <= valid
                         and users.intersection(item.source_message_ids)]
+            if progress and more and not cached:
+                progress.save(batches, accepted)
             if accepted:
                 previous = accepted[-1].scene_name
                 candidates.extend(accepted)
@@ -925,6 +1006,8 @@ class OpenAICompatibleAtomExtractor:
         )
         result = ExtractionBatch(memories=selected)
         result._request_count = batches
+        if progress:
+            progress.clear()
         return result
 
     def _request(

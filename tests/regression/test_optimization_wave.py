@@ -262,3 +262,112 @@ def test_vector_pages_break_ties_and_stop_on_concurrent_write(tmp_path):
 
         fake.embed_documents = mutate
         assert store.rebuild_vectors(batch_size=2)["reason"] == "store_changed"
+
+
+def test_cli_context_skips_disabled_profile_import(tmp_path):
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+from kylinmemory.interfaces.cli import main
+
+home = Path(sys.argv[1])
+(home / 'config.yaml').write_text('user_profile: {enabled: false}')
+main(['--home', str(home), 'context', 'project'])
+assert 'kylinmemory.user_profile.runtime' not in sys.modules
+""", str(tmp_path)], check=True)
+
+
+def test_resume_after_eighth_batch_timeout(tmp_path):
+    settings = config()
+    settings["user_profile"]["enabled"] = False
+    settings["memory"]["atom"].update(
+        every_n_conversations=200, l1_idle_timeout_seconds=3600,
+        empty_result_max_attempts=2, extraction_retry_base_delay_seconds=0, max_attempts=0,
+    )
+    calls = []
+
+    def respond(batch, **options):
+        ids = [row["message_id"] for row in batch]
+        calls.append(ids[0])
+        if ids[0] == 71:
+            assert options["previous_scene_name"] == "项目70"
+            if calls.count(71) <= 2:
+                raise TimeoutError("offline")
+        return [fact(n) for n in ids]
+
+    with MemorySystem(tmp_path, config=settings, client=Model()) as system:
+        provider = system.provider
+        pipeline = provider._pipeline
+        key = provider._scheduler_key(system.session_id)
+        with patch.object(provider._extractor, "_request", side_effect=respond):
+            system.ingest([dict(role="user", content=f"项目编号 {n}", timestamp=1000+n)
+                           for n in range(100)], backfill=True)
+            assert not pipeline.flush_conversation(key)["success"]
+            assert pipeline._scheduler_state[key]["last_l1_cursor"] == 0
+            assert system.status()["l1"] == 0
+            folder = provider._extractor.checkpoint_dir
+            assert len(list(folder.rglob("*.json"))) == 7
+            assert pipeline.flush_conversation(key)["success"]
+            assert calls == list(range(1, 71, 10)) + [71, 71, 71, 81, 91]
+            assert pipeline._scheduler_state[key]["last_l1_cursor"] > 0
+            assert not list(folder.rglob("*.json"))
+            assert system.status()["l1"] == 100
+
+
+def test_restart_recovers_empty_batch_and_keeps_prefix_on_second_failure(tmp_path):
+    messages = [dict(id=i, role="user", content=f"private text {i}") for i in range(1, 36)]
+    calls = []
+
+    def run(stop):
+        def request(batch, **options):
+            start = batch[0]["message_id"]
+            calls.append(start)
+            if start == stop:
+                raise TimeoutError("offline")
+            return [] if start == 1 else [fact(start)]
+
+        extractor = OpenAICompatibleAtomExtractor(checkpoint_dir=tmp_path, max_attempts=1)
+        with patch.object(extractor, "_request", side_effect=request):
+            return extractor.extract(messages, session_id="restart")
+
+    for stop in (21, 31):
+        with pytest.raises(TimeoutError):
+            run(stop)
+    assert all("private text" not in path.read_text() for path in tmp_path.rglob("*.json"))
+    result = run(None)
+    assert calls == [1, 11, 21, 21, 31, 31]
+    assert sorted(a.source_message_ids[0] for a in result.memories) == [11, 21, 31]
+    assert result._request_count == 4
+    assert not list(tmp_path.rglob("*.json"))
+
+
+@pytest.mark.parametrize("change", ["text", "model", "task", "corrupt"])
+def test_unsafe_progress_is_not_replayed(tmp_path, change):
+    messages = [dict(id=i, role="user", content=f"note {i}") for i in range(1, 12)]
+    extractor = OpenAICompatibleAtomExtractor(checkpoint_dir=tmp_path, max_attempts=1)
+    with patch.object(extractor, "_request", side_effect=[[fact(1)], TimeoutError()]):
+        with pytest.raises(TimeoutError):
+            extractor.extract(messages, session_id="s")
+    if change == "text":
+        messages[-1]["content"] = "different"
+    elif change == "model":
+        extractor.model = "different"
+    elif change == "task":
+        for message in messages:
+            message["task_id"] = "different"
+    else:
+        next(tmp_path.rglob("0.json")).write_text("{")
+    with patch.object(extractor, "_request", return_value=[]) as request:
+        assert not extractor.extract(messages, session_id="s").memories
+        assert request.call_count == 2
+
+
+def test_unwritable_progress_does_not_block_extraction(tmp_path):
+    blocked = tmp_path / "file"
+    blocked.write_text("keep")
+    extractor = OpenAICompatibleAtomExtractor(checkpoint_dir=blocked)
+    messages = [dict(id=i, role="user", content=f"note {i}") for i in range(1, 12)]
+    with patch.object(extractor, "_request", side_effect=[[fact(1)], [fact(11)]]):
+        result = extractor.extract(messages, session_id="s")
+    assert len(result.memories) == 2
+    assert blocked.read_text() == "keep"

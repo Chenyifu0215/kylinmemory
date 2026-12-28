@@ -4,13 +4,6 @@ import httpx
 import pytest
 
 
-def pytest_collection_modifyitems(items):
-    for item in items:
-        if item.name == 'test_resolve_provider_client_cloud_adds_billing_origin_header':
-            item.add_marker(pytest.mark.xfail(strict=True,
-                reason='Source implementation sends KylinAgent; upstream test still expects HermesAgent'))
-
-
 @pytest.fixture(autouse=True)
 def isolated_account_home(tmp_path, monkeypatch):
     from kylinmemory._vendor.agent import auxiliary_client

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from kylinmemory.atom.extraction import (
@@ -81,9 +83,22 @@ def test_user_anchored_messages_keep_only_nearest_assistant_question():
     ] == [1, 3, 5]
 
 
-def test_extractor_retries_empty_result_and_requires_user_evidence(monkeypatch):
+def test_extractor_accepts_valid_empty_result_without_retry():
+    from tests.helpers import response
+
+    extractor = OpenAICompatibleAtomExtractor(max_attempts=2, retry_base_delay_seconds=0)
+    empty = response("l1_memory_extraction", {"scenes": []})
+    with patch("kylinmemory.llm.client.call_llm", return_value=empty) as request:
+        batch = extractor.extract([{"id": 1, "role": "user", "content": "Nice weather today."}])
+
+    request.assert_called_once()
+    assert batch.memories == []
+
+
+def test_extractor_retries_invalid_response_and_requires_user_evidence(monkeypatch):
     extractor = OpenAICompatibleAtomExtractor(
         max_attempts=2,
+        retry_base_delay_seconds=0,
         max_memories=10,
     )
     calls = []
@@ -91,7 +106,7 @@ def test_extractor_retries_empty_result_and_requires_user_evidence(monkeypatch):
     def request(messages, **_kwargs):
         calls.append([message["message_id"] for message in messages])
         if len(calls) == 1:
-            return []
+            raise SemanticExtractionResponseError("tool_arguments_invalid")
         return [
             AtomCandidate(
                 content="The user lives in Changsha.",

@@ -241,8 +241,11 @@ class MemorySystem:
     @scoped
     def context(self, query: str, *, multi_hop: bool = False):
         """Return distinct static context and request-only informational recall."""
-        from kylinmemory.user_profile.runtime import build_user_profile_prompt
-        static = '\n\n'.join(filter(None, [build_user_profile_prompt(self.agent), self.manager.build_system_prompt()]))
+        profile_prompt = ''
+        if self.agent._user_profile_runtime is not None:
+            from kylinmemory.user_profile.runtime import build_user_profile_prompt
+            profile_prompt = build_user_profile_prompt(self.agent)
+        static = '\n\n'.join(filter(None, [profile_prompt, self.manager.build_system_prompt()]))
         if multi_hop and self.provider:
             recall = self.provider.prefetch(query, session_id=self.session_id, multi_hop=True)
         else:

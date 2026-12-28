@@ -713,6 +713,7 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         timeout=float(aux.get("timeout", 120) or 120),
         extra_body=aux.get("extra_body") if isinstance(aux.get("extra_body"), dict) else {},
         main_runtime=main_runtime,
+        checkpoint_dir=pipeline._scheduler_dir / "l1_batches",
         max_input_chars=int(cfg.get("max_input_chars", 24000)),
         max_memories=min(12, int(cfg.get("max_memories_per_job", 20))),
         max_attempts=int(cfg.get("empty_result_max_attempts", 2)),
