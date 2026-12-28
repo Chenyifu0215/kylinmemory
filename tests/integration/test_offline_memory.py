@@ -53,7 +53,7 @@ def test_sleep_report_counts_only_current_scope_and_preserves_history(tmp_path):
         report = dispatch(memory, {'method': 'sleep_consolidate', 'params': {'retention_days': 30}})
         assert report == {'report_only': True, 'expired_ephemeral_candidates': 1,
                           'pending_user_confirmation': 0, 'profile': {'status': 'disabled'},
-                          'duplicates': {'status': 'vector_unavailable', 'pairs': [], 'scanned': 0, 'truncated': False}}
+                          'duplicates': {'status': 'no_candidates', 'pairs': [], 'scanned': 0, 'truncated': False}}
         assert store.get(expired.id) and store.get(unrelated.id)
         result = memory.call_memory_tool('memory_manage', {
             'action': 'forget', 'atom_id': expired.id, 'user_authorized': True,
@@ -91,7 +91,7 @@ def test_sleep_report_cli_and_jsonl(tmp_path):
     assert json.loads(cli.stdout) == json.loads(served.stdout)['result'] == {
         'report_only': True, 'expired_ephemeral_candidates': 0,
         'pending_user_confirmation': 0, 'profile': {'status': 'disabled'},
-        'duplicates': {'status': 'vector_unavailable', 'pairs': [], 'scanned': 0, 'truncated': False},
+        'duplicates': {'status': 'no_candidates', 'pairs': [], 'scanned': 0, 'truncated': False},
     }
     with MemorySystem(tmp_path, agent_context='report_only') as memory:
         assert memory.provider._pipeline.config['allow_non_primary_writes'] is True

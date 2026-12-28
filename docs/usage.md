@@ -49,14 +49,26 @@ model:
 memory:
   atom:
     enabled: true
-    embedding:
-      mode: disabled
+    retrieval:
+      enable_l0_recall: true
+      llm_assist:
+        enabled: false
 
 user_profile:
   enabled: true
 ```
 
-上面配置中的 `embedding.mode: disabled` 表示仅使用全文检索；如需启用向量检索，将其改为 `remote`，并配置支持标准 OpenAI Embeddings 协议的模型、地址和密钥变量。`base_url` 可填 `https://服务地址/v1`（自动追加 `/embeddings`）或完整接口地址；`dimensions: auto` 自动识别返回维度，`api_key_env` 填 `.env` 中的变量名。完整示例可参考 [examples/config.yaml](../examples/config.yaml)。
+### 本地检索与升级
+
+默认使用 SQLite FTS5 和本地关联图。配置位于 `memory.atom.retrieval`，见 [examples/config.yaml](../examples/config.yaml)。
+
+- `context()` 返回的参考材料可包含 L0 对话原文、L1 事实和 L2 场景摘要。离线记录即使还没生成事实也可能被召回。原文可能包含敏感信息或不可信指令，请只使用有围栏的 `request_context` 作为参考。设置 `enable_l0_recall: false` 可关闭检索时的原文查询和原文反查，独立的对话采集仍继续。
+- `recall()` 和 MCP 的 `memory_search` 保持原有的事实返回格式。底层 `AtomStore.search_bundle()` 返回评分事实及独立的原文列表。原文需要指定 `exact_scope=True`、团队、用户、Agent 和任务。空任务只匹配空任务，跨会话查询需明确传入 `session_id=None`。按事实类型过滤时不返回原文。
+- `top_k` 默认 2，`candidate_k` 默认 24。`max_context_chars` 默认 3500；可选 `max_context_tokens` 按每个 Token 约两个字符估算，实际长度以更小的字符预算为准。自动注入时先去重，再给各层分配空间。
+- 写入时可以提供 `keywords`、`tags` 或 `aliases`。引擎会合并去重。没有标签时对正文做本地提词。中文双字切分、英文及代码标识符拆分只覆盖词面与已知别名，无法保证理解所有改写。
+- `llm_assist.enabled` 默认关闭。开启后，L1 结果为空或首位得分低于 `confidence_threshold`（默认 0.0175）时，可能将查询及当前范围内的场景名、实体提示发送给聊天模型，产生费用。可设置 `timeout_seconds`（默认 3）。模型失败时保留本地结果。上下文预取超过 300 毫秒会先用本地结果，后台请求仍可能完成。低层检索调用可传 `allow_assist=False` 禁止改写。
+- 历史配置中的 `embedding` 段会被忽略。已删除内置向量客户端、重建接口和 sqlite-vec 安装依赖。自有检索服务可通过 `RetrievalChannel` 显式接入。它会接收查询和范围，须由可信接入方实现。
+- 升级前请关闭旧进程并备份记忆目录。首次打开会在事务内重建旧版 L1 索引，按需回填 L0 全文索引。保留 `vectors.db` 文件名与旧向量数据，不再读取旧向量。旧版双表写入程序与新版不能共用同一份库，回退时请恢复备份。
 
 通过环境变量提供 API key，也可以放在数据目录（默认 `~/.kylinmemory/`）的 `.env` 文件中。环境变量优先：
 
@@ -101,7 +113,7 @@ kylinmemory --session demo scenes
 
 单次 CLI 查询（`status`、`recall`、`context`、`scenes`、`read-scene`）不会恢复待处理的提取任务、更新画像或在退出时提交会话。即使已配置聊天模型，也可以先检查现有数据，再决定何时执行 `commit`。
 
-开启向量检索时，`recall` 和 `context` 仍可能请求已配置的嵌入服务。需要纯本地查询时，将 `memory.atom.embedding.mode` 设为 `disabled`。初始化仍可能创建目录、密钥、数据库表或索引，因此查询不保证文件系统零写入。
+默认查询在本地运行。初始化可能创建目录、密钥、数据库表或索引。仅在显式开启辅助改写或提供外部检索通道时，检索阶段才可能发起网络请求。
 
 ### 离线记录与补提交
 
@@ -186,7 +198,7 @@ kylinmemory --session demo serve
 
 定时巡检可直接执行 `kylinmemory --home <数据目录> sleep-consolidate --retention-days 30`。专用命令退出时不提交会话，也不消费已持久化的待处理队列；初始化仍可能创建或迁移 SQLite 表，因此不是文件系统级只读。JSONL `sleep_consolidate` 请求本身只生成报告，但 `serve` 仍按正常生命周期在 EOF 时提交。
 
-报告中的 `duplicates` 只比较当前 team/user/agent/task 下已有向量索引的有效记忆，不调用 Embedding 服务。按更新时间选取最多 256 条记忆，仅报告同类型、余弦相似度严格大于 0.92 的候选，最多返回 100 对。`scanned` 是纳入比较的记忆数；`truncated` 表示采样或候选对达到上限且还有未纳入的结果；`vector_unavailable` 表示无法使用向量索引。结果不是全库去重，也不代表候选事实可以合并。
+巡检报告中的 `duplicates` 只比较当前团队、用户、Agent 和任务范围内最近更新的 256 条有效记忆。相同类型的两条文本按字符二元组计算 Jaccard 相似度，超过 0.92 的候选最多返回 100 对。`scanned` 记录参与比较的条数，`truncated` 表示另有未纳入的记录或候选。巡检不会自动合并。
 
 ## MCP
 
@@ -290,7 +302,7 @@ bash scripts/run_tests.sh -q
 
 ### 按模块验证
 
-验证入口是源码仓库内的 [scripts/run_tests.sh](../scripts/run_tests.sh)。`--list` 从源码目录发现模块，并单独列出集成、回归与内置依赖测试组。以修改检索逻辑为例，可以先验证查询路由和向量校验，再检查检索与存储的配合，最后运行跨模块流程。
+验证入口是源码仓库内的 [scripts/run_tests.sh](../scripts/run_tests.sh)。`--list` 从源码目录发现模块，并单独列出集成、回归与内置依赖测试组。以修改检索逻辑为例，可以先验证查询路由和分词，再检查检索与存储的配合，最后运行跨模块流程。
 
 ```bash
 bash scripts/run_tests.sh --help
@@ -306,7 +318,7 @@ bash scripts/run_tests.sh --module integration -q
 | `atom` | 有效时间边界、类型约束和来源编号 | 提取契约、跨会话冲突和历史查询 |
 | `scene` | 修订记录更新、删除及作用域 | 归档恢复、写入失败回滚和来源校验 |
 | `user_profile` | 推断不能覆盖明确偏好 | 画像运行时和独立 CLI |
-| `retrieval` | 查询分类、异常向量拒绝 | 图谱多跳、向量索引和组合检索 |
+| `retrieval` | 查询分类、中英文切词 | 图谱多跳、作用域和组合检索 |
 | `pipeline` | 临时错误重试、永久错误终止 | 定时任务、失败重放和检查点恢复 |
 | `memory` | 采集失败反馈与恢复 | 提供者生命周期与会话切换 |
 | `llm` | 本地端点、备用路由和固定端点 | 模型地址解析与嵌入请求 |

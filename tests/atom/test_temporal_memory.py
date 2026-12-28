@@ -74,8 +74,8 @@ def test_request_router_skips_recall_and_scopes_scene_summaries(tmp_path, monkey
         provider = system.provider
         pipeline = provider._pipeline
         calls = []
-        monkeypatch.setattr(pipeline.atoms, '_search_vector',
-                            lambda query, **scope: calls.append(query) or [])
+        monkeypatch.setattr(pipeline.atoms, 'search_bundle',
+                            lambda query, **scope: calls.append(query) or ([], []))
         provider.queue_prefetch('谢谢！')
         assert system.context('谢谢！')['request_context'] == ''
         assert not calls

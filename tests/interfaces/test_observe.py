@@ -73,12 +73,12 @@ def test_no_flush_preserves_existing_checkpoint(tmp_path):
     }
     (tmp_path / 'config.yaml').write_text(json.dumps(settings))
     with (patch('kylinmemory.llm.router.RuntimeRouter') as router,
-          patch('kylinmemory.atom.storage.create_atom_embedding', return_value=None) as embedding,
           patch.object(MemoryPipelineManager, 'resume_scheduled_work') as resume,
           patch.object(MemoryPipelineManager, 'notify_conversation') as notify,
           patch.object(MemoryPipelineManager, 'flush_conversation') as flush):
         main(['--home', str(tmp_path), 'observe', '--no-flush', 'Another offline turn'])
-        embedding.assert_called_once_with({'mode': 'disabled'})
+        from kylinmemory.atom.storage import AtomStore
+        assert not hasattr(AtomStore, "rebuild_vectors")
         for hook in (router, resume, notify, flush):
             hook.assert_not_called()
     assert checkpoint.read_bytes() == before

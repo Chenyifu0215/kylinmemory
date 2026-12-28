@@ -18,12 +18,9 @@ memory:
     prompt_mode: chat
     every_n_conversations: 3
     enable_warmup: true
-    embedding:
-      mode: remote
-      model: your-competition-model
-      dimensions: auto  # 根据返回向量长度自动识别，不修改模型输出维度
-      # 支持 API 基础地址（自动追加 /embeddings）或完整 /v1/embeddings 地址
-      base_url: https://your-inference-service.example/v1
-      api_key_env: OPENAI_API_KEY
+    retrieval:
+      enable_l0_recall: true
+      llm_assist:
+        enabled: false
 user_profile:
   enabled: true

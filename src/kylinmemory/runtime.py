@@ -89,10 +89,6 @@ class MemorySystem:
             )
             self.manager = MemoryManager()
             self.agent._memory_manager = self.manager
-            if self._capture_only:
-                # Opening a different embedding model can invalidate the existing
-                # vector index. Deferred capture must leave that choice to commit.
-                atom_config = {**atom_config, 'embedding': {'mode': 'disabled'}}
             self.provider = None
             if atom_config.get("enabled"):
                 from kylinmemory.memory.layered import create_atom_memory_provider

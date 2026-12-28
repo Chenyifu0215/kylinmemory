@@ -54,8 +54,10 @@ model:
 memory:
   atom:
     enabled: true
-    embedding:
-      mode: disabled
+    retrieval:
+      enable_l0_recall: true
+      llm_assist:
+        enabled: false
 
 user_profile:
   enabled: true
@@ -113,7 +115,7 @@ with MemorySystem(user_id="demo", session_id="third") as memory:
 | 其他语言或常驻进程 | 通过 [JSON Lines 服务](docs/usage.md#json-lines-服务)（`kylinmemory serve`）经 stdin/stdout 连续读写 |
 | 支持 MCP 的客户端 | 安装 `'.[mcp]'` 后按 [MCP 配置](docs/usage.md#mcp) 启动 `kylinmemory mcp` |
 | 导入已有聊天记录 | 使用 [ingest()](docs/usage.md#python-api) 或 [CLI ingest](docs/usage.md#导入历史对话)，首次导入空会话可加 `--backfill` 保留历史时间戳 |
-| 需要按语义召回 | 参考 [向量检索配置](examples/config.yaml) 接入 OpenAI 兼容 Embeddings 服务 |
+| 希望用别名找到事实 | 在写入时提供关键词或同义词，详见[本地检索与升级说明](docs/usage.md#本地检索与升级) |
 | 独立管理用户画像 | 使用 `kylinmemory-profile`（支持 `init`、`onboard`、`show`、`prompt`、`delete`） |
 
 ## 功能全景
@@ -164,7 +166,7 @@ with MemorySystem(user_id="demo", session_id="third") as memory:
 | 检索方式 | 实现机制 | 典型适用问题 |
 |---|---|---|
 | 全文检索 | 基于 SQLite FTS5 匹配关键词，零外部依赖 | 已知项目名「星桥」或术语「支付联调」 |
-| 混合检索 | 启用向量后，用加权倒数排名融合（RRF）合并词法与语义候选，再结合优先级与新近度重排 | 用「上线推迟」命中原文写作「发布改期」的记录 |
+| 混合检索 | 按倒数排名融合（RRF）合并正文、实体、日期与原文证据命中，再按优先级和时效重排 | 写入「发布改期」并附上「上线推迟」别名后，两个说法都可检索 |
 | 多跳检索 | 从直接命中出发，沿共享实体、因果或从属关系最多扩展两跳，按图关联度补充相关事实 | 从发布计划自动关联出措辞不同的阻塞任务 |
 
 多跳检索要求已有直接命中与图谱关联且返回上限 ≥ 2，可通过 `memory.recall("星桥", limit=5, multi_hop=True)` 或 CLI 的 `recall --multi-hop` 开启。
@@ -208,7 +210,7 @@ with MemorySystem(user_id="demo", session_id="review") as memory:
 | [security](src/kylinmemory/security/) · 安全防护 | 注入时自动添加上下文围栏并清理嵌套记忆标记，对工具输出与敏感错误日志脱敏，严格约束 `memory_manage` 的写入授权。 |
 | [common](src/kylinmemory/common/) · 配置与运维 | 统一管理数据目录、配置归一化、时区与诊断日志；当 SQLite 无法启用 WAL 时，对已知文件系统兼容性错误自动回退至传统日志模式。 |
 
-日常维护可运行 `kylinmemory --user demo sleep-consolidate` 巡检过期临时记忆、疑似重复项与画像状态。该命令以 `report_only` 模式运行，仅输出报告而不自动删改数据（重复项检测依赖已有向量索引，详见[巡检说明](docs/usage.md#json-lines-服务)）。
+日常维护可运行 `kylinmemory --user demo sleep-consolidate` 巡检过期临时记忆、疑似重复项与画像状态。该命令以 `report_only` 模式运行，仅输出报告而不自动删改数据（重复项检测在本地按文本相似度计算，详见[巡检说明](docs/usage.md#json-lines-服务)）。
 
 ## 如何选择记忆方案
 
@@ -216,7 +218,7 @@ with MemorySystem(user_id="demo", session_id="review") as memory:
 |---|---|---|
 | 仅保留最近几轮对话 | 问题始终围绕当前会话 | 跨会话、跨重启检索旧事实，无需每次重放整段历史 |
 | 滚动改写单一摘要 | 只关心粗粒度进展 | 事实与主题摘要分层保存，支持原话溯源、冲突修订与历史回查 |
-| 仅按向量找历史片段 | 只需召回语义相近的原文 | 融合全文检索、可选向量检索与图谱多跳关联，并支持按用户、任务与有效时间精确筛选 |
+| 仅按向量找历史片段 | 只需召回语义相近的原文 | 融合全文、原文证据与图谱关联，并支持按用户、任务与有效时间精确筛选 |
 
 > 分层提取、冲突裁决与摘要质量依赖所选模型，并会带来额外模型调用与本地存储开销；若只需处理一次性问答，直接保留最近几轮对话会更简单。
 

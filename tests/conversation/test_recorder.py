@@ -12,7 +12,7 @@ from kylinmemory.pipeline.manager import MemoryPipelineManager
 from kylinmemory.conversation.storage import MemoryDB, SessionDB
 
 
-def test_l0_capture_is_incremental_sanitized_sqlite_without_fts_or_vectors(tmp_path):
+def test_l0_capture_is_incremental_sanitized_sqlite_with_local_fts(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
     key = "team:t|agent:a|session:s1"
     raw = [
@@ -63,7 +63,7 @@ def test_l0_capture_is_incremental_sanitized_sqlite_without_fts_or_vectors(tmp_p
     assert [row["message_id"] for row in rows] == [1, 2]
     assert all(row["session_key"] == key for row in rows)
     assert all(row["recorded_at_ms"] > 0 for row in rows)
-    assert table_names == {"l0_conversations", "l0_capture_checkpoints"}
+    assert {"l0_conversations", "l0_capture_checkpoints", "l0_fts"} <= table_names
     assert not (tmp_path / "conversations").exists()
     assert not (tmp_path / "vectors.db").exists()
 
@@ -815,7 +815,7 @@ def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, m
                 "WHERE type IN ('table', 'view') AND name LIKE 'l0_%'"
             )
         }
-    assert l0_tables == {"l0_conversations", "l0_capture_checkpoints"}
+    assert {"l0_conversations", "l0_capture_checkpoints", "l0_fts"} <= l0_tables
     with sqlite3.connect(tmp_path / "vectors.db") as connection:
         table_names = {
             row[0]

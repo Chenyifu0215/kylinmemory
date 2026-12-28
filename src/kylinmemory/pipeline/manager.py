@@ -29,6 +29,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                  consolidator: Callable[..., Any] | None = None,
                  deduper: Callable[..., Any] | None = None,
                  main_runtime: Mapping[str, Any] | Callable[[], dict[str, Any]] | None = None,
+                 l0_db=None, extra_channels=(), assist_fn=None,
                  l0_reader: Callable[..., Sequence[Mapping[str, Any]]] | None = None):
         self.root = Path(root) if root else None
         self.config = dict(config or {})
@@ -46,15 +47,15 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         # The built-in provider wires this to SQLite L0; tests and third-party
         # callers may omit it and retain the legacy buffer path.
         self.l0_reader = l0_reader
-        embedding_cfg = self.config.get("embedding") if isinstance(self.config.get("embedding"), Mapping) else {}
         self.enable_dedup = bool(self.config.get("enable_dedup", True))
         self.cross_session_conflict_detection = bool(self.config.get("cross_session_conflict_detection", True))
         self.conflict_recall_top_k = max(
-            1, int(embedding_cfg.get("conflict_recall_top_k", 5) or 5)
+            1, int(self.config.get("conflict_recall_top_k", 5) or 5)
         )
         retrieval = self.config.get("retrieval")
         self.retrieval = retrieval if isinstance(retrieval, Mapping) else {}
-        self.atoms = AtomStore(self.root, embedding=embedding_cfg, retrieval=self.retrieval)
+        self.atoms = AtomStore(self.root, retrieval=self.retrieval, l0_db=l0_db,
+                               main_runtime=main_runtime, extra_channels=extra_channels, assist_fn=assist_fn)
         scenario = self.config.get("scenario") if isinstance(self.config.get("scenario"), Mapping) else {}
         self.max_scenes = int(scenario.get("max_scenes", 15))
         self.candidate_fulltext_k = int(scenario.get("candidate_fulltext_k", 3))
@@ -116,7 +117,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                 raise RuntimeError("Memory pipeline is closed")
             if scope not in self._scenes:
                 self._scenes[scope] = ScenarioStore(self.root, scope=scope, max_scenes=self.max_scenes, prompt_mode=self.prompt_mode,
-                                                    candidate_fulltext_k=self.candidate_fulltext_k, embedding=self.atoms.embedding)
+                                                    candidate_fulltext_k=self.candidate_fulltext_k)
             return self._scenes[scope]
 
     def ingest(self, messages: Sequence[Mapping[str, Any]], *, session_key: str = "", session_id: str = "", task_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", mode: str = "chat") -> dict[str, Any]:
@@ -483,9 +484,9 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     rows = self.atoms._conn.execute("SELECT id FROM l1_records WHERE updated_time < ?", (cutoff,)).fetchall()
                     if len(rows) <= count * 0.8:
                         for row in rows:
-                            self.atoms._conn.execute("DELETE FROM l1_fts WHERE id=?", (row[0],))
-                            self.atoms._conn.execute("DELETE FROM l1_fts_trigram WHERE id=?", (row[0],))
-                            self.atoms._delete_vector(row[0])
+                            self.atoms._remove_indexes(row[0])
+                            self.atoms._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (row[0],))
+                            self.atoms._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (row[0], row[0]))
                             self.atoms._conn.execute("DELETE FROM l1_records WHERE id=?", (row[0],))
                         removed_rows = len(rows)
             return {"removed_files": removed_files, "removed_rows": removed_rows}
@@ -494,7 +495,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         """Remove current L1 rows derived from one L0 session.
 
         The append-only JSONL audit is intentionally left intact; deleting the
-        current SQLite/FTS/vector projections makes the session unavailable to
+        current SQLite/FTS projections makes the session unavailable to
         recall while preserving an operator-recoverable audit trail.
         """
         if not session_id:
@@ -516,6 +517,9 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
 
     def recall(self, query: str, *, team_id: str = "", user_id: str = "", agent_id: str = "", session_id: str = "", task_id: str = "", limit: int | None = None, **options: Any) -> list[Atom]:
         return self.atoms.search(query, limit=limit, team_id=team_id, user_id=user_id, agent_id=agent_id, session_id=session_id, task_id=task_id, **options)
+
+    def recall_bundle(self, query, **options):
+        return self.atoms.search_bundle(query, **options)
 
     def recall_scored(self, query: str, **options: Any) -> list[tuple[Atom, dict[str, Any]]]:
         return self.atoms.search_scored(query, **options)

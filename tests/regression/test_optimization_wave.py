@@ -99,20 +99,19 @@ def item(key, text="astronomy 天文观测"):
 
 
 def test_legacy_fts_collision_never_removes_another_record(tmp_path):
-    tables = ("l1_fts", "l1_fts_trigram")
     with closing(AtomStore(tmp_path)) as store:
         store.upsert_many([item("a"), item("b")])
-        with store._conn:
-            for table in tables:
-                store._conn.execute(f"UPDATE {table} SET rowid=rowid+10")
-                store._conn.execute(f"UPDATE {table} SET rowid=1 WHERE id='b'")
-                store._conn.execute(f"UPDATE {table} SET rowid=3 WHERE id='a'")
+        with store._conn as db:
+            db.execute("DROP TABLE l1_fts")
+            db.execute("CREATE VIRTUAL TABLE l1_fts USING fts5(content, id UNINDEXED)")
+            db.execute("CREATE VIRTUAL TABLE l1_fts_trigram USING fts5(content, id UNINDEXED)")
+            db.execute("INSERT INTO l1_fts VALUES ('wrong', 'b'),('wrong','a')")
     with closing(AtomStore(tmp_path)) as store:
         store.upsert(item("c", "dawn 晨间日出"))
         store.upsert(item("a", "sunset 傍晚日落"))
         assert store.delete("c")
-        for table in tables:
-            assert sorted(r[0] for r in store._conn.execute(f"SELECT id FROM {table}")) == ["a", "b"]
+        assert not store._table_exists("l1_fts_trigram")
+        assert store._conn.execute("SELECT count(*) FROM l1_fts").fetchone()[0] == 2
         for query, expected in [("astronomy", "b"), ("傍晚日落", "a")]:
             assert [a.id for a in store.search(query, mode="fts")] == [expected]
 
@@ -160,7 +159,6 @@ def test_imports_stay_light():
 import sys
 from kylinmemory.runtime import MemorySystem
 import kylinmemory.user_profile
-import kylinmemory.llm.embedding
 assert 'httpx' not in sys.modules
 assert 'kylinmemory.user_profile.extractors' not in sys.modules
 from kylinmemory.user_profile import ProfileExtractor, OpenAICompatibleProfileExtractor
@@ -238,30 +236,6 @@ def test_large_import_rejects_foreign_evidence_and_preserves_order():
         result = extractor.extract(messages)
     assert seen == list(range(1, 101))
     assert sorted(a.source_message_ids[0] for a in result.memories) == seen
-
-
-def test_vector_pages_break_ties_and_stop_on_concurrent_write(tmp_path):
-    from tests.regression.test_storage_hot_paths import Embeddings
-
-    with closing(AtomStore(tmp_path)) as store:
-        store.embedding = fake = Embeddings()
-        store.upsert_many([item(str(n), f"unique {n}") for n in range(7)])
-        fake.batches.clear()
-        trace = []
-        store._conn.set_trace_callback(trace.append)
-        assert store.rebuild_vectors(batch_size=3)["embedded"] == 7
-        assert list(map(len, fake.batches)) == [3, 3, 1]
-        assert len({text for batch in fake.batches for text in batch}) == 7
-        pages = [sql for sql in trace if "ORDER BY updated_time,id" in sql]
-        assert len(pages) == 3 and all("LIMIT 3" in sql for sql in pages)
-
-        def mutate(texts):
-            with closing(sqlite3.connect(store.db_path)) as db, db:
-                db.execute("UPDATE l1_records SET updated_time='2031' WHERE id='5'")
-            return [[1, 0] for _ in texts]
-
-        fake.embed_documents = mutate
-        assert store.rebuild_vectors(batch_size=2)["reason"] == "store_changed"
 
 
 def test_cli_context_skips_disabled_profile_import(tmp_path):

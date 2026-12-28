@@ -223,7 +223,7 @@ class ConflictResolutionMixin:
             team_id=atom.teamId, user_id=atom.userId, agent_id=atom.agentId,
             task_id=atom.taskId,
             session_id=None if self.cross_session_conflict_detection else atom.sessionId,
-            exact_scope=True, mode="hybrid", score_threshold=-1.0,
+            exact_scope=True, mode="fts", include_l0=False, allow_assist=False,
         )
         # Empty search filters are wildcards in the public API, not in write scope.
         return [item for item in candidates if (
@@ -432,6 +432,8 @@ class ConflictResolutionMixin:
                 # Keep the freshly generated record ID and evidence, and
                 # only carries forward the target version number.  createdAt
                 # is the time this replacement record itself was created.
+                final_value["keywords"] = list(dict.fromkeys(
+                    tag for item in [atom, *existing] for tag in item.keywords))
                 final_value["version"] = max((item.version for item in existing), default=0) + 1
                 final_value["content"] = decision.get("merged_content", atom.content)
                 merged_type = decision.get("merged_type", atom.type)

@@ -44,6 +44,7 @@ if BaseModel is not None:
         valid_until: str | None = None
         is_ephemeral: bool = False
         entities: list[str] = Field(default_factory=list)
+        keywords: list[str] = Field(default_factory=list)
 
     class ExtractionBatch(_AtomModel):
         memories: list[AtomCandidate] = Field(default_factory=list)
@@ -118,6 +119,8 @@ _L1_MEMORY_PROPERTIES = {
         ),
     },
     "metadata": {"type": "object"},
+    "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
+                 "description": "Short search terms, synonyms and aliases grounded in this fact."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
                  "description": "Up to five explicitly evidenced core entities or project names."},
     "valid_from": {"type": "string", "description": "ISO 8601 with timezone; use the evidence date when explicit."},
@@ -515,6 +518,7 @@ def _normalize_scenes(parsed: Sequence[Any]) -> list[AtomCandidate]:
                     metadata=metadata,
                     valid_from=raw.get("valid_from"), valid_until=raw.get("valid_until"),
                     is_ephemeral=raw.get("is_ephemeral", False),
+                    keywords=raw.get("keywords") or [],
                     entities=raw.get("entities") or [],
                 ))
             except Exception as exc:
