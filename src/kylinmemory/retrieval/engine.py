@@ -134,7 +134,7 @@ class RetrievalEngine:
     def search_bundle(self, query, *, team_id='', user_id='', agent_id='', task_id='', session_id='',
                       types=None, exact_scope=False, limit=None, mode=None, multi_hop=False, as_of=None,
                       include_superseded=False, score_threshold=None, allow_assist=True, include_l0=None,
-                      l0_limit=3):
+                      l0_limit=3, allow_learning=True):
         if self.store._closed or not query or not query.strip():
             return [], []
         cfg = self.store.retrieval
@@ -195,6 +195,10 @@ class RetrievalEngine:
                 if more:
                     for _, info in more:
                         info['assist_triggered'] = True
+                    if (not hits and allow_learning and assist.get('learn_keywords') is True
+                            and exact_scope and not at and not include_superseded
+                            and team_id and user_id and agent_id and task_id is not None):
+                        self._learn(query, more[0][0])
                     seen = {a.id for a, _ in more}
                     hits = (more + [h for h in hits if h[0].id not in seen])[:size]
             except Exception:
@@ -206,6 +210,22 @@ class RetrievalEngine:
                     if len(self._cache) > 128:
                         self._cache.popitem(last=False)
         return hits, evidence
+
+    def _learn(self, query, atom):
+        """Persist only short original terms from a successful zero-hit rewrite."""
+        try:
+            from kylinmemory.security.redact import redact_sensitive_text
+
+            if (len(query) > 512 or '@' in query or _RAW_CUE.search(query)
+                    or redact_sensitive_text(query, force=True) != query):
+                return
+            cues = [word for word in query_terms(query, stem=False)
+                    if word.isalpha() and 2 <= len(word) <= 32
+                    and word not in {'when', 'where', 'why', 'who', 'which', 'would', 'could', 'should'}]
+            if cues:
+                self.store.append_keywords(atom.id, cues[:2], expected=atom)
+        except Exception:
+            logger.debug("Skipping optional retrieval keyword update")
 
     def _candidates(self, query, terms, scope, cue, pool, size, multi):
         store = self.store
@@ -222,7 +242,8 @@ class RetrievalEngine:
                              [build_fts_match(terms, require_all=strict)],
                              'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
 
-            fts = lexical(True) if 2 <= len(terms) <= 6 else []
+            strict_hits = lexical(True) if 2 <= len(terms) <= 6 else []
+            fts = strict_hits
             if len(fts) < pool:
                 fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
             yield 'fts', 1, fts
@@ -231,6 +252,7 @@ class RetrievalEngine:
             params = [bound for name in names for bound in (name, name + chr(0x10ffff))]
             entities = fetch(f'(SELECT DISTINCT atom_id FROM l1_entities WHERE {conditions}) e',
                              'r.id=e.atom_id', params)
+            hub = False
             if entities:
                 whole = names[0]
                 slots = ','.join('?' for _ in entities)
@@ -239,10 +261,21 @@ class RetrievalEngine:
                     (*entities, whole, whole + chr(0x10ffff)))}
                 if direct:
                     entities.sort(key=lambda uid: uid not in direct)
-                yield 'entity', 1.15 if direct else .85, entities
+                # Priority truncation makes a saturated partial match a weak
+                # signal. Use the existing lexical order without another lookup.
+                hub = not direct and len(terms) >= 2 and bool(fts) and len(entities) >= pool
+                if hub:
+                    # A residual entity vote can still outweigh a one-rank
+                    # difference. Reward full coverage over partial matches.
+                    if strict_hits and len(strict_hits) < len(fts):
+                        yield 'all_terms', .10, strict_hits
+                    positions = {uid: i for i, uid in enumerate(fts)}
+                    entities.sort(key=lambda uid: positions.get(uid, pool))
+                weight = 1.15 if direct else (.02 if hub else .85)
+                yield 'entity', weight, entities
             saturated = len(fts) >= size and len(entities) >= size
             if entities and (multi or not saturated or not store.retrieval.get('adaptive_neighbor', True)):
-                seeds = entities[:4]
+                seeds = (fts or entities)[:4] if multi or hub else entities[:4]
                 marks = ','.join('?' for _ in seeds)
                 cutoff = scope['valid_at'] or utc_iso()
                 edges = f'''(SELECT neighbor, sum(weight) AS support FROM (
@@ -254,7 +287,7 @@ class RetrievalEngine:
                 ) GROUP BY neighbor) edges'''
                 neighbors = fetch(edges, f'r.id=edges.neighbor AND r.id NOT IN ({marks})',
                                   [*seeds, cutoff, *seeds, cutoff, *seeds], 'edges.support DESC,r.id')
-                yield 'neighbor', .22, neighbors
+                yield 'neighbor', .06 if hub else .22, neighbors
         if cue.explicit_dates:
             # ISO timestamps sharing a date prefix form a contiguous text interval.
             # Keep windows separate: an event in February must not match Jan OR Mar.

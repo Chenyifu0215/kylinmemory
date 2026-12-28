@@ -22,5 +22,6 @@ memory:
       enable_l0_recall: true
       llm_assist:
         enabled: false
+        learn_keywords: false  # Opt in to storing query terms after successful rewrites
 user_profile:
   enabled: true

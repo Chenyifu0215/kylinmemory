@@ -31,7 +31,7 @@ def parse(item):
     return atom
 
 
-def quality(enabled):
+def quality(enabled, learn=False):
     dataset = json.loads(Path(__file__).with_name('retrieval_cases.json').read_text(encoding='utf8'))
     calls = []
 
@@ -40,37 +40,48 @@ def quality(enabled):
         return dataset['rewrites'].get(query, [])
 
     with ExitStack() as stack:
-        store, recorder = open_db(stack, assist_fn=rewrite, retrieval={'llm_assist': {'enabled': enabled}})
+        store, recorder = open_db(stack, assist_fn=rewrite, retrieval={
+            'llm_assist': {'enabled': enabled, 'learn_keywords': learn},
+        })
         for user in ('u1', 'u2'):
             messages = [m for m in dataset['messages'] if m['user_id'] == user]
             recorder.capture(f't1|a1|{user}|s1', messages, session_id='s1', **dict(TENANT, user_id=user))
         store.upsert_many([parse(a) for a in dataset['atoms']])
         for change, previous in dataset['updates']:
             store.upsert(parse(change), replace_ids=previous)
-        ranks = []
-        misses = defaultdict(list)
-        leaks = expired = 0
-        for q in dataset['questions']:
-            atoms, evidence = store.search_bundle(q['q'], **SCOPE, as_of=q.get('as_of'),
-                                                  multi_hop=q.get('multi_hop', False))
-            leaks += sum(a.userId != 'u1' for a, _ in atoms)
-            leaks += sum('SECRET' in h.content for h in evidence)
-            if 'expected_l0' in q:
-                ids, expected = [h.message_id for h in evidence], q['expected_l0']
-            else:
-                ids, expected = [a.id for a, _ in atoms], q['expected']
-            if expected is None:
-                expired += bool(ids)
-                ranks.append(int(not ids))
-            elif expected in ids:
-                ranks.append(ids.index(expected)+1)
-            else:
-                ranks.append(0)
-                misses[q['cat']].append(q['q'])
-        n = len(ranks)
-        return dict(n=n, recall1=ranks.count(1)/n, recall5=sum(bool(r) for r in ranks)/n,
-                    mrr=sum(1/r for r in ranks if r)/n, leaks=leaks, expired=expired,
-                    simulated_calls=len(calls), misses=misses)
+        if learn:
+            first = _replay(store, dataset, calls)
+            store.engine.clear_cache()
+            calls.clear()
+            return dict(first=first, repeat=_replay(store, dataset, calls))
+        return _replay(store, dataset, calls)
+
+
+def _replay(store, dataset, calls):
+    ranks = []
+    misses = defaultdict(list)
+    leaks = expired = 0
+    for q in dataset['questions']:
+        atoms, evidence = store.search_bundle(q['q'], **SCOPE, as_of=q.get('as_of'),
+                                              multi_hop=q.get('multi_hop', False))
+        leaks += sum(a.userId != 'u1' for a, _ in atoms)
+        leaks += sum('SECRET' in h.content for h in evidence)
+        if 'expected_l0' in q:
+            ids, expected = [h.message_id for h in evidence], q['expected_l0']
+        else:
+            ids, expected = [a.id for a, _ in atoms], q['expected']
+        if expected is None:
+            expired += bool(ids)
+            ranks.append(int(not ids))
+        elif expected in ids:
+            ranks.append(ids.index(expected)+1)
+        else:
+            ranks.append(0)
+            misses[q['cat']].append(q['q'])
+    n = len(ranks)
+    return dict(n=n, recall1=ranks.count(1)/n, recall5=sum(bool(r) for r in ranks)/n,
+                mrr=sum(1/r for r in ranks if r)/n, leaks=leaks, expired=expired,
+                simulated_calls=len(calls), misses=misses)
 
 
 def scale():
@@ -133,10 +144,11 @@ def scale():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--enable-p2', action='store_true', help='use deterministic fixture rewrites')
+    parser.add_argument('--learn-keywords', action='store_true', help='enable P2 and replay twice on one temporary database')
     parser.add_argument('--skip-scale', action='store_true')
     parser.add_argument('--label', default='local')
     args = parser.parse_args()
-    report = dict(label=args.label, quality=quality(args.enable_p2))
+    report = dict(label=args.label, quality=quality(args.enable_p2 or args.learn_keywords, args.learn_keywords))
     if not args.skip_scale:
         report['scale'] = scale()
     print(json.dumps(report, ensure_ascii=False, indent=2))

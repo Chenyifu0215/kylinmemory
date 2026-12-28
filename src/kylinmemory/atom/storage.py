@@ -15,7 +15,7 @@ from kylinmemory.common.sqlite import apply_wal_with_fallback
 from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.retrieval import graph as memory_graph
 from kylinmemory.retrieval.engine import RetrievalEngine
-from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, extract_local_keywords
+from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, extract_local_keywords, needs_reindex
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,8 @@ class AtomStore:
         """Rebuild projections in the same transaction as the schema change."""
         db = self._conn
         fields = [row[1] for row in db.execute("PRAGMA table_info(l1_fts)")]
-        if fields == ['entities', 'keywords', 'scene_name', 'content'] and self._table_exists('l1_sources'):
+        if (not needs_reindex(db, 'l1') and self._table_exists('l1_sources')
+                and fields == ['entities', 'keywords', 'scene_name', 'content']):
             return
         db.execute("DROP TABLE IF EXISTS l1_fts_trigram")
         db.execute("DROP TABLE IF EXISTS l1_fts")
@@ -419,6 +420,44 @@ class AtomStore:
 
     def scope_vocabulary_hints(self, **scope):
         return self.engine.hints(scope)
+
+    def append_keywords(self, record_id: str, new_keywords: Sequence[str], max_keywords: int = 16,
+                        *, expected: Atom | None = None) -> bool:
+        """Update retrieval metadata only, without changing fact age or graph edges."""
+        if not new_keywords or isinstance(new_keywords, str) or max_keywords <= 0:
+            return False
+        with self._lock:
+            self._require_open()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute("SELECT rowid,* FROM l1_records WHERE id=?", (record_id,)).fetchone()
+                if row is None:
+                    return False
+                current = self._row(row)
+                # The provider call and database write may straddle a replacement.
+                if expected is not None and current != expected:
+                    return False
+                if current.superseded_by or not current.active_at(utc_iso()):
+                    return False
+                # Preserve terms previously projected by the local fallback.
+                terms = current.keywords or extract_local_keywords(current.content)
+                seen = {word.casefold() for word in terms}
+                before = len(terms)
+                for value in new_keywords:
+                    if len(terms) >= min(max_keywords, 24):
+                        break
+                    term = value.strip() if isinstance(value, str) else ""
+                    if 2 <= len(term) <= 32 and term.casefold() not in seen:
+                        terms.append(term)
+                        seen.add(term.casefold())
+                if len(terms) == before:
+                    return False
+                current.keywords = terms
+                self._conn.execute("UPDATE l1_records SET keywords_json=? WHERE id=?",
+                                   (json.dumps(terms, ensure_ascii=False), record_id))
+                self._conn.execute("DELETE FROM l1_fts WHERE rowid=?", (row["rowid"],))
+                self._project(row["rowid"], current)
+                return True
 
     def atomic_update(self, record_id: str, patch: Mapping[str, Any], *, mode: str = "chat") -> Atom:
         """Update a current record while retaining its id and createdAt."""

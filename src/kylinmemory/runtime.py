@@ -256,7 +256,7 @@ class MemorySystem:
         return [atom.as_dict() for atom in self.provider._pipeline.recall(query, team_id=self.team_id,
                 agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id,
                 session_id=None, limit=limit, as_of=as_of, include_superseded=include_superseded, multi_hop=multi_hop,
-                exact_scope=True)]
+                exact_scope=True, allow_learning=self.provider.writes_allowed)]
 
     @scoped
     def scenes(self):

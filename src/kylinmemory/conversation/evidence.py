@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Tuple
 from kylinmemory.common.config import get_hermes_home
 
 from kylinmemory.retrieval.channels import L0Hit
-from kylinmemory.retrieval.tokenizer import build_fts_match, index_text, query_terms
+from kylinmemory.retrieval.tokenizer import build_fts_match, index_text, needs_reindex, query_terms
 from .storage import SessionDB
 
 DEFAULT_MEMORY_DB_PATH = get_hermes_home() / "l0_memory.db"
@@ -72,6 +72,8 @@ class MemoryDB(SessionDB):
             if "capture_floor" not in columns:
                 conn.execute("ALTER TABLE l0_capture_checkpoints ADD COLUMN capture_floor INTEGER")
 
+            if needs_reindex(conn, 'l0'):
+                conn.execute("DROP TABLE IF EXISTS l0_fts")
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='l0_fts'").fetchone():
                 conn.execute("CREATE VIRTUAL TABLE l0_fts USING fts5(body, content='')")
                 rows = conn.execute("SELECT rowid, message_text FROM l0_conversations")

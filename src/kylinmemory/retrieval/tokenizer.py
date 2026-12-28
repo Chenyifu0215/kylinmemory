@@ -9,7 +9,35 @@ _STOP = set("the what are was were how does and for this that did can you my is 
             "什么 如何 哪些 怎么 请问 我们 我的 之前 最近 用户 这个 那个 时候 一下 有什 么是 哪个 么样 是什".split())
 
 
-def _tokens(text):
+def needs_reindex(db, layer):
+    """Record the tokenizer revision in the caller's migration transaction."""
+    db.execute("CREATE TABLE IF NOT EXISTS retrieval_versions(layer TEXT PRIMARY KEY, tokenizer INTEGER)")
+    row = db.execute("SELECT tokenizer FROM retrieval_versions WHERE layer=?", (layer,)).fetchone()
+    if row and row[0] >= 2:
+        return False
+    db.execute("INSERT OR REPLACE INTO retrieval_versions VALUES (?, 2)", (layer,))
+    return True
+
+
+def _stem_en(word):
+    if len(word) < 4 or not word.isascii() or not word.isalpha():
+        return word
+    if len(word) > 4 and word.endswith(("ied", "ies")):
+        return word[:-3] + "y"
+    if word.endswith(("sses", "shes", "ches", "xes", "zes")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is", "news")):
+        return word[:-1]
+    for suffix in ("ing", "ed"):
+        root = word.removesuffix(suffix)
+        if root != word and len(root) >= 3:
+            if root[-1] == root[-2] and root[-1] in "bdgmnprt":
+                root = root[:-1]
+            return root
+    return word
+
+
+def _tokens(text, *, stem=True):
     for match in _WORD.finditer(unicodedata.normalize("NFKC", text)):
         word = match.group()
         if '\u3400' <= word[0] <= '\u9fff':
@@ -21,7 +49,10 @@ def _tokens(text):
                 yield ''.join(parts).casefold()
             for part in parts:
                 if len(part) > 1 or part.isdigit():
-                    yield part.casefold()
+                    token = part.casefold()
+                    yield token
+                    if stem and (base := _stem_en(token)) != token:
+                        yield base
 
 
 # Put spaces at query boundaries before building bigrams. Keep the index
@@ -33,9 +64,9 @@ _ZH_QUERY_SPLIT = re.compile(
 )
 
 
-def query_terms(text, limit=24):
+def query_terms(text, limit=24, *, stem=True):
     def collect(value):
-        return dict.fromkeys(t for t in _tokens(value) if t not in _STOP and len(t) <= 128)
+        return dict.fromkeys(t for t in _tokens(value, stem=stem) if t not in _STOP and len(t) <= 128)
 
     raw = text[:4096]
     segmented = _ZH_QUERY_SPLIT.sub(" ", raw)
@@ -55,7 +86,7 @@ def build_fts_match(terms, *, require_all=False):
 
 
 def extract_local_keywords(text, limit=8):
-    counts = Counter(t for t in _tokens(text) if t not in _STOP and len(t) <= 64)
+    counts = Counter(t for t in _tokens(text, stem=False) if t not in _STOP and len(t) <= 64)
     return [t for t, n in counts.most_common() if n > 1 or len(t) > 3][:limit]
 
 

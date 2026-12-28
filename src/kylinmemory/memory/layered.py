@@ -300,7 +300,7 @@ class AtomMemoryProvider(MemoryProvider):
             return None
 
         def work():
-            hits, evidence = self._pipeline.recall_bundle(query, **scope)
+            hits, evidence = self._pipeline.recall_bundle(query, allow_learning=False, **scope)
             scenes = self._recall_scene_summaries(query, scope)
             return time.monotonic(), (hits, evidence, scenes)
 
@@ -438,7 +438,7 @@ class AtomMemoryProvider(MemoryProvider):
                 if types is not None and (not isinstance(types, list) or len(types) > 20
                                           or not all(isinstance(item, str) for item in types)):
                     return response(error="invalid_types")
-                atoms = store.search(query[:2000], **scope, types=types, limit=args.get("limit", 5),
+                atoms = store.search(query[:2000], **scope, allow_learning=False, types=types, limit=args.get("limit", 5),
                                      as_of=args.get("as_of"), include_superseded=args.get("include_superseded") is True,
                                      multi_hop=args.get("multi_hop") is True)
                 fields = ("id", "content", "type", "scene_name", "timestamps", "valid_from", "valid_until", "superseded_by")
