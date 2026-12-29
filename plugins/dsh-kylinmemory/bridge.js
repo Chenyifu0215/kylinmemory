@@ -39,28 +39,42 @@ export class Bridge {
       let reply
       try { reply = JSON.parse(line) } catch { return }
       const pending = this.pending.get(reply?.id)
+      if (reply.call) {
+        // Bind model access to the originating request and worker generation.
+        const respond = result => {
+          if (proc === this.child && !this.stopped && proc.stdin.writable) {
+            proc.stdin.write(JSON.stringify({ id: reply.id, call: reply.call, result }) + '\n')
+          }
+        }
+        if (!pending?.run) return respond(null)
+        Promise.resolve().then(() => pending.run(reply.task, pending.signal))
+          .then(respond, () => respond(null))
+        return
+      }
       if (!pending) return
       if (reply.error) this.warn('worker error: ' + reply.error)
       pending.finish(reply.result ?? null)
     })
   }
 
-  async request(method, params, timeout = 500) {
+  async request(method, params, timeout = 1000, run = null) {
     this.start()
     const proc = this.child
     if (this.stopped || !proc || this.pending.size >= 64 || proc.stdin.writableNeedDrain) return null
     const id = ++this.sequence
     return new Promise(resolve => {
+      const controller = new AbortController()
       const finish = result => {
+        controller.abort()
         clearTimeout(timer)
         this.pending.delete(id)
         resolve(result)
       }
       const timer = setTimeout(() => {
         finish(null)
-        if (method !== 'context' && proc === this.child) proc.kill()
+        if (method !== 'context' && method !== 'process' && proc === this.child) proc.kill()
       }, timeout)
-      this.pending.set(id, { finish })
+      this.pending.set(id, { finish, run, signal: controller.signal })
       proc.stdin.write(JSON.stringify({ id, method, params }) + '\n')
     })
   }
@@ -69,6 +83,7 @@ export class Bridge {
     this.stopped = true
     const proc = this.child
     if (!proc) return
+    for (const { finish } of this.pending.values()) finish(null)
     proc.stdin.end()
     const timer = setTimeout(() => proc.kill(), 5000)
     timer.unref()

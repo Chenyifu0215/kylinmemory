@@ -1,6 +1,8 @@
 [CmdletBinding()]
-param([string]$Python, [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'KylinMemory\DSH'), [switch]$WithCrypto, [switch]$WithOpenAI)
+param([string]$Python, [string]$InstallRoot = $env:KYLINMEMORY_DSH_ROOT, [switch]$WithCrypto, [switch]$WithOpenAI)
 $ErrorActionPreference = 'Stop'
+if (!$InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'KylinMemory\DSH' }
+if ($InstallRoot -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') { throw 'Use an absolute DSH installation directory.' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $venv = Join-Path $InstallRoot 'venv'
 $exe = Join-Path $venv 'Scripts\python.exe'
@@ -24,14 +26,13 @@ try {
     foreach ($item in @('pyproject.toml', 'README.md', 'LICENSE', 'src')) {
         Copy-Item -LiteralPath (Join-Path $repo $item) -Destination $stage -Recurse
     }
-    $extras = @()
-    if ($WithCrypto) { $extras += 'crypto' }
+    # WithCrypto is accepted for compatibility with earlier install commands.
+    $extras = @('crypto')
     if ($WithOpenAI) { $extras += 'openai' }
-    $package = $stage
-    if ($extras.Count) { $package += '[' + ($extras -join ',') + ']' }
+    $package = $stage + '[' + ($extras -join ',') + ']'
     Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input','--cache-dir',(Join-Path $InstallRoot 'pip-cache'),$package)
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }
-Invoke-Checked $exe @('-I','-u','-X','utf8',(Join-Path $PSScriptRoot 'worker.py'),'--self-test')
+Invoke-Checked $exe @('-I','-u','-X','utf8',(Join-Path $PSScriptRoot 'worker.py'),'--self-test',$InstallRoot)
 Write-Output "Python runtime ready. Plugin directory for DSH install_bundle: $PSScriptRoot"

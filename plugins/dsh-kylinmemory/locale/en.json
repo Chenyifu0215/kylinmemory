@@ -1,1 +1,1 @@
-{"meta":{"title":"KylinMemory","description":"Remember and recall main sessions by workspace. Fact extraction uses extra calls to the active DSH model by default and may incur charges. Recalled text enters the model context."}}
+{"meta":{"title":"KylinMemory","description":"Workspace memory with facts, scenes and encrypted profiles. Extra calls send relevant conversation history and evidence to the active DSH model and may incur charges."}}
