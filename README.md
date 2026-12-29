@@ -21,6 +21,18 @@ kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Pyth
 
 ### 1. 安装
 
+**Windows 免装依赖**　请安装标准版 **CPython 3.13.x（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
+
+```powershell
+.\kylinmemory.cmd --self-test
+.\kylinmemory.cmd --help
+.\kylinmemory.cmd --profile-cli --help
+```
+
+自检在本地运行，无需密钥。仓库的 `windows/runtime` 已含全部运行依赖，无需 pip 或虚拟环境。下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。此入口支持 3.13 系列补丁升级，其他 Python 小版本、32 位、原生 ARM64、自由线程版和调试版请按源码方式安装。
+
+**源码安装（其他平台或 Python API）**
+
 在项目根目录执行（适用于 Bash / Zsh）：
 
 ```bash

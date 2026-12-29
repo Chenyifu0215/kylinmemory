@@ -4,6 +4,18 @@
 
 ## 安装
 
+**Windows 免装依赖**　请安装标准版 **CPython 3.13.x（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
+
+```powershell
+.\kylinmemory.cmd --self-test
+.\kylinmemory.cmd --help
+.\kylinmemory.cmd --profile-cli --help
+```
+
+自检在本地运行，无需密钥。仓库的 `windows/runtime` 已含全部运行依赖，无需 pip 或虚拟环境。下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。此入口支持 3.13 系列补丁升级，其他 Python 小版本、32 位、原生 ARM64、自由线程版和调试版请按源码方式安装。
+
+**源码安装（其他平台或 Python API）**
+
 需要 **Python 3.11 或更高版本**。在项目根目录执行：
 
 ```bash
@@ -388,3 +400,7 @@ python benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my
 `--compare-multi-hop` 在同一份已导入记忆上分别关闭、开启图谱召回，每题调用答题后端两次，分开报告结果。它比较的是当前版本的两个检索模式，不是与旧版本对比。
 
 `--backend` 指定一个可导入的 Python 模块，须提供 `answer(question, context)` 与 `count_tokens(text)`，可选提供 `is_correct(prediction, expected)` 和 `make_memory(home, session_id)`。每题在独立临时目录重放历史；输出单跳、多跳、知识更新、拒答四类准确率及平均注入 Token 数。没有样本的类别返回 `null`。数据可能被送到所配置的模型后端；评测敏感数据时须使用本地后端或已获准接收该数据的后端。
+
+### 维护 Windows 依赖
+
+维护者在更新 `uv.lock` 后运行 `python scripts/build_windows_runtime.py`，用 uv 按锁文件校验 Windows x64 的 full 依赖，输出到新的 `build/windows-runtime`。检查差异后用该目录完整替换 `windows/runtime`，保留各包的许可证和元数据。使用 `git add -f windows/runtime` 纳入证书和扩展模块，在 Windows 上执行 `.\kylinmemory.cmd --self-test` 和读写验证。普通用户无需执行此步骤。
