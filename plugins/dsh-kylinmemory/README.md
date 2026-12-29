@@ -21,7 +21,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\plugins\dsh-kylinmemor
 
 若已有 checkout，跳过 clone，并在对应根目录运行最后一条。没有 py 启动器时，给脚本追加 `-Python "实际的 python.exe 绝对路径"`。不要安装到 DSH 内置 Python。仅当退出码为 0 且看到 `KylinMemory DSH offline self-test passed` 时继续。安装输出最后一行给出插件的绝对目录。
 
-默认模式无需加密画像依赖。如果在独立模型模式下启用了 L3 用户画像，请在上述安装命令末尾追加 `-WithCrypto`。缺少该依赖时，L3 会停用，L0 至 L2 仍可用。升级时请保留数据目录中的 `user_profile/profile.key`，L1 也使用这个文件区分用户。
+默认模式复用 DSH 模型，无需 OpenAI SDK 或加密画像依赖。独立模型模式使用 Chat Completions 时可直接使用内置 HTTP 客户端。若使用 Responses，请在安装命令末尾追加 `-WithOpenAI`，可与 `-WithCrypto` 同时使用。
+
+如果在独立模型模式下启用了 L3 用户画像，请在上述安装命令末尾追加 `-WithCrypto`。缺少该依赖时，L3 会停用，L0 至 L2 仍可用。升级时请保留数据目录中的 `user_profile/profile.key`，L1 也使用这个文件区分用户。
 
 3. 通过 DSH 的 `plugin_manager` 调用 `install_bundle`，将 `target` 设为上一步输出的 **plugins\dsh-kylinmemory 绝对目录**，该目录含 package.json 和 cordis.patch.yml。若无法使用该工具，在「插件 → 添加插件」中选择同一目录。若已有同名插件，核对安装位置后按管理器提示更新。不要手工修改 Cordis 配置或重复安装。无须执行 npm install。
 4. 检查插件管理器的实际激活结果和警告。如提示重启，先保存工作并重启 DSH。安装是目录链接，请保留仓库。不要仅凭安装命令成功就宣称功能已生效。

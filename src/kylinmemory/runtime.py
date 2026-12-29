@@ -26,6 +26,15 @@ def scoped(method):
     return run
 
 
+def writable(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if self._readonly:
+            raise PermissionError('This subagent is read-only')
+        return method(self, *args, **kwargs)
+    return guarded
+
+
 class MemorySystem:
     """One user's memory lifecycle, with independently isolated storage/config.
 
@@ -52,6 +61,9 @@ class MemorySystem:
         self._runtime_source, self._client = main_runtime, client
         self._lock = threading.RLock()
         self._closed = False
+        self._readonly = False
+        self._is_child = False
+        self._parent_scope = None
         self._owns_session_db = session_db is None
         self._replay_l0: set[str] = set()
         self._owned_clients = []
@@ -165,6 +177,7 @@ class MemorySystem:
             self.manager.sync_all(user, assistant, session_id=self.session_id)
 
     @scoped
+    @writable
     def observe(self, user: str, assistant: str = '', *, timestamp: float | None = None):
         """Commit one completed turn, then capture L0 and notify L1 scheduling."""
         if timestamp is None:
@@ -189,6 +202,7 @@ class MemorySystem:
         return {'session_id': self.session_id, 'message_ids': ids}
 
     @scoped
+    @writable
     def ingest(self, messages: list[dict], *, backfill: bool = False):
         """Import a transcript into state.db and trigger the same L0/L1 path.
 
@@ -246,7 +260,8 @@ class MemorySystem:
         if self.agent._user_profile_runtime is not None:
             from kylinmemory.user_profile.runtime import build_user_profile_prompt
             profile_prompt = build_user_profile_prompt(self.agent)
-        static = '\n\n'.join(filter(None, [profile_prompt, self.manager.build_system_prompt()]))
+        # Scene navigation is shared across tasks of the same agent.
+        static = '' if self._is_child else '\n\n'.join(filter(None, [profile_prompt, self.manager.build_system_prompt()]))
         if multi_hop and self.provider:
             recall = self.provider.prefetch(query, session_id=self.session_id, multi_hop=True)
         else:
@@ -255,22 +270,89 @@ class MemorySystem:
                 'request_context': build_memory_context_block(recall, authority='informational') if recall else ''}
 
     @scoped
-    def recall(self, query: str, *, limit: int | None = None, as_of: str | None = None, include_superseded: bool = False, multi_hop: bool = False):
+    def recall(self, query: str, *, limit: int | None = None, as_of: str | None = None,
+               include_superseded: bool = False, multi_hop: bool = False, explain: bool = False):
         if not self.provider:
             return []
-        return [atom.as_dict() for atom in self.provider._pipeline.recall(query, team_id=self.team_id,
-                agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id,
-                session_id=None, limit=limit, as_of=as_of, include_superseded=include_superseded, multi_hop=multi_hop,
-                exact_scope=True, allow_learning=self.provider.writes_allowed)]
+        pipeline = self.provider._pipeline
+        options = dict(team_id=self.team_id, user_id=self.provider.user_key, session_id=None,
+                       limit=limit, as_of=as_of, include_superseded=include_superseded,
+                       multi_hop=multi_hop, exact_scope=True)
+        own = pipeline.recall_scored(query, agent_id=self.agent_id, task_id=self.task_id,
+                                     allow_learning=self.provider.writes_allowed, **options)
+        ranked = [(atom, scores, 'subagent' if self._is_child else 'self') for atom, scores in own]
+        if self._parent_scope:
+            agent, task = self._parent_scope
+            parent = pipeline.recall_scored(query, agent_id=agent, task_id=task, include_l0=False,
+                                            allow_learning=False, allow_assist=False, **options)
+            ranked.extend((a, info, 'parent') for a, info in parent)
+            ranked.sort(key=lambda hit: -hit[1]['final_score'])
+            ranked = ranked[:pipeline.atoms.retrieval_limit(limit)]
+        result = []
+        for atom, scores, origin in ranked:
+            row = atom.as_dict()
+            if explain:
+                row['explain'] = dict(lexical_rank=None, channel_ranks={}, temporal_bonus=0.0)
+                row['explain'].update(scores, scope=origin)
+            result.append(row)
+        return result
+
+    @scoped
+    def fork_subagent(self, agent_id: str, task_id: str, *, session_id: str | None = None,
+                      read_parent: bool = True, write_policy: str = 'isolated') -> 'MemorySystem':
+        """Create a task-local handle. Only recall can optionally read parent L1 facts."""
+        from uuid import uuid4
+
+        if self._is_child:
+            raise PermissionError('Only a primary handle can fork subagents')
+        if not agent_id or not task_id or not agent_id.strip() or not task_id.strip() or agent_id == self.agent_id:
+            raise ValueError('A distinct agent and non-empty task are required')
+        if write_policy not in ('isolated', 'readonly'):
+            raise ValueError('Unknown subagent write policy')
+        if session_id is not None and (not session_id.strip() or session_id == self.session_id):
+            raise ValueError('Use a separate session for the child')
+        readonly = write_policy == 'readonly'
+        if session_id and not readonly and self.session_db.get_session(session_id):
+            raise ValueError('A writable task requires an unused session ID')
+        mode = 'report_only' if readonly else ('capture_only' if self._local_only else 'primary')
+        # L3 is shared per user. Task facts must not implicitly enter it.
+        config = merge_config(self.config, {'user_profile': {'enabled': False},
+                                           'memory': {'atom': {'scenario': {'enabled': False}}}})
+        child = MemorySystem(self.home, session_id=session_id or f'task-{uuid4().hex}',
+                             agent_id=agent_id, task_id=task_id, team_id=self.team_id,
+                             user_id=self.user_id, platform=self.platform, agent_context=mode,
+                             client=self._client, main_runtime=self._runtime_source, config=config)
+        child._readonly = readonly
+        child._is_child = True
+        if read_parent:
+            child._parent_scope = self.agent_id, self.task_id
+        return child
+
+    @scoped
+    @writable
+    def promote_task_memories(self, task_id: str, *, source_agent_id: str | None = None,
+                              min_priority: int = 70, types=None, limit: int = 20):
+        """Explicitly copy selected active task facts to the primary scope."""
+        if self._is_child:
+            raise PermissionError('Only a primary handle can promote task memories')
+        if not self.provider or not task_id or not task_id.strip():
+            return []
+        rows = self.provider._pipeline.atoms.promote(
+            team_id=self.team_id, user_id=self.provider.user_key, agent_id=self.agent_id,
+            task_id=self.task_id, session_id=self.session_id, source_task=task_id,
+            source_agent=source_agent_id, min_priority=min_priority, types=types, limit=limit)
+        return [a.as_dict() for a in rows]
 
     @scoped
     def scenes(self):
-        if not self.provider:
+        if not self.provider or self._is_child:
             return []
         return [entry.as_dict() for entry in self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).index()]
 
     @scoped
     def read_scene(self, filename: str):
+        if self._is_child:
+            raise PermissionError('Shared scene files are unavailable in task handles')
         if not self.provider:
             raise RuntimeError('Local memory is disabled')
         return self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).read(filename)
@@ -293,6 +375,7 @@ class MemorySystem:
         return preview
 
     @scoped
+    @writable
     def export_skill(self, filename: str, atom_id: str, confirmations: list[dict]):
         """Export a versioned work method; never execute or register its steps."""
         from kylinmemory.skills.export import export_skill
@@ -301,6 +384,7 @@ class MemorySystem:
         return export_skill(self.memory_db, filename, content, atoms, atom_id, confirmations)
 
     @scoped
+    @writable
     def commit(self):
         """Original boundary: flush L1, project available L1/L2 into L3."""
         return self._commit_snapshot(self.session_db.get_messages(self.session_id))
@@ -324,6 +408,7 @@ class MemorySystem:
                 self.provider._boundary_snapshot = None
 
     @scoped
+    @writable
     def consolidate(self):
         """Explicit competition/batch operation; does not alter automatic timing."""
         if not self.provider:
@@ -398,7 +483,10 @@ class MemorySystem:
         return self.provider.handle_tool_call(name, arguments)
 
     @scoped
+    @writable
     def switch_session(self, session_id: str, *, reset: bool = False):
+        if self._is_child:
+            raise PermissionError('Fork a new task handle for another session')
         if not session_id:
             raise ValueError('session_id must not be empty')
         previous = self.session_id
@@ -415,6 +503,8 @@ class MemorySystem:
         if self.provider:
             p = self.provider
             scope = dict(team_id=self.team_id, agent_id=self.agent_id, user_id=p.user_key)
+            if self._is_child:
+                scope['task_id'] = self.task_id
             result['l0'] = self.memory_db.count_l0_conversations(**scope)
             result['l1'] = p._pipeline.atoms.count_atoms(**scope)
         return result

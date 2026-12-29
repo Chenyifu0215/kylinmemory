@@ -13,6 +13,8 @@ kylinmemory --help
 
 只使用 L0 对话、L1 事实和 L2 主题时，可用 `python -m pip install .` 精简安装。缺少 `cryptography` 时，程序会跳过 L3 加密画像，不会改写成明文。请保留数据目录里的 `user_profile/profile.key`，L1 也用它区分用户。
 
+兼容 Chat Completions 的接口可直接通过内置 HTTP 客户端调用。需要 Responses 时安装 `python -m pip install '.[openai]'`，全部可选运行依赖可用 `python -m pip install '.[full]'`。
+
 使用原生 Anthropic 接口时，安装对应的可选依赖：
 
 ```bash
@@ -124,6 +126,10 @@ kylinmemory --session demo scenes
 单次 CLI 查询（`status`、`recall`、`context`、`scenes`、`read-scene`）不会恢复待处理的提取任务、更新画像或在退出时提交会话。即使已配置聊天模型，也可以先检查现有数据，再决定何时执行 `commit`。
 
 默认查询在本地运行。初始化可能创建目录、密钥、数据库表或索引。仅在显式开启辅助改写或提供外部检索通道时，检索阶段才可能发起网络请求。
+
+使用 `kylinmemory recall "星桥项目" --explain` 查看排名、通道贡献和来源范围，可与 `--multi-hop` 联用。分数用于排序，不代表概率。多跳在结果不足且关联图没有补位时，会尝试用相同作用域内的两个共同词补充一条事实。
+
+上下文按 L1 事实、L0 原文、L2 摘要分配 55%、25%、20% 的字符预算。较短分区的剩余预算按权重重新分配。
 
 ### 离线记录与补提交
 
@@ -278,6 +284,27 @@ with MemorySystem(session_id="history-1") as memory:
 
 已有应用可通过 `client=` 注入 OpenAI 兼容客户端，或通过 `main_runtime=` 回调提供实时模型配置。
 
+### 子 Agent 与任务记忆
+
+在已配置提取模型的主实例中，使用独立的 Agent 和任务标识。主实例不会自动召回子任务的事实。
+
+```python
+from kylinmemory import MemorySystem
+
+with MemorySystem(user_id="demo", agent_id="main", session_id="review") as main:
+    with main.fork_subagent("reviewer", "storage-01") as child:
+        child.observe("星桥项目的归档检索改为先匹配再验证。")
+        child.commit()
+        print(child.recall("归档检索", explain=True))
+    copied = main.promote_task_memories("storage-01", source_agent_id="reviewer")
+    print(copied)
+```
+
+- 默认创建新会话。显式指定可写会话时，请使用未占用的 ID。子实例固定在该会话中，不再派生下一级子实例。
+- `read_parent=True` 仅让子实例的 `recall()` 额外查询父级 L1，不携带父级原文。设为 `False` 只查本任务。`explain=True` 的 `scope` 标注 `self`、`subagent` 或 `parent`。
+- `write_policy="readonly"` 禁止公开写入操作。初始化仍可能建立数据库和索引。子实例关闭共享画像和共享场景导航。该接口用于受信任的应用内协作，不能隔离有数据库或文件系统访问权限的代码。
+- 提权默认只复制当前团队、用户和指定任务中有效、优先级至少 70 的事实，每次最多 20 条。可用 `types` 限制类型。建议显式传入 `source_agent_id`，省略时会搜索该任务下其他 Agent 的事实。副本保留来源标识，不复制原文引用。后续修改不会双向同步。
+
 ### 导出已验证的工作方法
 
 设置 `memory.atom.prompt_mode: code` 后，`skill_candidate(filename, atom_id)` 返回该场景中的工作方法、来源引用和精确版本。用户在独立完成一次运行后，可在同一 team/user/agent/task 作用域的会话中发送 `CONFIRM SKILL SUCCESS <version> <run_id>`。至少需要两个不同会话、不同运行 ID 的用户确认。用 `export_skill(filename, atom_id, confirmations)` 导出 JSON；`confirmations` 是 `{session_id, message_id}` 列表，两个方法也可经 JSONL 调用。
@@ -312,7 +339,7 @@ bash scripts/run_tests.sh -q
 
 ### 按模块验证
 
-验证入口是源码仓库内的 [scripts/run_tests.sh](../scripts/run_tests.sh)。`--list` 从源码目录发现模块，并单独列出集成、回归与内置依赖测试组。以修改检索逻辑为例，可以先验证查询路由和分词，再检查检索与存储的配合，最后运行跨模块流程。
+验证入口是源码仓库内的 [scripts/run_tests.sh](../scripts/run_tests.sh)。`--list` 从源码目录发现模块，并单独列出集成与回归测试组。以修改检索逻辑为例，可以先验证查询路由和分词，再检查检索与存储的配合，最后运行跨模块流程。
 
 ```bash
 bash scripts/run_tests.sh --help

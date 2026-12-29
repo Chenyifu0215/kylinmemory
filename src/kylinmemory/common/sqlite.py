@@ -15,6 +15,9 @@ _wal_fallback_warned_paths: set[str] = set()
 _wal_fallback_warned_lock = threading.Lock()
 
 
+DEFAULT_BUSY_TIMEOUT_MS = 5000
+
+
 def apply_wal_with_fallback(
     conn: sqlite3.Connection,
     *,
@@ -31,6 +34,7 @@ def apply_wal_with_fallback(
 
     Warnings are emitted once per database label in each process.
     """
+    conn.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         return "wal"
