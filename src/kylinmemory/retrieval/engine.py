@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 _RAW_CUE = re.compile(
     r"[/\\_#]|(?<![a-z])[a-z]+-[a-z0-9]+|(?<!\d)\d+[a-z]+|原话|报错|错误码|取件码|验证码|密码|日志"
     r"|\b(?:logs?|verbatim|error code|tracking number)\b", re.I | re.ASCII)
+_PREF_INTENT = re.compile(
+    r"\b(?:recommend(?:ations?)?|suggest(?:ions?)?|advice|tips?|suitable|preferences?)\b"
+    r"|\bwhat do i (?:prefer|like)\b|推荐|建议|适合我|帮我选|挑什么|要注意|注意啥|喜欢什么|平时习惯|我的偏好",
+    re.I | re.ASCII,
+)
+_PREF_FRAME = frozenset("useful interesting interest resources resource".split())
 _FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId",
                session_id="sessionId")
 
@@ -165,16 +171,21 @@ class RetrievalEngine:
                 return _copy_hits(cached[0]), list(cached[1])
         evidence = []
 
+        verbatim = bool(_RAW_CUE.search(query))
+        sampled = []
+
         def load_evidence():
             rows = self.store.l0_db.search_l0_scoped(
                 query, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
-                session_id=session_id, limit=min(50, l0_limit), as_of=at)
-            evidence.extend(self._current_evidence(rows, scope))
+                session_id=session_id, limit=min(50, l0_limit if verbatim else 3 * l0_limit), as_of=at)
+            sampled.extend(self._current_evidence(rows, scope))
+            # Extra rows are for evidence diversity only, never extra RRF votes.
+            evidence.extend(sampled[:l0_limit])
 
         deferred = None
         if raw:
             always = str(cfg.get('l0_recall_mode', 'adaptive')).lower() == 'always'
-            if include_l0 is True or always or _RAW_CUE.search(query):
+            if include_l0 is True or always or verbatim:
                 load_evidence()
             else:
                 deferred = load_evidence
@@ -189,9 +200,7 @@ class RetrievalEngine:
                 )
                 terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
                                               main_runtime=self.runtime, **self.hints(scope)) if low else []
-                if not terms:
-                    return hits, evidence
-                more = self._rank(' '.join(terms), scope, [], size, pool, True, False, threshold, now)
+                more = self._rank(' '.join(terms), scope, [], size, pool, True, False, threshold, now) if terms else []
                 if more:
                     for _, info in more:
                         info['assist_triggered'] = True
@@ -203,6 +212,11 @@ class RetrievalEngine:
                     hits = (more + [h for h in hits if h[0].id not in seen])[:size]
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
+        if hits and sampled and not verbatim:
+            covered = {(atom.sessionId, mid) for atom, _ in hits for mid in atom.source_message_ids}
+            if covered:
+                sampled.sort(key=lambda row: (row.session_id, row.message_id) in covered)
+                evidence = sampled[:l0_limit]
         if cacheable and version == self.cache_version():
             with self._guard:
                 if self._version == version:
@@ -237,9 +251,10 @@ class RetrievalEngine:
             return [row[0] for row in store._conn.execute(sql, (*params, *args, pool))]
 
         if terms:
-            def lexical(strict):
-                return fetch('l1_fts', 'r.rowid=l1_fts.rowid AND l1_fts MATCH ?',
-                             [build_fts_match(terms, require_all=strict)],
+            def lexical(strict, words=terms, kind=''):
+                restriction = " AND r.type='persona'" if kind == 'persona' else ''
+                return fetch('l1_fts', 'r.rowid=l1_fts.rowid AND l1_fts MATCH ?' + restriction,
+                             [build_fts_match(words, require_all=strict)],
                              'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
 
             strict_hits = lexical(True) if 2 <= len(terms) <= 6 else []
@@ -247,6 +262,22 @@ class RetrievalEngine:
             if len(fts) < pool:
                 fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
             yield 'fts', 1, fts
+            if _PREF_INTENT.search(query) and not scope['types']:
+                topic = [term for term in query_terms(_PREF_INTENT.sub(' ', query)) if term not in _PREF_FRAME]
+                if topic and topic != terms:
+                    yield 'pref_topic', .65, lexical(False, topic)
+                count = min(4, size)
+                profiles = lexical(False, topic or terms, 'persona')[:count]
+                # Unrelated identities must never be introduced by a broad search.
+                if len(profiles) < count and scope['exact_scope'] and all(
+                        scope[k] is not None for k in ('team_id', 'agent_id', 'user_id', 'task_id')):
+                    rows = store._conn.execute(f'''
+                        SELECT r.id FROM l1_records r WHERE r.type='persona' AND {where}
+                        ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?
+                    ''', (*args, count))
+                    profiles = list(dict.fromkeys([*profiles, *(r[0] for r in rows)]))[:count]
+                if profiles:
+                    yield 'persona', .28, profiles
             names = list(dict.fromkeys([query.strip().casefold(), *terms]))
             conditions = ' OR '.join('(entity>=? AND entity<?)' for _ in names)
             params = [bound for name in names for bound in (name, name + chr(0x10ffff))]
@@ -315,18 +346,30 @@ class RetrievalEngine:
         tenants = {(a.teamId, a.userId, a.agentId, a.taskId) for a in atoms}
 
         def allowed(row):
-            atom = store._row(row, entities=[])
-            if (atom.teamId, atom.userId, atom.agentId, atom.taskId) in tenants and _allowed(atom, scope):
-                return atom
-            return None
+            identity = tuple(row[k] for k in ('team_id', 'user_id', 'agent_id', 'task_id'))
+            if identity not in tenants or (scope['types'] and row['type'] not in scope['types']):
+                return None
+            session = scope['session_id']
+            if session is not None and (session or scope['exact_scope']) and row['session_id'] != session:
+                return None
+            if scope['valid_at']:
+                start = row['valid_from'] or row['created_time']
+                end = row['valid_until']
+                start_at = datetime.fromisoformat(start)
+                if start_at.tzinfo is None:
+                    start_at = start_at.replace(tzinfo=timezone.utc)
+                if start_at > point or (end and datetime.fromisoformat(end) <= point):
+                    return None
+            return row['id']
 
-        result = graph.expand(store._conn, {a.id: a for a in atoms}, allowed,
-                              scope['valid_at'] or utc_iso())
-        expanded = [atom for atom, _ in result[:limit]]
-        entities = store._load_entities_map([atom.id for atom in expanded])
-        for atom in expanded:
-            atom.entities = entities.get(atom.id, [])
-        return result[:limit]
+        at = scope['valid_at'] or utc_iso()
+        point = datetime.fromisoformat(at)
+        result = graph.expand(store._conn, {a.id: a.id for a in atoms}, allowed, at,
+                              size=64, lightweight=True)
+        winners = dict(result[:limit])
+        loaded = {a.id: a for a in store.get_many(list(winners)) if _allowed(a, scope)
+                  and (a.teamId, a.userId, a.agentId, a.taskId) in tenants}
+        return [(loaded[uid], score) for uid, score in winners.items() if uid in loaded]
 
     def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now, *, deferred=None):
         cue = parse_temporal_cue(query)
@@ -420,7 +463,7 @@ class RetrievalEngine:
             with self.store._lock:
                 if not self.store._closed:
                     extra = self._expand([a for a, _ in hits], scope, 1)
-                    if extra:
+                    if extra and (len(hits) < size or extra[0][1] >= .20):
                         atom, score = extra[0]
                         hits = hits[:size-1] + [(atom, dict(graph_score=score, final_score=score))]
         return hits

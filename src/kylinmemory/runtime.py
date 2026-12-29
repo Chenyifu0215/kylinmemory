@@ -102,7 +102,12 @@ class MemorySystem:
                 self._refresh_profile_client()
             if not self._capture_only and self.config['user_profile'].get('enabled', True):
                 from kylinmemory.user_profile.runtime import initialize_user_profile
-                self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
+                from kylinmemory.user_profile.storage import ProfileDependencyError, require_profile_crypto
+                try:
+                    require_profile_crypto()
+                    self.agent._user_profile_runtime = initialize_user_profile(self.agent, self.config['user_profile'])
+                except ProfileDependencyError as exc:
+                    logging.getLogger(__name__).warning("User profile disabled. %s", exc)
 
     def current_runtime(self):
         from kylinmemory.llm.client import resolve_runtime

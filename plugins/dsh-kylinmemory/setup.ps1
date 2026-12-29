@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Python, [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'KylinMemory\DSH'))
+param([string]$Python, [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'KylinMemory\DSH'), [switch]$WithCrypto)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $venv = Join-Path $InstallRoot 'venv'
@@ -24,7 +24,8 @@ try {
     foreach ($item in @('pyproject.toml', 'README.md', 'LICENSE', 'src')) {
         Copy-Item -LiteralPath (Join-Path $repo $item) -Destination $stage -Recurse
     }
-    Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input','--cache-dir',(Join-Path $InstallRoot 'pip-cache'),$stage)
+    $package = if ($WithCrypto) { "${stage}[crypto]" } else { $stage }
+    Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input','--cache-dir',(Join-Path $InstallRoot 'pip-cache'),$package)
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }

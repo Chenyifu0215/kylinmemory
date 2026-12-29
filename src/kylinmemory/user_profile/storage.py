@@ -14,9 +14,26 @@ import weakref
 from pathlib import Path
 from typing import Protocol
 
-from cryptography.fernet import Fernet, InvalidToken
-
 from .models import UserProfile
+
+
+class ProfileDependencyError(RuntimeError):
+    """The optional encrypted profile backend is unavailable."""
+
+
+def _validate_key(key: bytes) -> None:
+    # L1 derives its user identifier from these same encoded bytes. Keep the
+    # existing key format even when encrypted profile storage is not installed.
+    if len(base64.b64decode(key, altchars=b'-_', validate=True)) != 32:
+        raise ValueError("Profile key must contain 32 URL-safe base64-encoded bytes")
+
+
+def require_profile_crypto():
+    try:
+        from cryptography import fernet
+    except ImportError as exc:
+        raise ProfileDependencyError("Encrypted profiles require pip install 'kylinmemory[crypto]'") from exc
+    return fernet
 
 
 class ProfileNotFoundError(KeyError):
@@ -40,7 +57,7 @@ class EnvironmentKeyProvider:
         if not value:
             raise RuntimeError(f"missing encryption key environment variable: {self.variable}")
         key = value.encode("ascii")
-        Fernet(key)  # Validate before using it for any profile.
+        _validate_key(key)
         return key
 
 
@@ -116,7 +133,7 @@ class FileKeyProvider:
             self._cached = None
             try:
                 key = self.path.read_bytes().strip()
-                Fernet(key)
+                _validate_key(key)
             except Exception:
                 self._invalidate()
                 raise
@@ -129,7 +146,7 @@ class FileKeyProvider:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists():
                 raise FileExistsError(f"refusing to overwrite existing key: {self.path}")
-            key = Fernet.generate_key()
+            key = base64.urlsafe_b64encode(os.urandom(32))
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(key + b"\n")
@@ -166,10 +183,11 @@ class EncryptedFileProfileStore:
             path = self._profile_path_for_key(user_id, key)
             if not path.exists():
                 raise ProfileNotFoundError(user_id)
+            crypto = require_profile_crypto()
             try:
-                plaintext = Fernet(key).decrypt(path.read_bytes())
+                plaintext = crypto.Fernet(key).decrypt(path.read_bytes())
                 profile = UserProfile.model_validate_json(plaintext)
-            except (InvalidToken, ValueError) as exc:
+            except (crypto.InvalidToken, ValueError) as exc:
                 raise ProfileDecryptionError(f"cannot decrypt or validate profile for {user_id!r}") from exc
             if not hmac.compare_digest(profile.user_id, user_id):
                 raise ProfileDecryptionError("encrypted profile belongs to a different user")
@@ -179,7 +197,7 @@ class EncryptedFileProfileStore:
         with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             key = self._key()
-            ciphertext = Fernet(key).encrypt(profile.model_dump_json().encode("utf-8"))
+            ciphertext = require_profile_crypto().Fernet(key).encrypt(profile.model_dump_json().encode("utf-8"))
             target = self._profile_path_for_key(profile.user_id, key)
             fd, temporary_name = tempfile.mkstemp(prefix=".profile-", dir=self.directory)
             try:
