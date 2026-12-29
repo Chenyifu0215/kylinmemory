@@ -7,9 +7,11 @@
 需要 **Python 3.11 或更高版本**。在项目根目录执行：
 
 ```bash
-python -m pip install .
+python -m pip install '.[crypto]'
 kylinmemory --help
 ```
+
+只使用 L0 对话、L1 事实和 L2 主题时，可用 `python -m pip install .` 精简安装。缺少 `cryptography` 时，程序会跳过 L3 加密画像，不会改写成明文。请保留数据目录里的 `user_profile/profile.key`，L1 也用它区分用户。
 
 使用原生 Anthropic 接口时，安装对应的可选依赖：
 
@@ -20,11 +22,11 @@ python -m pip install '.[anthropic]'
 也可以使用 uv：
 
 ```bash
-uv sync --locked
-uv run kylinmemory --help
+uv sync --locked --extra crypto
+uv run --extra crypto kylinmemory --help
 ```
 
-以下命令以已安装的 `kylinmemory` 为例；使用 uv 时，在命令前加上 `uv run`。Python 导入名为 `kylinmemory`。
+以下命令以已安装的 `kylinmemory` 为例；使用 uv 时，在命令前加上 `uv run --extra crypto`，精简安装可省略 `--extra crypto`。Python 导入名为 `kylinmemory`。
 
 ## 配置
 
@@ -329,21 +331,21 @@ bash scripts/run_tests.sh --module integration -q
 | `retrieval` | 查询分类、中英文切词 | 图谱多跳、作用域和组合检索 |
 | `pipeline` | 临时错误重试、永久错误终止 | 定时任务、失败重放和检查点恢复 |
 | `memory` | 采集失败反馈与恢复 | 提供者生命周期与会话切换 |
-| `llm` | 本地端点、备用路由和固定端点 | 模型地址解析与嵌入请求 |
+| `llm` | 本地端点、备用路由和固定端点 | 模型地址解析与协议适配 |
 | `interfaces` | JSON Lines 请求分发与错误恢复 | CLI、离线补提交和宿主插件 |
 | `skills` | 场景变更使旧确认失效 | 工作方法导出与用户证据 |
 | `security` | 分块上下文过滤、嵌套标记、脱敏 | 当前与单元测试相同 |
 | `common` | 原子写入失败、路径隔离、时区 | 当前与单元测试相同 |
 
 - `--unit all` 为每个功能包启动独立的 pytest 进程，只运行 `tests/<模块名>/test_<模块名>_unit.py`。测试会检查当前进程没有加载 `kylinmemory.runtime`。可使用模块依赖、临时文件和模拟客户端。
-- `--module all` 分组运行各模块目录的全部测试，另含 `integration`、`regression` 和 `vendor`。一组失败后继续检查其他组，最后汇总失败组并返回非零退出码。
+- `--module all` 分组运行各模块目录的全部测试，另含 `integration` 和 `regression`。一组失败后继续检查其他组，最后汇总失败组并返回非零退出码。
 - `bash scripts/run_tests.sh -q` 在同一进程运行全量测试，可发现共享状态和测试顺序引起的问题。以上检查不能替代真实模型质量评测。
 
 脚本优先使用 `MEMORY_PYTHON` 指定的解释器，其次使用项目的 `.venv/bin/python` 或系统的 `python3`。设置 `MEMORY_TEST_INSTALLED=1` 可验证该解释器中已安装的包。查看 pytest 自身参数请运行 `bash scripts/run_tests.sh -- --help`。
 
-新增功能包时，在 `src/kylinmemory/<模块名>/` 添加 `__init__.py`，并创建对应的单元测试文件。脚本自动发现功能包，缺失测试会报错。需要完整 `MemorySystem` 的测试放在模块的其他测试文件或 `tests/integration/`。旧插件入口及插件模板由 `interfaces` 覆盖，内置依赖由 `vendor` 单独验证。
+新增功能包时，在 `src/kylinmemory/<模块名>/` 添加 `__init__.py`，并创建对应的单元测试文件。脚本自动发现功能包，缺失测试会报错。需要完整 `MemorySystem` 的测试放在模块的其他测试文件或 `tests/integration/`。旧插件入口及插件模板由 `interfaces` 覆盖，模型路由由 `llm` 验证。
 
-内部导入路径已调整。旧版宿主插件仍可通过 `integration/plugin.py` 加载。插件模板与内置适配代码分别位于 `plugin_template/` 和 `_vendor/`。数据目录和文件格式保持不变。
+内部导入路径已调整。旧版宿主插件仍可通过 `integration/plugin.py` 加载。插件模板与协议适配代码分别位于 `plugin_template/` 和 `llm/adapters.py`。数据目录和文件格式保持不变。
 
 宿主每个记忆管理器只接受一个 provider：第一个注册者生效，后续注册会被拒绝并记录警告；本地四层 provider 和外部 provider 不会同时启用。
 

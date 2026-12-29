@@ -24,9 +24,11 @@ kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Pyth
 在项目根目录执行（适用于 Bash / Zsh）：
 
 ```bash
-python -m pip install .
+python -m pip install '.[crypto]'
 kylinmemory --help
 ```
+
+只使用 L0 对话、L1 事实和 L2 主题时，可用 `python -m pip install .` 精简安装。缺少 `cryptography` 时，程序会跳过 L3 加密画像，不会改写成明文。请保留数据目录里的 `user_profile/profile.key`，L1 也用它区分用户。 详见[第五轮优化与验证](docs/round5-slim-review.md)。
 
 - 如需接入 MCP 客户端或原生 Anthropic 接口，可按需安装可选依赖：`python -m pip install '.[mcp]'` 或 `python -m pip install '.[anthropic]'`。
 - 安装后提供两个命令入口：`kylinmemory`（也可通过 `python -m kylinmemory` 调用）用于记忆读写与服务，`kylinmemory-profile` 用于独立查看与管理加密用户画像。
@@ -204,7 +206,7 @@ with MemorySystem(user_id="demo", session_id="review") as memory:
 | 模块 | 核心能力与使用方式 |
 |---|---|
 | [pipeline](src/kylinmemory/pipeline/) · 调度与恢复 | 按对话轮数或空闲时长自动触发 L1 提取，独立调度 L2 场景整理；持久化检查点与待办队列，重启可恢复，临时失败按配置退避重试。 |
-| [llm](src/kylinmemory/llm/) · 多模型接入 | 支持 OpenAI 兼容接口与原生 Anthropic 协议，可分别配置聊天、提取与嵌入模型；也支持通过 `client=` 复用宿主客户端或通过 `main_runtime=` 动态跟随配置。 |
+| [llm](src/kylinmemory/llm/) · 多模型接入 | 支持 OpenAI 兼容接口与原生 Anthropic 协议，可分别配置聊天和提取模型，也支持通过 `client=` 复用宿主客户端或通过 `main_runtime=` 动态跟随配置。 |
 | [skills](src/kylinmemory/skills/) · 工作方法导出 | 在 `code` 模式下预览有证据支撑的工作方法；导出需满足「两个不同会话、不同运行 ID」的用户成功确认，内容变化后需重新确认，导出结果为纯 JSON 不会自动执行。[查看确认流程](docs/usage.md#导出已验证的工作方法) |
 | [interfaces](src/kylinmemory/interfaces/) · 外部接口 | 提供 CLI、JSON Lines 常驻服务与 MCP stdio 服务；宿主应用可通过 `kylinmemory install-plugin` 或[插件模板](src/kylinmemory/plugin_template/)集成，并保留[旧插件入口](src/kylinmemory/integration/)兼容。 |
 | [security](src/kylinmemory/security/) · 安全防护 | 注入时自动添加上下文围栏并清理嵌套记忆标记，对工具输出与敏感错误日志脱敏，严格约束 `memory_manage` 的写入授权。 |

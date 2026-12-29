@@ -1,5 +1,4 @@
 from __future__ import annotations
-from kylinmemory._vendor.agent.auxiliary_client import call_llm
 
 import json
 from types import SimpleNamespace
@@ -7,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from kylinmemory._vendor.agent.anthropic_adapter import build_anthropic_kwargs
+from kylinmemory.llm.adapters import build_anthropic_kwargs
 from kylinmemory.atom.extraction import (
     L1_EXTRACTION_TOOL_NAME,
     OpenAICompatibleAtomExtractor,
@@ -15,6 +14,7 @@ from kylinmemory.atom.extraction import (
     _l1_extraction_tool,
 )
 from kylinmemory.llm.client import (
+    call_llm,
     _build_call_kwargs,
     _CodexCompletionsAdapter,
     extract_tool_call_arguments,
@@ -599,22 +599,12 @@ def test_call_llm_retries_deepseek_tool_choice_error_with_thinking_disabled():
     client.chat.completions.create.side_effect = [error, ok]
     choice = {"type": "function", "function": {"name": L2_SCENE_TOOL_NAME}}
 
-    with (
-        patch(
-            "kylinmemory._vendor.agent.auxiliary_client._resolve_task_provider_model",
-            return_value=("custom", "deepseek-v4-flash", "https://llm.example/v1", None, None),
-        ),
-        patch(
-            "kylinmemory._vendor.agent.auxiliary_client._get_cached_client",
-            return_value=(client, "deepseek-v4-flash"),
-        ),
-    ):
-        result = call_llm(
-            task=None,
-            messages=[{"role": "user", "content": "extract"}],
-            tools=[L2_SCENE_TOOL],
-            tool_choice=choice,
-        )
+    result = call_llm(
+        main_runtime={"model": "deepseek-v4-flash", "client": client},
+        messages=[{"role": "user", "content": "extract"}],
+        tools=[L2_SCENE_TOOL],
+        tool_choice=choice,
+    )
 
     assert result is ok
     assert client.chat.completions.create.call_count == 2

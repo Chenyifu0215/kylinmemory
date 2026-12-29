@@ -137,14 +137,6 @@ def test_live_provider_switch_does_not_keep_old_endpoint(tmp_path, monkeypatch):
     assert route['provider'] == 'openrouter'
 
 
-def test_source_fallback_argument_mismatch_is_preserved():
-    # Source calls resolve_provider_client(base_url=...), whose parameter is
-    # explicit_base_url. Preserve the source implementation, not v0.1.1's fix.
-    from kylinmemory._vendor.agent.auxiliary_client import _resolve_single_provider
-    with pytest.raises(TypeError, match="base_url"):
-        _resolve_single_provider('openrouter', 'backup', 'https://backup.invalid/v1', 'test')
-
-
 @pytest.mark.parametrize('mode', ['anthropic_messages'])
 def test_native_sdk_transports_preserve_structured_tools(tmp_path, monkeypatch, mode):
     import json
@@ -266,18 +258,18 @@ def test_directory_provider_explicit_runtime_tracks_live_host_without_model_kwar
 def test_directory_provider_reads_actual_source_live_runtime_without_model_kwarg(tmp_path, monkeypatch):
     import sys
 
-    from kylinmemory._vendor.agent import auxiliary_client as source
+    from kylinmemory.llm import client as live
+    live.set_runtime_main("custom", "first")
     model = Model()
     fake_host(monkeypatch, tmp_path, model)
     host = sys.modules['agent.auxiliary_client']
-    monkeypatch.setattr(host, '_read_main_model', source._read_main_model, raising=False)
-    monkeypatch.setattr(host, '_read_main_provider', source._read_main_provider, raising=False)
-    source.set_runtime_main('custom', 'first')
+    monkeypatch.setattr(host, '_read_main_model', live._read_main_model, raising=False)
+    monkeypatch.setattr(host, '_read_main_provider', live._read_main_provider, raising=False)
     provider = LayeredMemoryProvider()
     try:
         provider.initialize('s1', hermes_home=str(tmp_path))
         provider.system.observe('以后请叫我小王。', '好的。')
-        source.set_runtime_main('openrouter', 'second')
+        live.set_runtime_main('openrouter', 'second')
         provider.on_turn_start(1, 'test')  # Actual host hook has no model/client.
         current = provider.system.current_runtime()
         assert current['model'] == 'second'
@@ -288,40 +280,25 @@ def test_directory_provider_reads_actual_source_live_runtime_without_model_kwarg
         assert model.calls and all(call['model'] == 'second' for call in model.calls)
     finally:
         provider.shutdown()
-        source.clear_runtime_main()
+        live.clear_runtime_main()
 
 
-@pytest.mark.parametrize('yaml_text', [
-    'provider: custom\nbase_url: https://example.invalid/v1\nmax_turns: 23\n',
-    'model:\n  default: ${MEMORY_TEST_MODEL}\nagent:\n  max_turns: 19\nmax_turns: 23\n',
-    'model: [broken\n',
+@pytest.mark.parametrize('yaml_text, model, turns', [
+    ('provider: custom\nbase_url: https://example.invalid/v1\nmax_turns: 23\n',
+     {'provider': 'custom', 'base_url': 'https://example.invalid/v1'}, 23),
+    ('model:\n  default: ${MEMORY_TEST_MODEL}\nagent:\n  max_turns: 19\nmax_turns: 23\n',
+     {'default': 'expanded-model'}, 19),
+    ('model: [broken\n', '', 90),
 ])
-def test_config_normalization_matches_source_loader(tmp_path, monkeypatch, yaml_text):
-    from kylinmemory._vendor.kylin_agent_runtime_cli import config as source
-    from kylinmemory._vendor.kylin_agent_runtime_constants import (
-        reset_hermes_home_override,
-        set_hermes_home_override,
-    )
+def test_config_normalization(tmp_path, monkeypatch, yaml_text, model, turns):
     from kylinmemory.common.config import load_config
     monkeypatch.setenv('MEMORY_TEST_MODEL', 'expanded-model')
-    (tmp_path / 'config.yaml').write_text(yaml_text)
-    token = set_hermes_home_override(tmp_path)
-    try:
-        expected = source._load_config_impl(want_deepcopy=True)
-        assert load_config(tmp_path / 'config.yaml') == expected
-    finally:
-        reset_hermes_home_override(token)
-
-
-def test_interrupt_uses_source_thread_signal():
-    from kylinmemory._vendor.tools import interrupt as source
-    from kylinmemory._vendor.tools.interrupt import is_interrupted, set_interrupt
-    set_interrupt(True)
-    try:
-        assert source.is_interrupted() and is_interrupted()
-    finally:
-        set_interrupt(False)
-    assert not source.is_interrupted()
+    path = tmp_path / 'config.yaml'
+    path.write_text(yaml_text)
+    values = load_config(path)
+    assert values['model'] == model
+    assert values['agent']['max_turns'] == turns
+    assert not {'base_url', 'provider', 'max_turns'} & values.keys()
 
 
 def test_memory_system_normalizes_programmatic_legacy_overrides(tmp_path):

@@ -6,6 +6,7 @@ from collections import Counter
 _WORD = re.compile(r'[\u3400-\u9fff]+|[a-zA-Z0-9]+(?:[._/#-][a-zA-Z0-9]+)*|[^\W_]+')
 _BOUNDARY = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[._/#-]')
 _STOP = set("the what are was were how does and for this that did can you my is from with please about "
+            "to of in on an or it be do am me by at as so have has had been would could should some any but ve re ll "
             "什么 如何 哪些 怎么 请问 我们 我的 之前 最近 用户 这个 那个 时候 一下 有什 么是 哪个 么样 是什".split())
 
 

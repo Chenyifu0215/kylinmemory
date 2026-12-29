@@ -60,10 +60,12 @@ def associate(conn, atom, targets):
     )
 
 
-def _neighbors(conn, frontier, valid_at):
+def _neighbors(conn, frontier, valid_at, *, lightweight=False):
     """Stream edges in original frontier order so the global node cap is stable."""
     from itertools import groupby
 
+    columns = ("r.id,r.team_id,r.user_id,r.agent_id,r.task_id,r.session_id,r.type,"
+               "r.created_time,r.valid_from,r.valid_until" if lightweight else "r.*")
     for offset in range(0, len(frontier), 200):
         part = frontier[offset:offset + 200]
         values = ",".join(f"({i},?)" for i in range(len(part)))
@@ -76,21 +78,21 @@ def _neighbors(conn, frontier, valid_at):
                 SELECT pos, node, src_id, weight
                 FROM anchors JOIN l1_edges ON dst_id=node WHERE created_time<=?
             )
-            SELECT r.*, a.weight, a.node AS anchor
+            SELECT {columns}, a.weight, a.node AS anchor
             FROM adjacent a JOIN l1_records r ON r.id=a.neighbor
             ORDER BY a.pos, a.weight DESC, r.id
         """, (*part, valid_at, valid_at))
         yield from groupby(rows, key=lambda row: row["anchor"])
 
 
-def expand(conn, seeds, allowed, valid_at, size=128):
+def expand(conn, seeds, allowed, valid_at, size=128, *, lightweight=False):
     """Expand two hops, filtering each endpoint before traversing it."""
     nodes = dict(seeds)
     edges = defaultdict(dict)
     frontier = list(nodes)
     for _ in range(2):
         following = []
-        for node, rows in _neighbors(conn, frontier, valid_at):
+        for node, rows in _neighbors(conn, frontier, valid_at, lightweight=lightweight):
             for row in rows:
                 key = row['id']
                 if key not in nodes:

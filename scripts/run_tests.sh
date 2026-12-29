@@ -26,10 +26,10 @@ modules=()
 for package in src/kylinmemory/*/__init__.py; do
   directory=${package%/*}
   name=${directory##*/}
-  case $name in _vendor|integration|plugin_template) continue ;; esac
+  case $name in integration|plugin_template) continue ;; esac
   modules+=("$name")
 done
-extra_suites=(integration regression vendor)
+extra_suites=(integration regression)
 case $mode in
   --help|-h)
     cat <<'HELP'
