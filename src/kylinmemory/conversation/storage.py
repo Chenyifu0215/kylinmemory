@@ -57,14 +57,13 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
     """
     SQLite-backed session storage with FTS5 search.
 
-    Thread-safe for the common gateway pattern (multiple reader threads,
-    single writer via WAL mode). Each method opens its own cursor.
+    Multiple threads can share a session database. Each method opens its
+    own cursor, and SQLite serializes writes.
     """
 
     # ── Write-contention tuning ──
-    # With multiple hermes processes (gateway + CLI sessions + worktree agents)
-    # all sharing one state.db, WAL write-lock contention causes visible TUI
-    # freezes.  SQLite's built-in busy handler uses a deterministic sleep
+    # When processes share a database, writers may compete for the WAL
+    # write lock. SQLite's built-in busy handler uses a deterministic sleep
     # schedule that causes convoy effects under high concurrency.
     #
     # Instead, we keep the SQLite timeout short (1s) and handle retries at the
@@ -101,18 +100,8 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._init_schema()
         except Exception as exc:
-            # Capture the cause so /resume and friends can surface WHY the
-            # session DB is unavailable instead of a bare "Session database
-            # not available."  Callers that catch this exception keep their
-            # existing ``self._session_db = None`` degradation path.
-            #
-            # Note: we deliberately do NOT clear _last_init_error on the
-            # success path (no else branch).  In multi-threaded callers
-            # (gateway, web_server per-request SessionDB()), a concurrent
-            # successful open racing past this failure would erase the
-            # cause that another thread's /resume is about to format.
-            # Tests that need to reset the state can call
-            # ``kylinmemory.conversation.storage._set_last_init_error(None)`` explicitly.
+            # Keep the cause for format_session_db_unavailable(). A successful
+            # open on another thread must not clear it before the caller reads it.
             if self._RECORD_SESSION_INIT_ERROR:
                 _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
@@ -289,7 +278,7 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
                         # Expected: "duplicate column name" from a race or
                         # re-run.  Unexpected: "Cannot add a NOT NULL column
                         # with default value NULL" from a schema mistake.
-                        # Log at DEBUG so it's visible in agent.log.
+                        # Keep schema reconciliation details available for debugging.
                         logger.debug(
                             "reconcile %s.%s: %s", table_name, col_name, exc,
                         )
@@ -545,7 +534,7 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
 
         Cleans up ``{session_id}.json``, ``{session_id}.jsonl``,
         ``{session_id}-details.log``, ``{session_id}-usage.log``, and any
-        ``request_dump_{session_id}_*.json`` files left by the gateway.
+        ``request_dump_{session_id}_*.json`` request dumps.
         Silently skips files that don't exist and swallows OSError so a
         filesystem hiccup never blocks a DB operation.
         """
@@ -700,8 +689,7 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
         VACUUM rewrites the entire DB, so it's expensive (seconds per
         100MB) and cannot run inside a transaction. It also acquires an
         exclusive lock, so callers must ensure no other writers are
-        active. Safe to call at startup before the gateway/CLI starts
-        serving traffic.
+        active. Schedule it before writes begin or during a maintenance window.
         """
         # VACUUM cannot be executed inside a transaction.
         with self._lock:
@@ -722,8 +710,8 @@ class SessionDB(SessionMixin, MessageMixin, SearchMixin, TaskRunMixin, TopicMixi
         """Idempotent auto-maintenance: prune old sessions + optional VACUUM.
 
         Records the last run timestamp in state_meta so subsequent calls
-        within ``min_interval_hours`` no-op. Designed to be called once at
-        startup from long-lived entrypoints (CLI, gateway, cron scheduler).
+        within ``min_interval_hours`` skip maintenance. Long-running processes
+        can call this during startup before accepting writes.
 
         When *sessions_dir* is provided, on-disk transcript files
         (``.json`` / ``.jsonl`` / ``request_dump_*``) for pruned sessions

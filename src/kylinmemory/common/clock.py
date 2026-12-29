@@ -1,16 +1,18 @@
 """
-Timezone-aware clock for Hermes.
+Timezone-aware clock for KylinMemory.
 
 Provides a single ``now()`` helper that returns a timezone-aware datetime
 based on the user's configured IANA timezone (e.g. ``Asia/Kolkata``).
 
 Resolution order:
   1. ``HERMES_TIMEZONE`` environment variable
-  2. ``timezone`` key in ``~/.kylin-agent-runtime/config.yaml``
+  2. ``timezone`` in the file returned by ``get_config_path()``. The active
+     runtime directory takes precedence, followed by ``KYLINMEMORY_HOME``,
+     ``HERMES_HOME`` and finally ``~/.kylinmemory/`` (default file:
+     ``~/.kylinmemory/config.yaml``).
   3. Falls back to the server's local time (``datetime.now().astimezone()``)
 
-Invalid timezone values log a warning and fall back safely — Hermes never
-crashes due to a bad timezone string.
+Invalid timezone names trigger a warning and fall back to local time.
 """
 
 import logging
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
-    # Python 3.8 fallback (shouldn't be needed — Hermes requires 3.9+)
+    # Legacy fallback. Supported Python versions (3.11+) include zoneinfo.
     from backports.zoneinfo import ZoneInfo  # type: ignore[no-redef]
 
 # Cached state — resolved once, reused on every call.

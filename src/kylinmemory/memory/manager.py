@@ -1,16 +1,12 @@
 """MemoryManager — orchestrates the single active memory provider for the agent.
 
-Single integration point in run_agent.py. Replaces scattered per-backend
-code with one manager that delegates to the active provider.
-
 Only ONE memory provider is allowed at a time (first registered wins) —
 attempting to register any second provider is rejected with a warning. This
 prevents duplicate prompt/recall token overhead, tool schema bloat, and
 conflicting memory backends.
 
-Usage in run_agent.py:
+Example integration:
     self._memory_manager = MemoryManager()
-    # Only ONE of these:
     self._memory_manager.add_provider(plugin_provider)
 
     # System prompt

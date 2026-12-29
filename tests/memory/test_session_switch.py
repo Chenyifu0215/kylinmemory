@@ -161,11 +161,9 @@ def test_manager_reset_flag_preserved():
 
 
 def test_sync_all_propagates_session_id_to_providers():
-    """run_agent.py's sync_all call must pass session_id through to providers.
+    """MemoryManager.sync_all forwards the current session_id to sync_turn.
 
-    Without this, a provider that updates _session_id defensively in
-    sync_turn (as Hindsight does at hindsight/__init__.py:1199) never
-    sees the new id and keeps writing under the old one.
+    Providers need this ID to avoid writing to the previous session.
     """
     mm = MemoryManager()
     p = _RecordingProvider()

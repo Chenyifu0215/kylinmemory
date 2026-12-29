@@ -378,10 +378,14 @@ bash tests/run_tests.sh --module integration -q
 
 ### 离线评测
 
+在项目根目录运行以下命令。示例使用 uv 加载当前项目，请将数据集路径和 `my_eval_backend` 替换为实际路径和评测后端模块名。
+
 ```bash
-python tests/benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
-python tests/benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
+uv run --locked --extra dev python tests/benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
+uv run --locked --extra dev python tests/benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
 ```
+
+如果已安装依赖，只想直接加载当前源码，可在 Bash 中将命令开头的 `uv run --locked --extra dev python` 换成 `PYTHONPATH=src python`。两种方式都需要当前 Python 环境能导入评测后端。
 
 - **多跳对照**　`--compare-multi-hop` 在同一版本、同一份记忆上分别关闭和开启图谱召回，每题调用答题后端两次。
 - **评测后端**　`--backend` 指定可导入的 Python 模块，必须提供 `answer(question, context)` 和 `count_tokens(text)`，可选提供 `is_correct(prediction, expected)` 与 `make_memory(home, session_id)`。

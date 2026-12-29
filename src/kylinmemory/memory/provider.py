@@ -5,11 +5,10 @@ The MemoryManager enforces a single-provider limit (first registered wins) to
 prevent duplicate prompt/recall token overhead, tool schema bloat, and
 conflicting memory backends.
 
-Registration:
-  Plugins ship in plugins/memory/<name>/ and are activated via
-  the memory.provider config key.
+The standalone runtime registers the active provider with
+``MemoryManager.add_provider()`` and calls ``initialize_all()``.
 
-Lifecycle (called by MemoryManager, wired in run_agent.py):
+Provider lifecycle:
   initialize()          — connect, create resources, warm up
   system_prompt_block()  — static text for the system prompt
   prefetch(query)        — background recall before each turn
@@ -62,8 +61,8 @@ class MemoryProvider(ABC):
         establish connections, start background threads, etc.
 
         kwargs always include:
-          - hermes_home (str): The active HERMES_HOME directory path. Use this
-            for profile-scoped storage instead of hardcoding ``~/.kylin-agent-runtime``.
+          - hermes_home (str): Active data directory supplied by the runtime
+            or host. Use this path for profile-scoped storage.
           - platform (str): "cli", "telegram", "discord", "cron", etc.
 
         kwargs may also include:
@@ -236,7 +235,7 @@ class MemoryProvider(ABC):
     def get_config_schema(self) -> List[Dict[str, Any]]:
         """Return config fields this provider needs for setup.
 
-        Used by 'kylin-agent-runtime memory setup' to walk the user through configuration.
+        A host can use this schema to collect provider settings.
         Each field is a dict with:
           key:         config key name (e.g. 'api_key', 'mode')
           description: human-readable description
@@ -254,9 +253,9 @@ class MemoryProvider(ABC):
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
         """Write non-secret config to the provider's native location.
 
-        Called by 'kylin-agent-runtime memory setup' after collecting user inputs.
+        A host can call this hook after collecting the provider settings.
         ``values`` contains only non-secret fields (secrets go to .env).
-        ``hermes_home`` is the active HERMES_HOME directory path.
+        ``hermes_home`` is the active data directory supplied by the caller.
 
         Providers with native config files (JSON, YAML) should override
         this to write to their expected location. Providers that use only

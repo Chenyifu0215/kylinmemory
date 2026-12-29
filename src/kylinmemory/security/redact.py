@@ -1,7 +1,7 @@
 """Regex-based secret redaction for logs and tool output.
 
 Applies pattern matching to mask API keys, tokens, and credentials
-before they reach log files, verbose output, or gateway logs.
+before they reach logs or tool output.
 
 Short tokens (< 18 chars) are fully masked. Longer tokens preserve
 the first 6 and last 4 characters for debuggability.
@@ -55,15 +55,8 @@ _SENSITIVE_BODY_KEYS = frozenset({
     "key",
 })
 
-# Snapshot at import time so runtime env mutations (e.g. LLM-generated
-# `export HERMES_REDACT_SECRETS=false`) cannot disable redaction
-# mid-session.  ON by default — secure default per issue #17691. Users who
-# need raw credential values in tool output (e.g. working on the redactor
-# itself) can opt out via `security.redact_secrets: false` in config.yaml
-# (bridged to this env var in kylin_agent_runtime_cli/main.py, gateway/run.py, and
-# cli.py) or `HERMES_REDACT_SECRETS=false` in ~/.kylin-agent-runtime/.env. An opt-out
-# warning is logged at gateway and CLI startup so operators see the
-# downgrade — see `_log_redaction_status()` in gateway/run.py and cli.py.
+# Redaction defaults to on. Read HERMES_REDACT_SECRETS once at import
+# so later environment changes cannot disable it mid-session.
 _REDACT_ENABLED = os.getenv("HERMES_REDACT_SECRETS", "true").lower() in {"1", "true", "yes", "on"}
 
 # Known API key prefixes -- match the prefix + contiguous token chars
@@ -199,18 +192,12 @@ def mask_secret(
 ) -> str:
     """Mask a secret for display, preserving ``head`` and ``tail`` characters.
 
-    Canonical helper for display-time redaction across Hermes — used by
-    ``kylin-agent-runtime config``, ``kylin-agent-runtime status``, ``hermes dump``, and anywhere
-    a secret needs to be shown truncated for debuggability while still
-    keeping the bulk hidden.
-
     Args:
         value:       The secret to mask. ``None``/empty returns ``empty``.
         head:        Leading characters to preserve. Default 4.
         tail:        Trailing characters to preserve. Default 4.
-        floor:       Values shorter than ``head + tail + floor_margin`` are
-                     fully masked (returns ``placeholder``). Default 12 —
-                     matches the existing config/status/dump convention.
+        floor:       Non-empty values shorter than this length are fully
+                     masked with ``placeholder``. Default 12.
         placeholder: Value returned for too-short inputs. Default ``"***"``.
         empty:       Value returned when ``value`` is falsy (None, ""). The
                      caller can override this to e.g. ``color("(not set)",
@@ -313,7 +300,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     """Apply all redaction patterns to a block of text.
 
     Safe to call on any string -- non-matching text passes through unchanged.
-    Disabled by default — enable via security.redact_secrets: true in config.yaml.
+    Enabled by default. The module reads ``HERMES_REDACT_SECRETS`` at import time.
     Set force=True for safety boundaries that must never return raw secrets
     regardless of the user's global logging redaction preference.
 
@@ -322,14 +309,8 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     constants, "apiKey": "test" fixtures). Prefix patterns, auth headers,
     private keys, DB connstrings, JWTs, and URL secrets are still redacted.
 
-    Performance: each regex pattern is gated behind a cheap substring
-    pre-check (e.g. ``"=" in text`` for ENV assignments, ``"://" in text``
-    for URLs, ``"eyJ" in text`` for JWTs). On a typical hermes log line
-    (no secrets) this drops the 13-pattern scan from ~5.6us to ~1.8us per
-    record (-68%). The pre-checks are conservative — false positives
-    still run the full regex, which then doesn't match. False negatives
-    are impossible because every regex requires the gated substring to
-    match.
+    Cheap substring checks skip regex searches when the corresponding
+    markers are absent.
     """
     if text is None:
         return None
