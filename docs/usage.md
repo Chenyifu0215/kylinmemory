@@ -361,8 +361,8 @@ bash scripts/run_tests.sh --module integration -q
 ### 离线评测
 
 ```bash
-python benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
-python benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
+python tests/benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
+python tests/benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
 ```
 
 - **多跳对照**　`--compare-multi-hop` 在同一版本、同一份记忆上分别关闭和开启图谱召回，每题调用答题后端两次。
