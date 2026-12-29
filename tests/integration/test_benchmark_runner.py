@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 
 def test_dataset_replay_and_metrics(monkeypatch):
-    path = Path(__file__).resolve().parents[2] / 'benchmarks/evaluate.py'
+    path = Path(__file__).resolve().parents[1] / 'benchmarks/evaluate.py'
     spec = importlib.util.spec_from_file_location('memory_benchmark', path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
