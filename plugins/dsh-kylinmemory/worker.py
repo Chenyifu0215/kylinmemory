@@ -296,6 +296,7 @@ if __name__ == "__main__":
     else:
         worker = Worker(sys.argv[1])
         try:
+            print('{"ready":true}', flush=True)
             serve(worker)
         finally:
             worker.close()

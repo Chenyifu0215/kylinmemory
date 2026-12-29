@@ -2,27 +2,28 @@
 
 Windows x64 的 DSH Host 插件。普通聊天自动检索和记录，无需 Skill、MCP 或额外的 Node 依赖。开发目标为 DSH NEXT 2.0.24-next。使用当前分支随附的 Python 引擎。
 
-**0.5.0 默认启用四层记忆。** 插件在本地保存 L0 对话，复用当前 DSH 会话模型进行 L1 事实提取与冲突消解、L2 场景归纳、L3 用户画像更新。无需另配密钥或 Embedding。L3 画像加密保存，仓库已包含加密依赖。
+**0.6.0 默认启用四层记忆。** 插件在本地保存 L0 对话，复用当前 DSH 会话模型进行 L1 事实提取与冲突消解、L2 场景归纳、L3 用户画像更新。无需另配密钥或 Embedding。L3 画像加密保存，首次启动自动安装加密依赖。
 
 **升级前请注意费用和数据范围。** 一轮对话可能发起多次额外请求。当前模型服务商可能收到相关对话、历史事实、场景摘要或正文、画像内容和证据。加密保护磁盘中的画像文件，画像用于推理时仍会解密。若只想在本地保存和检索，请在启动前建立下文的 `offline.flag`。
 
-**从旧版升级**请先退出 DSH 并备份数据目录，更新完整分支并确认 Python 版本后重启 DSH。请保留每个工作区的 `user_profile/profile.key`。旧虚拟环境不再使用，可暂时保留。已有数据会沿用，当前会话尚未处理的对话可能在下次提交时补提取。不会批量回填所有旧会话。原有 `offline.flag` 和 `model.yaml` 仍按原优先级生效。
+**从旧版升级**请先退出 DSH 并备份数据目录，更新完整分支并确认 Python 版本后重启 DSH。请保留每个工作区的 `user_profile/profile.key`。升级到 0.6.0 后首次启动需要联网安装依赖。已有数据会沿用，当前会话尚未处理的对话可能在下次提交时补提取。不会批量回填所有旧会话。原有 `offline.flag` 和 `model.yaml` 仍按原优先级生效。
 
 **安装前请确认记忆范围。** 插件启用后作用于当前 DSH 配置中的所有有工作目录的主会话。不同工作目录使用不同数据库，同一目录内的会话可以互相召回。它会在本地保存正常完成的用户文本和最后一条助手回复。命中片段会进入 DSH 会话日志和当前模型请求，可能随请求发送给模型提供方。内置脱敏仅尽力过滤常见敏感字段，请避免输入密钥或机密内容。
 
 ## 给 DSH AI 的安装步骤
 
 1. 把仓库分支克隆到用户指定的**长期保留**目录。已有同名目录时先检查来源和未提交更改，切勿覆盖用户文件。无需修改 DSH 安装目录或手工编辑其配置。
-2. 请用户安装标准版 **CPython 3.13.x（Windows x64 / AMD64）**，保留 `py` 启动器或将该版本的 `python.exe` 加入 PATH，安装后重启 DSH。支持 3.13 系列补丁更新。其他小版本、32 位、原生 ARM64、自由线程版和调试版不适用。完整仓库已包含依赖，无需 pip、虚拟环境或安装脚本。
+2. 请用户安装标准版 **CPython 3.11+（Windows x64 / AMD64）**，保留 `py` 启动器或将该版本的 `python.exe` 加入 PATH，安装后重启 DSH。请使用有匹配二进制依赖的标准 x64 版本。首次启动会自动创建隔离环境并联网安装依赖，无需手动运行安装脚本。
 
 ```powershell
-git clone --branch dsh-kylinmemory --single-branch https://github.com/Chenyifu0215/kylinmemory.git dsh-kylinmemory
+git clone --depth 1 --branch dsh-kylinmemory --single-branch https://github.com/Chenyifu0215/kylinmemory.git dsh-kylinmemory
 Set-Location .\dsh-kylinmemory
-.\kylinmemory.cmd --self-test
 (Resolve-Path .\plugins\dsh-kylinmemory).Path
 ```
 
-已有本分支时直接在仓库根目录执行最后两行。自检应输出 `Windows self-test passed`，不访问模型。请保留整个仓库，插件启动时会加载上层目录中的 `src` 和 `windows/runtime`。
+已有本分支时直接在仓库根目录执行最后一行。请保留整个仓库，插件需要上层的 `src` 和 `windows` 目录。
+
+环境位于 `%LOCALAPPDATA%\KylinMemory\envs`，与 CLI 共用。更换 Python 或依赖清单更新时自动准备新环境。安装期间聊天仍可继续，历史召回可能暂时不可用。首次准备完成前请保持 DSH 运行。若安装失败，检查网络与目录权限后重启 DSH，或在仓库根目录执行 `.\kylinmemory.cmd --self-test` 查看详情并重试。自检不调用模型。
 
 数据目录默认为 `%LOCALAPPDATA%\KylinMemory\DSH`。若要切换位置，请先备份数据，将 Windows 用户环境变量 `KYLINMEMORY_DSH_ROOT` 设为可写的专用绝对路径并重启 DSH。
 

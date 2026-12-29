@@ -1,6 +1,6 @@
 # kylinmemory
 
-> **DSH NEXT 插件分支** · [Windows 安装与 DSH AI 操作说明](plugins/dsh-kylinmemory/README.md)。插件目录为 `plugins/dsh-kylinmemory`。安装标准 CPython 3.13.x Windows x64，保留完整仓库，由 DSH 插件管理器链接此目录。无需安装 Python 依赖。
+> **DSH NEXT 插件分支** · [Windows 安装与 DSH AI 操作说明](plugins/dsh-kylinmemory/README.md)。插件目录为 `plugins/dsh-kylinmemory`。安装标准 CPython 3.11+ Windows x64，保留完整仓库，由 DSH 插件管理器链接此目录。首次启动自动联网安装依赖。
 
 **给 AI 助手加上可追溯的跨会话记忆。** 用户今天说「以后请叫我小王」，明天开启新会话时，应用仍能查到这条偏好，并能定位它出自哪一条原始消息。
 
@@ -23,7 +23,7 @@ kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Pyth
 
 ### 1. 安装
 
-**Windows 免装依赖**　请安装标准版 **CPython 3.13.x（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
+**Windows 自动安装依赖**　请安装标准版 **CPython 3.11+（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
 
 ```powershell
 .\kylinmemory.cmd --self-test
@@ -31,7 +31,11 @@ kylinmemory 是一个独立的本地四层记忆组件，既可直接嵌入 Pyth
 .\kylinmemory.cmd --profile-cli --help
 ```
 
-自检在本地运行，无需密钥。仓库的 `windows/runtime` 已含全部运行依赖，无需 pip 或虚拟环境。下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。此入口支持 3.13 系列补丁升级，其他 Python 小版本、32 位、原生 ARM64、自由线程版和调试版请按源码方式安装。
+首次启动需要联网。程序在 `%LOCALAPPDATA%\KylinMemory\envs` 自动创建隔离环境，按锁定版本下载并校验全部运行依赖。无需手动执行 pip 或激活环境。自检不调用模型，也不需要密钥。
+
+再次启动直接复用环境，断网也可读写本地记忆。更换 Python 版本或安装位置、更新依赖清单后会自动准备新环境。首次安装失败时，检查网络和目录权限后重新运行即可。支持标准 Windows x64 Python，具体版本需有匹配的第三方二进制包。其他平台请按源码方式安装。
+
+下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。
 
 **源码安装（其他平台或 Python API）**
 

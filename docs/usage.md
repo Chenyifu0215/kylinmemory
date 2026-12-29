@@ -4,7 +4,7 @@
 
 ## 安装
 
-**Windows 免装依赖**　请安装标准版 **CPython 3.13.x（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
+**Windows 自动安装依赖**　请安装标准版 **CPython 3.11+（Windows x64 / AMD64）**，保留 Python 启动器 `py`，或将该版本的 `python.exe` 加入 PATH。下载完整仓库后，在根目录打开 PowerShell：
 
 ```powershell
 .\kylinmemory.cmd --self-test
@@ -12,7 +12,11 @@
 .\kylinmemory.cmd --profile-cli --help
 ```
 
-自检在本地运行，无需密钥。仓库的 `windows/runtime` 已含全部运行依赖，无需 pip 或虚拟环境。下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。此入口支持 3.13 系列补丁升级，其他 Python 小版本、32 位、原生 ARM64、自由线程版和调试版请按源码方式安装。
+首次启动需要联网。程序在 `%LOCALAPPDATA%\KylinMemory\envs` 自动创建隔离环境，按锁定版本下载并校验全部运行依赖。无需手动执行 pip 或激活环境。自检不调用模型，也不需要密钥。
+
+再次启动直接复用环境，断网也可读写本地记忆。更换 Python 版本或安装位置、更新依赖清单后会自动准备新环境。首次安装失败时，检查网络和目录权限后重新运行即可。支持标准 Windows x64 Python，具体版本需有匹配的第三方二进制包。其他平台请按源码方式安装。
+
+下文的 `kylinmemory` 和 `kylinmemory-profile` 分别换成 `.\kylinmemory.cmd` 和 `.\kylinmemory.cmd --profile-cli`。
 
 **源码安装（其他平台或 Python API）**
 
@@ -403,4 +407,8 @@ python benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my
 
 ### 维护 Windows 依赖
 
-维护者在更新 `uv.lock` 后运行 `python scripts/build_windows_runtime.py`，用 uv 按锁文件校验 Windows x64 的 full 依赖，输出到新的 `build/windows-runtime`。检查差异后用该目录完整替换 `windows/runtime`，保留各包的许可证和元数据。使用 `git add -f windows/runtime` 纳入证书和扩展模块，在 Windows 上执行 `.\kylinmemory.cmd --self-test` 和读写验证。普通用户无需执行此步骤。
+更新 `uv.lock` 后，维护者在仓库根目录运行以下命令，提交生成的版本和哈希清单。Windows 用户无需安装 uv。
+
+```bash
+uv export --locked --extra full --no-emit-project -o windows/requirements.txt
+```

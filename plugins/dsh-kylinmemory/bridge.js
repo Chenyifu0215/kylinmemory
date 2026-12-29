@@ -15,7 +15,7 @@ function interpreter(python) {
     .filter(d => path.isAbsolute(d))
   for (const name of ['py.exe', 'python.exe']) {
     const exe = dirs.map(d => path.join(d, name)).find(file => existsSync(file))
-    if (exe) return [exe, name === 'py.exe' ? ['-3.13', ...flags] : flags]
+    if (exe) return [exe, name === 'py.exe' ? ['-3', ...flags] : flags]
   }
   return [null, []]
 }
@@ -37,18 +37,19 @@ export class Bridge {
     const [exe, flags] = interpreter(this.python)
     if (!exe) {
       this.retryAt = Date.now() + 3000
-      this.warn('Install standard Windows x64 Python 3.13 with py.exe or python.exe on PATH')
+      this.warn('Install standard Windows x64 Python 3.11+ with py.exe or python.exe on PATH')
       return
     }
     const proc = spawn(exe, [...flags, '-I', '-u', '-X', 'utf8', worker, this.home],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     this.child = proc
+    this.ready = false
     const fail = () => {
       if (this.child !== proc) return
       this.child = null
       this.retryAt = Date.now() + 3000
       for (const { finish } of this.pending.values()) finish(null)
-      if (!this.stopped) this.warn('worker unavailable; check Python 3.13 x64 and run kylinmemory.cmd --self-test')
+      if (!this.stopped) this.warn('worker unavailable; check Python 3.11+ x64 and network on first start, then run kylinmemory.cmd --self-test')
       if (proc.exitCode === null) proc.kill()
     }
     proc.once('error', fail)
@@ -60,6 +61,11 @@ export class Bridge {
       if (proc !== this.child) return
       let reply
       try { reply = JSON.parse(line) } catch { return }
+      if (reply?.ready === true) {
+        this.ready = true
+        for (const request of this.pending.values()) request.onReady()
+        return
+      }
       const pending = this.pending.get(reply?.id)
       if (reply.call) {
         // Bind model access to the originating request and worker generation.
@@ -92,11 +98,19 @@ export class Bridge {
         this.pending.delete(id)
         resolve(result)
       }
-      const timer = setTimeout(() => {
+      const expire = () => {
         finish(null)
         if (method !== 'context' && method !== 'process' && proc === this.child) proc.kill()
-      }, timeout)
-      this.pending.set(id, { finish, run, signal: controller.signal })
+      }
+      // Keep foreground recall bounded. Background writes can wait for first-run pip.
+      const waitForSetup = !this.ready && method !== 'context'
+      let timer = setTimeout(expire, waitForSetup ? 600000 : timeout)
+      const onReady = () => {
+        if (!waitForSetup) return
+        clearTimeout(timer)
+        timer = setTimeout(expire, timeout)
+      }
+      this.pending.set(id, { finish, run, signal: controller.signal, onReady })
       proc.stdin.write(JSON.stringify({ id, method, params }) + '\n')
     })
   }

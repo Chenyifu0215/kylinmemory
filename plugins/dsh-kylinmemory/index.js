@@ -54,7 +54,7 @@ export function attach(ctx, bridge, warn, lifetime = new AbortController().signa
       const run = (task, signal) => complete(ctx.llm, route, sessionId, task,
         AbortSignal.any([signal, lifetime, AbortSignal.timeout(90000)]))
       const result = await bridge.request('process', ids, 600000, run)
-      if (result?.profileEnabled === false) warn('profile unavailable; check windows/runtime with kylinmemory.cmd --self-test')
+      if (result?.profileEnabled === false) warn('profile unavailable; run kylinmemory.cmd --self-test')
       else if (!result?.ok) warn('memory processing incomplete, local history retained')
     } catch {
       warn(saved ? 'memory processing failed, local history retained' : 'observe failed')
