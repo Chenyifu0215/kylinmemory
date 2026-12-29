@@ -1,2 +1,4 @@
 * text=auto
 *.sh text eol=lf
+*.cmd text eol=crlf
+windows/runtime/** -text -diff linguist-vendored

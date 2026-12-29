@@ -70,7 +70,7 @@ test('a failed recall leaves the original prompt intact', async () => {
 
 test('JSONL survives session changes, isolates workspaces and restarts after child exit', async t => {
   const python = process.env.KYLIN_TEST_PYTHON
-  assert.ok(python, 'Set KYLIN_TEST_PYTHON to the installed Python executable')
+  if (process.platform !== 'win32') assert.ok(python, 'Set KYLIN_TEST_PYTHON to the installed Python executable')
   const home = await mkdtemp(join(tmpdir(), 'kylin dsh-'))
   const warnings = []
   const bridge = new Bridge(python, home, message => warnings.push(message))

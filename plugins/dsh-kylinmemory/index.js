@@ -54,7 +54,7 @@ export function attach(ctx, bridge, warn, lifetime = new AbortController().signa
       const run = (task, signal) => complete(ctx.llm, route, sessionId, task,
         AbortSignal.any([signal, lifetime, AbortSignal.timeout(90000)]))
       const result = await bridge.request('process', ids, 600000, run)
-      if (result?.profileEnabled === false) warn('profile unavailable; rerun setup.ps1 to install encryption support')
+      if (result?.profileEnabled === false) warn('profile unavailable; check windows/runtime with kylinmemory.cmd --self-test')
       else if (!result?.ok) warn('memory processing incomplete, local history retained')
     } catch {
       warn(saved ? 'memory processing failed, local history retained' : 'observe failed')
@@ -119,9 +119,8 @@ export function apply(ctx) {
   const root = custom || path.join(process.env.LOCALAPPDATA || path.join(homedir(), '.local', 'share'),
     'KylinMemory', 'DSH')
   const profile = process.env.DSH_PROFILE_DIR || process.env.DSH_PROFILE || 'desktop'
-  const python = path.join(root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
   const warn = message => console.warn('[kylinmemory]', message)
-  const bridge = new Bridge(python, path.join(root, 'profiles', digest(profile)), warn)
+  const bridge = new Bridge(null, path.join(root, 'profiles', digest(profile)), warn)
   const lifetime = new AbortController()
   ctx.effect(() => {
     bridge.start()

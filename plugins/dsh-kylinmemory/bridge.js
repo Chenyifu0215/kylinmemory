@@ -1,8 +1,24 @@
+import { existsSync } from 'node:fs'
+import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const worker = fileURLToPath(new URL('./worker.py', import.meta.url))
+
+function interpreter(python) {
+  if (process.platform !== 'win32') return [python || 'python3', []]
+  const flags = ['-S', '-B']
+  if (python) return [python, flags]
+  // Only search absolute PATH entries. DSH may be running inside an unrelated project.
+  const dirs = (process.env.PATH || '').split(';').map(d => d.replace(/^"|"$/g, ''))
+    .filter(d => path.isAbsolute(d))
+  for (const name of ['py.exe', 'python.exe']) {
+    const exe = dirs.map(d => path.join(d, name)).find(file => existsSync(file))
+    if (exe) return [exe, name === 'py.exe' ? ['-3.13', ...flags] : flags]
+  }
+  return [null, []]
+}
 
 // One ordered JSONL stream. Timed-out reads are ignored, never attached to a later turn.
 export class Bridge {
@@ -18,7 +34,13 @@ export class Bridge {
 
   start() {
     if (this.stopped || this.child || Date.now() < this.retryAt) return
-    const proc = spawn(this.python, ['-I', '-u', '-X', 'utf8', worker, this.home],
+    const [exe, flags] = interpreter(this.python)
+    if (!exe) {
+      this.retryAt = Date.now() + 3000
+      this.warn('Install standard Windows x64 Python 3.13 with py.exe or python.exe on PATH')
+      return
+    }
+    const proc = spawn(exe, [...flags, '-I', '-u', '-X', 'utf8', worker, this.home],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     this.child = proc
     const fail = () => {
@@ -26,7 +48,7 @@ export class Bridge {
       this.child = null
       this.retryAt = Date.now() + 3000
       for (const { finish } of this.pending.values()) finish(null)
-      if (!this.stopped) this.warn('worker unavailable; check setup.ps1')
+      if (!this.stopped) this.warn('worker unavailable; check Python 3.13 x64 and run kylinmemory.cmd --self-test')
       if (proc.exitCode === null) proc.kill()
     }
     proc.once('error', fail)

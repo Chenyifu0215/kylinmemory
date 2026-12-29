@@ -10,6 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+if sys.platform == "win32" and __name__ == "__main__":
+    import runpy
+
+    launcher = Path(__file__).resolve().parents[2] / "windows" / "launch.py"
+    runpy.run_path(str(launcher))["activate"]()
+
 from kylinmemory import MemorySystem
 from kylinmemory.retrieval.router import QueryRouter
 from kylinmemory.security.redact import redact_sensitive_text
