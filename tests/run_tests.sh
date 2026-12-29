@@ -33,21 +33,21 @@ extra_suites=(integration regression)
 case $mode in
   --help|-h)
     cat <<'HELP'
-Usage: bash scripts/run_tests.sh [pytest options or paths]
-       bash scripts/run_tests.sh --unit NAME|all [pytest options]
-       bash scripts/run_tests.sh --module NAME|all [pytest options]
-       bash scripts/run_tests.sh --list
+Usage: bash tests/run_tests.sh [pytest options or paths]
+       bash tests/run_tests.sh --unit NAME|all [pytest options]
+       bash tests/run_tests.sh --module NAME|all [pytest options]
+       bash tests/run_tests.sh --list
 
   --unit    Run focused tests without loading the full memory runtime.
   --module  Run every test in a module directory, including integration cases.
   all       Run each selected suite in a fresh process and report failures.
 
 Examples:
-  bash scripts/run_tests.sh --unit retrieval -q
-  bash scripts/run_tests.sh --module interfaces -q
-  bash scripts/run_tests.sh --module all -q
-  bash scripts/run_tests.sh -q
-  bash scripts/run_tests.sh -- --help    # pytest help
+  bash tests/run_tests.sh --unit retrieval -q
+  bash tests/run_tests.sh --module interfaces -q
+  bash tests/run_tests.sh --module all -q
+  bash tests/run_tests.sh -q
+  bash tests/run_tests.sh -- --help    # pytest help
 HELP
     exit 0 ;;
   --list)
