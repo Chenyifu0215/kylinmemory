@@ -32,15 +32,35 @@ python -m pip install '.[crypto]'
 
 - **数据目录**　默认使用 `~/.kylinmemory/`。CLI 用 `--home`，Python 用 `home=`，环境变量用 `KYLINMEMORY_HOME`，也兼容 `HERMES_HOME`。
 - **离线使用**　保存对话和查询本地记忆无需模型。
-- **自动提取**　在数据目录的 `config.yaml` 中配置支持工具调用的模型。完整示例见 [config.yaml](../examples/config.yaml)。
+- **自动提取**　将下面的模板复制到数据目录的 `config.yaml`，把 `model` 下的模型名和服务地址换成实际值。模型需支持工具调用。
 
 ```yaml
 model:
   provider: custom
-  model: your-model-name
-  base_url: https://your-model-service.example/v1
+  model: your-competition-model
+  base_url: https://your-inference-service.example/v1
   api_mode: chat_completions
   api_key_env: OPENAI_API_KEY
+
+auxiliary:
+  atom_memory:
+    provider: auto
+    model: ""
+
+memory:
+  atom:
+    enabled: true
+    prompt_mode: chat
+    every_n_conversations: 3
+    enable_warmup: true
+    retrieval:
+      enable_l0_recall: true
+      llm_assist:
+        enabled: false
+        learn_keywords: false  # 开启后，改写成功时可保存查询词
+
+user_profile:
+  enabled: true
 ```
 
 Chat Completions 地址只填域名时会自动补 `/v1`，已有路径保持原样。密钥可写入同目录的 `.env`，例如 `OPENAI_API_KEY=your-api-key`。同名环境变量优先。
