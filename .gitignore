@@ -19,6 +19,10 @@ __pycache__/
 /htmlcov/
 /coverage.xml
 
+# Installed third-party dependencies
+/windows/runtime/
+node_modules/
+
 # Local configuration and credentials (keep distributable examples)
 .env
 .env.*
