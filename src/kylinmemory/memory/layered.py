@@ -21,6 +21,7 @@ from kylinmemory.conversation.recorder import L0Recorder
 from kylinmemory.pipeline.manager import MemoryPipelineManager
 from kylinmemory.memory.provider import MemoryProvider
 from kylinmemory.retrieval.router import QueryRouter
+from kylinmemory.retrieval.packer import pack_context
 from kylinmemory.common.config import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,7 @@ def _candidate_to_atom(candidate: Any, *, session_id: str, mode: str) -> dict[st
         "valid_from": getattr(candidate, "valid_from", None),
         "valid_until": getattr(candidate, "valid_until", None),
         "is_ephemeral": getattr(candidate, "is_ephemeral", False),
+        "keywords": getattr(candidate, "keywords", []),
         "entities": getattr(candidate, "entities", []),
     }
 
@@ -107,6 +109,7 @@ class AtomMemoryProvider(MemoryProvider):
         self._pipeline.extractor = self._extract_batch
         self._l0_recorder = l0_recorder
         if self._l0_recorder is not None:
+            self._pipeline.atoms.l0_db = self._l0_recorder.database
             self._pipeline.l0_reader = self._l0_recorder.read_after
         self.user_key = user_key
         self._session_id = session_id
@@ -262,6 +265,7 @@ class AtomMemoryProvider(MemoryProvider):
 
     def _invalidate_prefetch(self) -> None:
         with self._prefetch_lock:
+            self._pipeline.atoms.engine.clear_cache()
             self._prefetch_generation += 1
             if self._prefetch_slot and self._prefetch_slot[1].done():
                 self._prefetch_slot = None
@@ -273,21 +277,22 @@ class AtomMemoryProvider(MemoryProvider):
         if multi_hop:
             scope['multi_hop'] = True
         config = self._pipeline.retrieval
-        key = (self._prefetch_generation, session_id or self._session_id, query,
+        key = (self._prefetch_generation, self._pipeline.atoms.engine.cache_version(), session_id or self._session_id, query,
                tuple(scope.items()), tuple(sorted((k, repr(v)) for k, v in config.items())))
         return key, scope
 
     def _submit_prefetch(self, key, query, scope):
         # Only one outstanding job, including across session switches. Do not
-        # build up an unbounded queue behind a slow embedding request.
+        # build up an unbounded queue behind a slow retrieval request.
         if self._prefetch_slot:
             previous, future = self._prefetch_slot
             if not future.done():
                 return future if previous == key else None
             if not future.cancelled() and previous == key:
                 try:
-                    completed_at, _ = future.result()
-                    if time.monotonic() - completed_at <= 30:
+                    completed_at, (hits, _, _) = future.result()
+                    from kylinmemory.common.timestamps import utc_iso
+                    if time.monotonic() - completed_at <= 30 and all(a.active_at(utc_iso()) for a, _ in hits):
                         return future
                 except Exception:
                     pass
@@ -295,9 +300,9 @@ class AtomMemoryProvider(MemoryProvider):
             return None
 
         def work():
-            hits = self._pipeline.recall_scored(query, **scope)
+            hits, evidence = self._pipeline.recall_bundle(query, allow_learning=False, **scope)
             scenes = self._recall_scene_summaries(query, scope)
-            return time.monotonic(), (hits, scenes)
+            return time.monotonic(), (hits, evidence, scenes)
 
         future = self._prefetch_executor.submit(copy_context().run, work)
         self._prefetch_slot = (key, future)
@@ -331,10 +336,10 @@ class AtomMemoryProvider(MemoryProvider):
                     return ""
                 key, scope = self._prefetch_request(query, session_id, multi_hop=multi_hop)
                 future = self._submit_prefetch(key, query, scope)
-            hits, scenes = None, []
+            hits, evidence, scenes = None, [], []
             if future is not None:
                 try:
-                    _, (hits, scenes) = future.result(timeout=0.3)
+                    _, (hits, evidence, scenes) = future.result(timeout=0.3)
                 except TimeoutError:
                     pass
                 except Exception:
@@ -343,24 +348,19 @@ class AtomMemoryProvider(MemoryProvider):
                 if self._prefetch_closed or key != self._prefetch_request(query, session_id, multi_hop=multi_hop)[0]:
                     return ""
             if hits is None:
-                hits = self._pipeline.recall_scored(query, mode="fts", **scope)
+                hits, evidence = self._pipeline.recall_bundle(query, mode="fts", **scope)
             with self._prefetch_lock:
                 if self._prefetch_closed or key != self._prefetch_request(query, session_id, multi_hop=multi_hop)[0]:
                     return ""
-            lines = [f"[{atom.type}|{atom.scene_name or 'general'}] {atom.content}" for atom, _ in hits]
-            blocks = []
-            if lines:
-                blocks.append("[atom-memory] recalled L1 atoms (informational):\n" + "\n".join(lines))
-            if scenes:
-                blocks.append("[atom-memory] related L2 scenes (informational):\n" + "\n".join(scenes))
-            text = "\n\n".join(blocks)
-            max_chars = max(0, int(self._pipeline.retrieval.get("max_context_chars", self.max_context_chars)))
-            rendered = text[:max_chars]
+            config = self._pipeline.retrieval
+            rendered = pack_context(hits, l0_hits=evidence, scenes=scenes,
+                                    max_context_chars=config.get("max_context_chars", self.max_context_chars),
+                                    max_context_tokens=config.get("max_context_tokens"))
             try:
                 log_memory_retrieval(
                     "L1", task="atom_recall", query=query,
                     results=[{**atom.as_dict(), **scores} for atom, scores in hits],
-                    context=rendered, provider=self.name, session_id=key[1],
+                    context=rendered, provider=self.name, session_id=key[2],
                     team_id=scope["team_id"], user_id=scope["user_id"],
                     agent_id=scope["agent_id"], task_id=scope["task_id"],
                     limit=self._pipeline.atoms.retrieval_limit(),
@@ -404,7 +404,7 @@ class AtomMemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         try:
             store = self._pipeline.scene_store(team_id=self._team_id, agent_id=self._agent_id)
-            nav = store.navigation(absolute=False)
+            nav = store.navigation(absolute=False, max_entries=self._pipeline.max_navigation_scenes)
             if not nav:
                 return ""
             return (
@@ -438,7 +438,7 @@ class AtomMemoryProvider(MemoryProvider):
                 if types is not None and (not isinstance(types, list) or len(types) > 20
                                           or not all(isinstance(item, str) for item in types)):
                     return response(error="invalid_types")
-                atoms = store.search(query[:2000], **scope, types=types, limit=args.get("limit", 5),
+                atoms = store.search(query[:2000], **scope, allow_learning=False, types=types, limit=args.get("limit", 5),
                                      as_of=args.get("as_of"), include_superseded=args.get("include_superseded") is True,
                                      multi_hop=args.get("multi_hop") is True)
                 fields = ("id", "content", "type", "scene_name", "timestamps", "valid_from", "valid_until", "superseded_by")
@@ -686,7 +686,6 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
     user_key = _identity(agent, home)
     prompt_mode = str(cfg.get("prompt_mode", "chat") or "chat").lower()
     pipeline_cfg = dict(cfg)
-    pipeline_cfg.setdefault("embedding", cfg.get("embedding") or {})
     pipeline_cfg.setdefault("scenario", cfg.get("scenario") or {})
     runtime_getter = getattr(agent, "_current_main_runtime", None)
     main_runtime = runtime_getter if callable(runtime_getter) else None

@@ -1,5 +1,6 @@
 """Bounded SQLite associations and personalized ranking for Atom retrieval."""
 from collections import defaultdict
+from math import log2
 
 
 SCHEMA = """
@@ -23,26 +24,26 @@ def associate(conn, atom, targets):
     conn.execute('DELETE FROM l1_entities WHERE atom_id=?', (atom.id,))
     conn.execute('DELETE FROM l1_edges WHERE src_id=? AND relation=?', (atom.id, 'RELATES_TO'))
     scope = (atom.teamId, atom.userId, atom.agentId, atom.taskId)
-    neighbors = set()
+    neighbors = defaultdict(float)
     entities = list(dict.fromkeys(atom.entities))
-    for offset in range(0, len(entities), 500):
-        part = entities[offset:offset + 500]
-        params = ",".join("?" for _ in part)
-        neighbors.update(row[0] for row in conn.execute(f"""
-            SELECT id FROM (
-                SELECT r.id, row_number() OVER (
-                    PARTITION BY e.entity ORDER BY r.updated_time DESC, r.id
-                ) AS position
-                FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id
-                WHERE e.entity IN ({params}) AND r.team_id=? AND r.user_id=?
-                  AND r.agent_id=? AND r.task_id=?
-            ) WHERE position <= 12
-        """, (*part, *scope)))
+    for entity in entities:
+        # A single window counts all scoped mentions before the top-12 limit.
+        rows = conn.execute("""
+            SELECT r.id, count(*) OVER ()
+            FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id
+            WHERE e.entity=? AND r.team_id=? AND r.user_id=? AND r.agent_id=? AND r.task_id=?
+            ORDER BY r.updated_time DESC, r.id LIMIT 12
+        """, (entity, *scope))
+        for target, degree in rows:
+            neighbors[target] = max(neighbors[target], 1 / (1 + log2(1 + degree)))
     conn.executemany("INSERT INTO l1_entities VALUES (?, ?, 'mention')",
                      ((atom.id, entity) for entity in entities))
-    neighbors.discard(atom.id)
-    links = {(target, 'RELATES_TO') for target in sorted(neighbors)[:60]}
-    links.update((target, relation) for target, relation in targets[:20] if relation in RELATIONS)
+    neighbors.pop(atom.id, None)
+    strongest = sorted(neighbors, key=lambda uid: (-neighbors[uid], uid))[:60]
+    links = {(uid, 'RELATES_TO'): neighbors[uid] for uid in strongest}
+    for target, relation in targets[:20]:
+        if relation in RELATIONS:
+            links[target, relation] = 1.0
     if not links:
         return
     ids = sorted({target for target, _ in links})
@@ -54,7 +55,7 @@ def associate(conn, atom, targets):
     allowed.discard(atom.id)
     conn.executemany(
         "INSERT OR IGNORE INTO l1_edges VALUES (?, ?, ?, ?, ?)",
-        ((atom.id, target, relation, 1.0, atom.updatedAt)
+        ((atom.id, target, relation, links[target, relation], atom.updatedAt)
          for target, relation in sorted(links) if target in allowed),
     )
 

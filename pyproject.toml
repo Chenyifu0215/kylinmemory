@@ -16,7 +16,6 @@ dependencies = [
   "cryptography>=45.0.7,<47",
   "PyYAML>=6.0.2,<7",
   "python-dotenv>=1.2,<2",
-  "sqlite-vec==0.1.6",
 ]
 
 [project.urls]

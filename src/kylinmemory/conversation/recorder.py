@@ -1,11 +1,4 @@
-"""Incremental L0 capture backed only by SQLite messages.
-
-Completed turns are cleaned and persisted incrementally in the profile's
-``l0_memory.db``. The ``l0_conversations`` projection contains message
-text and metadata only: it has no FTS/vector companion table and never
-requests an embedding. Conversation recall uses ``state.db`` instead of
-maintaining a second searchable transcript in this file.
-"""
+"""Incremental L0 capture with scoped SQLite evidence and local full-text search."""
 
 from __future__ import annotations
 

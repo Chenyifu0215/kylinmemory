@@ -89,10 +89,6 @@ class MemorySystem:
             )
             self.manager = MemoryManager()
             self.agent._memory_manager = self.manager
-            if self._capture_only:
-                # Opening a different embedding model can invalidate the existing
-                # vector index. Deferred capture must leave that choice to commit.
-                atom_config = {**atom_config, 'embedding': {'mode': 'disabled'}}
             self.provider = None
             if atom_config.get("enabled"):
                 from kylinmemory.memory.layered import create_atom_memory_provider
@@ -260,7 +256,7 @@ class MemorySystem:
         return [atom.as_dict() for atom in self.provider._pipeline.recall(query, team_id=self.team_id,
                 agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id,
                 session_id=None, limit=limit, as_of=as_of, include_superseded=include_superseded, multi_hop=multi_hop,
-                exact_scope=True)]
+                exact_scope=True, allow_learning=self.provider.writes_allowed)]
 
     @scoped
     def scenes(self):

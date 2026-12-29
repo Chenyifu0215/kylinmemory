@@ -8,6 +8,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from kylinmemory import MemorySystem
+from kylinmemory.atom.extraction import _clean_keywords
 from kylinmemory.atom.preprocessing import should_extract_l1
 from kylinmemory.retrieval.router import QueryRouter
 from kylinmemory.security.redact import redact_sensitive_text
@@ -17,30 +18,42 @@ def cleaned(text):
     return redact_sensitive_text(text[:16000], force=True).strip()
 
 
-def search_terms(query):
-    """Split long Chinese queries into overlapping terms for both SQLite indexes."""
-    words = re.findall(r"[a-zA-Z0-9_]{3,}|[\u3400-\u9fff]{2,}", query[:512])
-    terms = []
-    for word in words:
-        if word.isascii():
-            if word.lower() not in {"what", "how", "the", "and", "did", "was", "you", "for", "with"}:
-                terms.append(word)
-        else:
-            width = min(len(word), 3)
-            terms.extend(word[i:i+width] for i in range(len(word)-width+1))
-    return list(dict.fromkeys(terms))[:12]
+def local_context(system, query):
+    """Use the same scoped L1 ranking and L0 evidence filters as the SDK."""
+    provider = system.provider
+    scope = dict(team_id=system.team_id, agent_id=system.agent_id, user_id=provider.user_key,
+                 task_id=system.task_id, session_id=None, exact_scope=True)
+    pipeline = provider._pipeline
+    try:
+        hits, evidence = pipeline.recall_bundle(
+            query, **scope, limit=12, include_l0=True, l0_limit=24, allow_assist=False,
+        )
+    except Exception:
+        # Keep raw recall available if the fact index fails. Still respect
+        # expiration and replacement, even when falling back to L0.
+        from kylinmemory.common.timestamps import utc_iso
+        rows = system.memory_db.search_l0_scoped(
+            query, team_id=system.team_id, agent_id=system.agent_id, user_id=provider.user_key,
+            task_id=system.task_id, limit=24,
+        )
+        evidence = pipeline.atoms.engine._current_evidence(rows, dict(scope, valid_at=utc_iso()))
+        hits = []
+    facts = [cleaned(atom.content)[:400] for atom, _ in hits if atom.sessionId != system.session_id]
+    messages = [cleaned(row.content)[:420] for row in evidence
+                if row.role == "user" and row.session_id != system.session_id]
+    result = {}
+    if facts:
+        result["facts"] = facts[:2]
+    if messages:
+        result["earlier_user_messages"] = list(dict.fromkeys(messages))[:3]
+    return result
 
 
-def local_matches(db, terms, session):
-    hits = {}
-    for term in terms:
-        for row in db.search_messages(term, role_filter=["user"], limit=6, sort="newest"):
-            if row["session_id"] == session:
-                continue
-            text = row["snippet"].replace(">>>", "").replace("<<<", "").strip()
-            if text:
-                hits[text] = hits.get(text, 0) + 1
-    return [cleaned(text)[:420] for text in sorted(hits, key=hits.get, reverse=True)[:3]]
+def labels(fact, field, limit):
+    values = fact.get(field)
+    if not isinstance(values, list):
+        return []
+    return [cleaned(value) for value in values[:limit] if isinstance(value, str) and len(value) <= 100]
 
 
 class Worker:
@@ -48,7 +61,7 @@ class Worker:
         self.home = Path(home)
         self.sessions = OrderedDict()
         self.jobs = OrderedDict()
-        self.config = {"memory": {"atom": {"enabled": True, "embedding": {"mode": "disabled"}}},
+        self.config = {"memory": {"atom": {"enabled": True}},
                        "user_profile": {"enabled": False}}
         model_path = self.home / "model.yaml"
         offline = (self.home.parent.parent / "offline.flag").exists()
@@ -79,6 +92,11 @@ class Worker:
             if not content.strip() or len(content) > 400:
                 return False
             item = dict(type=fact["type"], content=cleaned(content), priority=75)
+            item["keywords"] = _clean_keywords(labels(fact, "keywords", 12))
+            item["entities"] = labels(fact, "entities", 5)
+            scene = fact.get("scene_name")
+            if isinstance(scene, str) and len(scene) <= 80:
+                item["scene_name"] = cleaned(scene)
             if item not in candidates:
                 candidates.append(item)
         provider = system.provider
@@ -132,7 +150,6 @@ class Worker:
         query = cleaned(params["query"])
         if QueryRouter.route(query) == "skip":
             return ""
-        terms = search_terms(query)
         result = {}
         if self.online:
             context = system.context(query)
@@ -141,18 +158,7 @@ class Worker:
             if context["recall"]:
                 result["recall"] = cleaned(context["recall"])[:1000]
         else:
-            try:
-                facts = [cleaned(row["content"])[:400] for row in system.recall(" ".join(terms) or query, limit=5)
-                         if row["sessionId"] != session]
-                if facts:
-                    result["facts"] = facts[:2]
-            except Exception:
-                # L0 search must remain available if a secondary index is unavailable.
-                pass
-        if not result.get("recall"):
-            matches = local_matches(system.session_db, terms, session)
-            if matches:
-                result["earlier_user_messages"] = matches
+            result = local_context(system, query)
         return json.dumps(result, ensure_ascii=False) if result else ""
 
     def close(self):

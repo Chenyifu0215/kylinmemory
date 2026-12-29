@@ -17,6 +17,16 @@ if (!(Test-Path -LiteralPath $exe)) {
     Invoke-Checked $Python @('-I','-c','import sys; assert sys.version_info >= (3,11) and sys.maxsize > 2**32')
     Invoke-Checked $Python @('-I','-m','venv',$venv)
 }
-Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input',$repo)
+# Build from a clean tree so upgrades cannot package obsolete build/lib files.
+$stage = Join-Path $InstallRoot ('kylinmemory-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $stage | Out-Null
+try {
+    foreach ($item in @('pyproject.toml', 'README.md', 'LICENSE', 'src')) {
+        Copy-Item -LiteralPath (Join-Path $repo $item) -Destination $stage -Recurse
+    }
+    Invoke-Checked $exe @('-I','-m','pip','install','--disable-pip-version-check','--no-input','--cache-dir',(Join-Path $InstallRoot 'pip-cache'),$stage)
+} finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force
+}
 Invoke-Checked $exe @('-I','-u','-X','utf8',(Join-Path $PSScriptRoot 'worker.py'),'--self-test')
 Write-Output "Python runtime ready. Plugin directory for DSH install_bundle: $PSScriptRoot"

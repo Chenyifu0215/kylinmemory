@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from kylinmemory.atom.models import Atom
-from kylinmemory.atom.preprocessing import fts_terms, sanitize_l0_text
+from kylinmemory.atom.preprocessing import sanitize_l0_text
+from kylinmemory.retrieval.tokenizer import query_terms, build_fts_match
 from kylinmemory.common.clock import now as _hermes_now
 from kylinmemory.common.config import get_hermes_home
 from kylinmemory.common.files import atomic_write_text
@@ -41,7 +42,6 @@ class ScenarioStore:
         self.archive_dir = self.scene_dir / "archive"
         self.index_path = self.meta_dir / "scene_index.json"
         self._lock = threading.RLock()
-        self._embedding = embedding
         self._summary_index = None
         self._archive_cache = {}
         self._closed = False
@@ -96,9 +96,16 @@ class ScenarioStore:
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 return self.rebuild_index()
 
-    def navigation(self, *, absolute: bool = False) -> str:
-        rows = self.index(); prefix = str(self.scene_dir) + "/" if absolute else "scene_blocks/"
-        return "\n".join(f"- {prefix}{x.filename} | heat={x.heat} | updated={x.updated} | {x.summary}" for x in rows)
+    def navigation(self, *, absolute: bool = False, max_entries: int | None = None) -> str:
+        rows = self.index()
+        total = len(rows)
+        if max_entries and 0 < max_entries < total:
+            rows = sorted(rows, key=lambda row: (row.heat, row.updated), reverse=True)[:max_entries]
+        prefix = str(self.scene_dir) + "/" if absolute else "scene_blocks/"
+        lines = [f"- {prefix}{x.filename} | heat={x.heat} | updated={x.updated} | {x.summary}" for x in rows]
+        if total > len(rows):
+            lines.append(f"另有 {total - len(rows)} 个低频场景已省略，可用 memory_search 或 memory_read_scene 查阅。")
+        return "\n".join(lines)
 
     def read(self, filename: str) -> str:
         raw = str(filename or "")
@@ -137,7 +144,7 @@ class ScenarioStore:
                          allowed: Callable[[SceneIndexEntry], bool] | None = None) -> list[SceneIndexEntry]:
         from kylinmemory.scene.search import SceneSearchIndex
 
-        terms = fts_terms(query)
+        terms = query_terms(query)
         if limit <= 0 or not terms:
             return []
         with self._lock:
@@ -145,27 +152,11 @@ class ScenarioStore:
                 return []
             entries = {e.filename: e for e in [*self.index(), *self.archived()]}
             if self._summary_index is None:
-                self._summary_index = SceneSearchIndex(self._embedding)
+                self._summary_index = SceneSearchIndex()
             index = self._summary_index
         eligible = {name for name, e in entries.items() if allowed is None or allowed(e)}
         texts = {name: f"{Path(name).stem} {e.summary}" for name, e in entries.items()}
-        match = " OR ".join('"' + t + '"' for t in terms if len(t) >= 3)
-        selected = index.lexical(texts, eligible, match)
-        short = [t.casefold() for t in terms if len(t) < 3]
-        for term in terms:
-            if re.fullmatch(r"[\u3400-\u9fff]+", term):
-                short.extend(term[i:i+2] for i in range(min(len(term)-1, 64)))
-        if short:
-            present = set(selected)
-            selected.extend(name for name, text in texts.items() if name in eligible - present
-                            and any(t in text.casefold() for t in short))
-        semantic = index.vector(query, {name: texts[name] for name in eligible}, limit)
-        if semantic:
-            scores = {}
-            for ranking in (selected, semantic):
-                for rank, name in enumerate(ranking, 1):
-                    scores[name] = scores.get(name, 0) + 1 / (60 + rank)
-            selected = sorted(scores, key=lambda name: (-scores[name], name))
+        selected = index.lexical(texts, eligible, build_fts_match(terms))
         return [entries[name] for name in selected[:limit]]
 
     def close(self) -> None:

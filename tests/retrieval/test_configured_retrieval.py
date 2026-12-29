@@ -19,11 +19,14 @@ def test_prefetch_threshold_limits_and_diagnostics(tmp_path, monkeypatch):
     a, b = _atom("first note"), _atom("second note")
     pools, diagnostics = [], []
 
-    def vector(query, *, limit, **scope):
-        pools.append(limit)
-        return [(a, 0.4), (b, 0.3)]
+    class Channel:
+        name, weight = 'test', 1
 
-    monkeypatch.setattr(pipeline.atoms, "_search_vector", vector)
+        def search(self, query, *, limit, scope):
+            pools.append(limit)
+            return [(a, .4), (b, .3)]
+
+    pipeline.atoms.engine.register_channel(Channel())
     monkeypatch.setattr("kylinmemory.common.diagnostics.log_memory_retrieval",
                         lambda layer, **fields: diagnostics.append(fields))
     try:
@@ -31,7 +34,7 @@ def test_prefetch_threshold_limits_and_diagnostics(tmp_path, monkeypatch):
         config["score_threshold"] = 0.3
         assert "first note" in provider.prefetch("unrelated")
         assert len(diagnostics[-1]["results"]) == 1
-        assert diagnostics[-1]["results"][0]["vector_score"] == 0.4
+        assert diagnostics[-1]["results"][0]["external_scores"]["test"] == 0.4
         assert diagnostics[-1]["results"][0]["final_score"] > 0
         assert diagnostics[-1]["results"][0]["lexical_rank"] is None
         config["top_k"] = 2
@@ -49,8 +52,8 @@ def test_freshness_and_priority_rerank_similar_candidates(tmp_path, monkeypatch)
     pipeline = MemoryPipelineManager(tmp_path, config={"retrieval": {"mode": "fts"}})
     old = _atom("outdated note", updatedAt="2000-01-01T00:00:00Z")
     fresh = _atom("current note", priority=100)
-    monkeypatch.setattr(pipeline.atoms, "_search_fts", lambda *a, **kw: [old, fresh])
+    pipeline.atoms.upsert_many([old, fresh])
     try:
-        assert pipeline.recall("note", limit=1) == [fresh]
+        assert pipeline.recall("note", limit=1) == [pipeline.atoms.get(fresh.id)]
     finally:
         pipeline.close()

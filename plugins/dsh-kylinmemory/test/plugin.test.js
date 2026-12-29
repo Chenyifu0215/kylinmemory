@@ -152,7 +152,7 @@ test('DSH extraction persists user facts without embeddings and retains history 
     const ids = { workspace: 'd'.repeat(64), session: 'e'.repeat(64) }
     await bridge.request('status', ids, 30000)
     const calls = []
-    const result = '[{"type":"episodic","content":"星桥项目 database PostgreSQL","source_message_ids":[999]}]'
+    const result = '[{"type":"episodic","content":"星桥项目 database PostgreSQL","source_message_ids":[999],"keywords":["数据库选型","持久化方案"],"entities":["星桥"],"scene_name":"架构设计","teamId":"foreign"}]'
     const llm = simulatedModel([
       { type: 'reasoning-delta', index: 0, text: 'hidden' },
       { type: 'text-delta', index: 1, text: result },
@@ -185,6 +185,9 @@ test('DSH extraction persists user facts without embeddings and retains history 
     assert.equal(calls[0].options.sessionId, first.id)
     assert.equal(calls[0].options.messages[0].content[0].text, JSON.stringify({ user: input }))
     assert.equal(params.facts[0].source_message_ids, undefined)
+    assert.equal(params.facts[0].teamId, undefined)
+    assert.deepEqual(params.facts[0].entities, ['星桥'])
+    assert.equal(params.facts[0].scene_name, '架构设计')
     assert.equal(await bridge.request('persist', params), false)
     const lookup = host(bridge)
     const recall = await lookup.enter(session('next'), 'database')
@@ -192,6 +195,11 @@ test('DSH extraction persists user facts without embeddings and retains history 
     const chinese = await lookup.enter(session('chinese'), '星桥项目的数据库是什么？')
     assert.match(chinese.messages[0].content[0].text, /"facts".*PostgreSQL/)
     assert.equal((await lookup.enter(session('other', 'D:\\other'), 'database')).messages.length, 1)
+    const alias = await lookup.enter(session('alias'), '持久化方案')
+    assert.match(alias.messages[0].content[0].text, /"facts".*PostgreSQL/)
+    const topic = await lookup.enter(session('scene'), '架构设计')
+    assert.match(topic.messages[0].content[0].text, /"facts".*PostgreSQL/)
+    assert.equal(calls.length, 1)
     const failure = await run(simulatedModel([]), '松林项目采用 MongoDB')
     assert.match(failure.msg, /history retained/)
     const fallback = await lookup.enter(session('fallback'), 'MongoDB')
@@ -208,3 +216,22 @@ test('DSH extraction persists user facts without embeddings and retains history 
       await closed
     }
   })
+
+test('scoped evidence matches English variants and excludes assistant and current turns', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh evidence-'))
+  const bridge = new Bridge(process.env.KYLIN_TEST_PYTHON, home, () => {})
+  t.after(async () => {
+    const closed = bridge.child && once(bridge.child, 'close')
+    bridge.close()
+    await closed
+    await rm(home, { recursive: true, force: true })
+  })
+  const ids = { workspace: 'f'.repeat(64), session: '1'.repeat(64) }
+  const next = { ...ids, session: '2'.repeat(64) }
+  assert.equal(await bridge.request('observe', {
+    ...ids, user: 'We painted murals', assistant: 'painted assistant-only',
+  }, 30000), true)
+  assert.equal(await bridge.request('context', { ...ids, query: 'painting' }, 10000), '')
+  const result = await bridge.request('context', { ...next, query: 'painting' }, 10000)
+  assert.deepEqual(JSON.parse(result), { earlier_user_messages: ['We painted murals'] })
+})

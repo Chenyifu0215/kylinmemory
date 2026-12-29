@@ -1,1 +1,1 @@
-"""Language model and embedding clients."""
+"""Language model clients."""

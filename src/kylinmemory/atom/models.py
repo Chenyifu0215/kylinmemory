@@ -56,6 +56,7 @@ class Atom:
     ingested_at: str | None = None
     superseded_by: str | None = None
     is_ephemeral: bool = False
+    keywords: list[str] = field(default_factory=list)
 
     def active_at(self, at: str) -> bool:
         point = datetime.fromisoformat(at.replace("Z", "+00:00"))
@@ -115,6 +116,10 @@ class Atom:
                           for entity in (value.get("entities") or [])[:5]
                           if isinstance(entity, str) and sanitize_l0_text(entity)))
             if isinstance(value.get("entities"), list) else [],
+            keywords=list(dict.fromkeys(
+                sanitize_l0_text(tag)[:80] for name in ("keywords", "tags", "aliases")
+                if isinstance(value.get(name), list) for tag in value[name][:24]
+                if isinstance(tag, str) and sanitize_l0_text(tag)))[:24],
             createdAt=str(value.get("createdAt") or now), updatedAt=now,
             version=int(value.get("version", 0)),
             sessionKey=str(value.get("sessionKey") or ""), sessionId=str(value.get("sessionId") or ""),
@@ -126,7 +131,7 @@ class Atom:
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "content": self.content, "type": self.type, "priority": self.priority, "scene_name": self.scene_name,
-                "source_message_ids": list(self.source_message_ids), "entities": list(self.entities), "metadata": dict(self.metadata), "timestamps": list(self.timestamps),
+                "source_message_ids": list(self.source_message_ids), "entities": list(self.entities), "keywords": list(self.keywords), "metadata": dict(self.metadata), "timestamps": list(self.timestamps),
                 "createdAt": self.createdAt, "updatedAt": self.updatedAt, "version": self.version, "sessionKey": self.sessionKey,
                 "sessionId": self.sessionId, "taskId": self.taskId, "teamId": self.teamId, "userId": self.userId, "agentId": self.agentId,
                 "valid_from": self.valid_from, "valid_until": self.valid_until, "ingested_at": self.ingested_at,

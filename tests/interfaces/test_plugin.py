@@ -131,13 +131,13 @@ def test_prefetch_reuses_completed_job_and_invalidates_on_switch(tmp_path, monke
     provider.initialize('s1', hermes_home=str(tmp_path))
     calls = []
 
-    def vector(query, **scope):
+    def bundle(query, **scope):
         calls.append(query)
-        return []
+        return [], []
 
     try:
         atom_provider = provider.system.provider
-        monkeypatch.setattr(atom_provider._pipeline.atoms, '_search_vector', vector)
+        monkeypatch.setattr(atom_provider._pipeline.atoms, 'search_bundle', bundle)
         provider.queue_prefetch('  小王  ', session_id='s1')
         atom_provider._prefetch_slot[1].result(timeout=2)
         assert provider.prefetch('小王', session_id='s1') == ''

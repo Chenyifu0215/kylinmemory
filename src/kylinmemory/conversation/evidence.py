@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Tuple
 
 from kylinmemory.common.config import get_hermes_home
 
+from kylinmemory.retrieval.channels import L0Hit
+from kylinmemory.retrieval.tokenizer import build_fts_match, index_text, needs_reindex, query_terms
 from .storage import SessionDB
 
 DEFAULT_MEMORY_DB_PATH = get_hermes_home() / "l0_memory.db"
@@ -69,6 +71,14 @@ class MemoryDB(SessionDB):
                     COALESCE((SELECT MAX(message_id) FROM l0_conversations WHERE session_key=c.session_key), 0)""")
             if "capture_floor" not in columns:
                 conn.execute("ALTER TABLE l0_capture_checkpoints ADD COLUMN capture_floor INTEGER")
+
+            if needs_reindex(conn, 'l0'):
+                conn.execute("DROP TABLE IF EXISTS l0_fts")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='l0_fts'").fetchone():
+                conn.execute("CREATE VIRTUAL TABLE l0_fts USING fts5(body, content='')")
+                rows = conn.execute("SELECT rowid, message_text FROM l0_conversations")
+                conn.executemany("INSERT INTO l0_fts(rowid,body) VALUES (?,?)",
+                                 ((i, index_text(text)) for i, text in rows))
 
         self._execute_write(migrate)
 
@@ -163,6 +173,8 @@ class MemoryDB(SessionDB):
                 )
                 if not inserted.rowcount:
                     continue
+                conn.execute("INSERT INTO l0_fts(rowid,body) VALUES (?,?)",
+                             (inserted.lastrowid, index_text(str(record.get("content") or ""))))
                 stored.append(
                     {
                         **record,
@@ -336,3 +348,38 @@ class MemoryDB(SessionDB):
                 message["recorded_at_ms"] for message in group["messages"]
             ),
         )
+
+    def cache_version(self):
+        with self._lock:
+            if self._conn is not None:
+                return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def search_l0_scoped(self, query, *, team_id="", user_id="", agent_id="", task_id="",
+                         session_id=None, limit=3, as_of=None):
+        terms = query_terms(query)
+        if not terms or not all((team_id, user_id, agent_id)) or limit <= 0:
+            return []
+        sql = """SELECT c.*,rank FROM l0_fts JOIN l0_conversations c ON c.rowid=l0_fts.rowid
+                 WHERE l0_fts MATCH ? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?"""
+        args = [team_id, user_id, agent_id, task_id]
+        if session_id is not None:
+            sql += " AND session_id=?"
+            args.append(session_id)
+        if as_of:
+            sql += " AND timestamp<=?"
+            args.append(int(datetime.fromisoformat(as_of.replace('Z','+00:00')).timestamp()*1000))
+        sql += " ORDER BY rank, timestamp DESC, c.rowid LIMIT ?"
+        args.append(min(50, limit))
+        with self._lock:
+            if self._conn is None:
+                return []
+            # A partial match is a fallback, never padding for an exact hit.
+            if 2 <= len(terms) <= 6:
+                match = build_fts_match(terms, require_all=True)
+                rows = self._conn.execute(sql, (match, *args)).fetchall()
+            else:
+                rows = []
+            if not rows:
+                rows = self._conn.execute(sql, (build_fts_match(terms), *args)).fetchall()
+        return [L0Hit(r["record_id"], r["message_id"], r["session_id"], r["role"],
+                      r["message_text"], r["timestamp"], -r["rank"]) for r in rows]
