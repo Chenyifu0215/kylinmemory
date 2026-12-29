@@ -486,11 +486,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     rows = self.atoms._conn.execute("SELECT id FROM l1_records WHERE updated_time < ?", (cutoff,)).fetchall()
                     if len(rows) <= count * 0.8:
                         for row in rows:
-                            self.atoms._remove_indexes(row[0])
-                            self.atoms._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (row[0],))
-                            self.atoms._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (row[0], row[0]))
-                            self.atoms._conn.execute("DELETE FROM l1_records WHERE id=?", (row[0],))
-                        removed_rows = len(rows)
+                            removed_rows += int(self.atoms._delete_record(row[0]))
             return {"removed_files": removed_files, "removed_rows": removed_rows}
 
     def delete_session(self, session_id: str, *, team_id: str = "", user_id: str = "", agent_id: str = "") -> int:

@@ -28,7 +28,9 @@ python -m pip install '.[crypto]'
 kylinmemory --help
 ```
 
-只使用 L0 对话、L1 事实和 L2 主题时，可用 `python -m pip install .` 精简安装。缺少 `cryptography` 时，程序会跳过 L3 加密画像，不会改写成明文。请保留数据目录里的 `user_profile/profile.key`，L1 也用它区分用户。 详见[第五轮优化与验证](docs/round5-slim-review.md)。
+只使用 L0 对话、L1 事实和 L2 主题时，可用 `python -m pip install .` 精简安装。缺少 `cryptography` 时，程序会跳过 L3 加密画像，不会改写成明文。请保留数据目录里的 `user_profile/profile.key`，L1 也用它区分用户。
+
+兼容 Chat Completions 的接口可直接通过内置 HTTP 客户端调用。需要 Responses 时安装 `python -m pip install '.[openai]'`，全部可选运行依赖可用 `python -m pip install '.[full]'`。详见[第六轮优化与验证](docs/round6-review.md)。
 
 - 如需接入 MCP 客户端或原生 Anthropic 接口，可按需安装可选依赖：`python -m pip install '.[mcp]'` 或 `python -m pip install '.[anthropic]'`。
 - 安装后提供两个命令入口：`kylinmemory`（也可通过 `python -m kylinmemory` 调用）用于记忆读写与服务，`kylinmemory-profile` 用于独立查看与管理加密用户画像。

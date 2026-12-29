@@ -20,6 +20,43 @@ CREATE INDEX IF NOT EXISTS l1_edges_dst ON l1_edges(dst_id);
 RELATIONS = {"RELATES_TO", "CAUSES", "PART_OF"}
 
 
+def backfill_entity_stats(conn):
+    """Install the projection and its maintenance triggers in one migration."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l1_entity_scope'").fetchone():
+        return
+    dimensions = "team_id, user_id, agent_id, task_id, entity"
+    columns = ", ".join(f"{name} TEXT NOT NULL" for name in dimensions.split(", "))
+    conn.execute(f"""CREATE TABLE l1_entity_counts (
+        {columns}, mention_count INTEGER NOT NULL, PRIMARY KEY ({dimensions})
+    ) WITHOUT ROWID""")
+    conn.execute(f"""CREATE TABLE l1_entity_scope (
+        atom_id TEXT NOT NULL, {columns}, updated_time TEXT NOT NULL,
+        PRIMARY KEY(atom_id, entity)
+    ) WITHOUT ROWID""")
+    conn.execute(f"CREATE INDEX idx_entity_recent ON l1_entity_scope({dimensions}, updated_time DESC, atom_id)")
+    conn.execute("""CREATE TRIGGER entity_added AFTER INSERT ON l1_entity_scope BEGIN
+        INSERT INTO l1_entity_counts VALUES(NEW.team_id,NEW.user_id,NEW.agent_id,NEW.task_id,NEW.entity,1)
+        ON CONFLICT DO UPDATE SET mention_count=mention_count+1;
+    END""")
+    conn.execute(f"""CREATE TRIGGER entity_removed AFTER DELETE ON l1_entity_scope BEGIN
+        UPDATE l1_entity_counts SET mention_count=mention_count-1 WHERE ({dimensions})=
+            (OLD.team_id,OLD.user_id,OLD.agent_id,OLD.task_id,OLD.entity);
+        DELETE FROM l1_entity_counts WHERE mention_count=0 AND ({dimensions})=
+            (OLD.team_id,OLD.user_id,OLD.agent_id,OLD.task_id,OLD.entity);
+    END""")
+    conn.execute("""CREATE TRIGGER mention_removed AFTER DELETE ON l1_entities BEGIN
+        DELETE FROM l1_entity_scope WHERE atom_id=OLD.atom_id AND entity=OLD.entity;
+    END""")
+    conn.execute("""CREATE TRIGGER mention_added AFTER INSERT ON l1_entities BEGIN
+        INSERT INTO l1_entity_scope SELECT id,team_id,user_id,agent_id,task_id,NEW.entity,updated_time
+        FROM l1_records WHERE id=NEW.atom_id;
+    END""")
+    conn.execute("""INSERT OR IGNORE INTO l1_entity_scope
+        SELECT r.id,coalesce(team_id,''),coalesce(user_id,''),coalesce(agent_id,''),
+               coalesce(task_id,''),e.entity,r.updated_time
+        FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id""")
+
+
 def associate(conn, atom, targets):
     conn.execute('DELETE FROM l1_entities WHERE atom_id=?', (atom.id,))
     conn.execute('DELETE FROM l1_edges WHERE src_id=? AND relation=?', (atom.id, 'RELATES_TO'))
@@ -27,12 +64,11 @@ def associate(conn, atom, targets):
     neighbors = defaultdict(float)
     entities = list(dict.fromkeys(atom.entities))
     for entity in entities:
-        # A single window counts all scoped mentions before the top-12 limit.
         rows = conn.execute("""
-            SELECT r.id, count(*) OVER ()
-            FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id
-            WHERE e.entity=? AND r.team_id=? AND r.user_id=? AND r.agent_id=? AND r.task_id=?
-            ORDER BY r.updated_time DESC, r.id LIMIT 12
+            SELECT m.atom_id, c.mention_count FROM l1_entity_scope m
+            JOIN l1_entity_counts c USING(team_id,user_id,agent_id,task_id,entity)
+            WHERE entity=? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?
+            ORDER BY m.updated_time DESC, m.atom_id LIMIT 12
         """, (entity, *scope))
         for target, degree in rows:
             neighbors[target] = max(neighbors[target], 1 / (1 + log2(1 + degree)))

@@ -9,6 +9,7 @@ import os
 from typing import Literal, Protocol, Sequence
 from urllib.parse import urlsplit
 
+from kylinmemory.llm.adapters import raw_tool_arguments as _chat_tool_arguments
 from .models import ExtractionBatch, InteractionMessage, ProfileUpdate, UserProfile
 from .schema import ALLOWED_PATHS, schema_for_prompt
 
@@ -409,7 +410,20 @@ class OpenAICompatibleProfileExtractor:
             raise ValueError("max_chunk_chars must be positive")
         if client is None:
             import httpx
-            from openai import OpenAI
+            try:
+                from openai import OpenAI
+            except ImportError as exc:
+                if api_mode == "responses":
+                    raise RuntimeError("Responses requires pip install 'kylinmemory[openai]'") from exc
+                from kylinmemory.llm.adapters import HttpChatClient as OpenAI
+                from kylinmemory.llm.router import chat_url
+                api_mode = "chat_completions"
+                base_url = chat_url(base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1")
+                if not api_key:
+                    local = urlsplit(base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+                    api_key = "local" if local else os.getenv("OPENAI_API_KEY")
+                    if not api_key:
+                        raise ValueError("Missing API key for the profile endpoint") from exc
 
             try:
                 http_client = (
@@ -909,22 +923,6 @@ def _with_thinking_disabled(kwargs: dict[str, object]) -> dict[str, object]:
     extra_body["thinking"] = {"type": "disabled"}
     updated["extra_body"] = extra_body
     return updated
-
-
-def _chat_tool_arguments(completion: object, expected_name: str) -> object | None:
-    try:
-        choices = _object_value(completion, "choices", [])
-        message = _object_value(choices[0], "message")  # type: ignore[index]
-    except (IndexError, TypeError):
-        return None
-    calls = _object_value(message, "tool_calls", [])
-    if not isinstance(calls, (list, tuple)):
-        return None
-    for call in calls:
-        function = _object_value(call, "function", call)
-        if _object_value(function, "name", "") == expected_name:
-            return _object_value(function, "arguments")
-    return None
 
 
 def _responses_tool_arguments(response: object, expected_name: str) -> object | None:

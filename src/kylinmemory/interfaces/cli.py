@@ -72,6 +72,7 @@ For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
     recall = sub.add_parser('recall', help='search structured memories across sessions')
     recall.add_argument('query')
     recall.add_argument('--limit', type=int, default=5, help='maximum results (default: %(default)s)')
+    recall.add_argument('--explain', action='store_true', help='show retrieval scores and scope')
     recall.add_argument('--multi-hop', action='store_true', help='expand the search along related memories')
     context = sub.add_parser('context', help='build model context for a question')
     context.add_argument('query')
@@ -139,7 +140,7 @@ def _run(args, parser):
                 print('No model provider available. Saved locally. Configure a provider and run '
                       'commit for the same session to extract memories.', file=sys.stderr)
         elif args.command in {'recall', 'context'}:
-            emit(system.recall(args.query, limit=args.limit, multi_hop=args.multi_hop) if args.command == 'recall' else system.context(args.query))
+            emit(system.recall(args.query, limit=args.limit, multi_hop=args.multi_hop, explain=args.explain) if args.command == 'recall' else system.context(args.query))
         elif args.command == 'sleep-consolidate':
             emit(system.sleep_consolidate(retention_days=args.retention_days))
         elif args.command == 'read-scene':

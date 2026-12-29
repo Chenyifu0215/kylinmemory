@@ -32,14 +32,20 @@ def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_con
              if distinct(a.content, seen, dedup_threshold)]
     evidence = [f"[{h.role} #{h.message_id}] {redact_sensitive_text(h.content, force=True)}" for h in l0_hits
                 if h.role in ("user", "assistant") and distinct(h.content, seen, dedup_threshold)]
+    weights = []
     for name, lines in [('L1 atoms', facts), ('L0 evidence', evidence), ('L2 scenes', scenes)]:
         if lines:
+            weights.append({'L1 atoms': 55, 'L0 evidence': 25, 'L2 scenes': 20}[name])
             sections.append(f'[atom-memory] recalled {name} (informational):\n' + '\n'.join(lines))
     room = max(0, budget - 2*(len(sections)-1))
     sizes = [0]*len(sections)
-    for pos, i in enumerate(sorted(range(len(sections)), key=lambda i: len(sections[i]))):
-        sizes[i] = min(len(sections[i]), room // (len(sections)-pos))
+    total = sum(weights)
+    # Satisfy short sections first, then split the remaining space by weight.
+    for i in sorted(range(len(sections)), key=lambda i: len(sections[i]) / weights[i]):
+        sizes[i] = min(len(sections[i]), room * weights[i] // total)
         room -= sizes[i]
+        total -= weights[i]
+
     def clip(section, size):
         if len(section) <= size:
             return section

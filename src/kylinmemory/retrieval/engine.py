@@ -23,7 +23,10 @@ _PREF_INTENT = re.compile(
     r"|\bwhat do i (?:prefer|like)\b|推荐|建议|适合我|帮我选|挑什么|要注意|注意啥|喜欢什么|平时习惯|我的偏好",
     re.I | re.ASCII,
 )
-_PREF_FRAME = frozenset("useful interesting interest resources resource".split())
+_PREF_FRAME = frozenset(
+    "advice tip tips suggest suggestion suggestions recommend recommendation recommendations "
+    "useful interesting interest resources resource upcoming upcom soon lately".split()
+)
 _FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId",
                session_id="sessionId")
 
@@ -63,7 +66,7 @@ def _copy_hits(hits):
         fields = atom.as_dict()
         if atom.metadata:
             fields['metadata'] = deepcopy(atom.metadata)
-        scores = {k: v.copy() if isinstance(v, dict) else v for k, v in info.items()}
+        scores = {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in info.items()}
         result.append((type(atom)(**fields), scores))
     return result
 
@@ -76,8 +79,6 @@ class RetrievalEngine:
         self.runtime = main_runtime
         self._cache = OrderedDict()
         self._guard = Lock()
-        self._version = None
-        self._expires = ''
 
     def register_channel(self, channel):
         self.channels.append(channel)
@@ -87,28 +88,26 @@ class RetrievalEngine:
         with self._guard:
             self._cache.clear()
 
-    def cache_version(self):
+    def cache_version(self, bucket=None, *, include_l0=True):
         db = self.store.l0_db
-        return self.store.cache_version(), db.cache_version() if db is not None else None
+        return self.store.cache_version(bucket), db.cache_version() if include_l0 and db is not None else None
 
     def _cached(self, key, version, now):
-        with self.store._lock, self._guard:
-            if self.store._closed:
-                return None
-            if version != self._version or now >= self._expires:
-                self._cache.clear()
-                self._version = version
-                # Time alone can make a cached miss become a hit or a current fact expire.
-                self._expires = self.store._conn.execute("""
-                    SELECT min(bound) FROM (
-                      SELECT min(coalesce(valid_from,created_time)) bound FROM l1_records
-                      WHERE coalesce(valid_from,created_time)>?
-                      UNION ALL SELECT min(valid_until) FROM l1_records WHERE valid_until>?
-                    )""", (now, now)).fetchone()[0] or '9999'
-            if key in self._cache:
+        with self._guard:
+            entry = self._cache.get(key)
+            if entry and entry[0] == version and now < entry[1]:
                 self._cache.move_to_end(key)
-                return self._cache[key]
+                return entry[2:]
         return None
+
+    def _next_boundary(self, now):
+        # Both minima use covering indexes. A future fact can invalidate a miss.
+        return self.store._conn.execute("""
+            SELECT min(bound) FROM (
+              SELECT min(coalesce(valid_from,created_time)) bound FROM l1_records
+              WHERE coalesce(valid_from,created_time)>?
+              UNION ALL SELECT min(valid_until) FROM l1_records WHERE valid_until>?
+            )""", (now, now)).fetchone()[0] or '9999'
 
     def _current_evidence(self, hits, scope):
         """Do not reintroduce forgotten or replaced facts through their source text."""
@@ -165,7 +164,9 @@ class RetrievalEngine:
                now.date(), repr(cfg))
         cacheable = not (self.channels or use_assist) and len(query) <= 4096
         if cacheable:
-            version = self.cache_version()
+            tenant = (team_id, user_id, agent_id, task_id)
+            bucket = tenant if exact_scope and None not in tenant else None
+            version = self.cache_version(bucket, include_l0=raw)
             cached = self._cached(key, version, utc_iso(now))
             if cached is not None:
                 return _copy_hits(cached[0]), list(cached[1])
@@ -217,10 +218,14 @@ class RetrievalEngine:
             if covered:
                 sampled.sort(key=lambda row: (row.session_id, row.message_id) in covered)
                 evidence = sampled[:l0_limit]
-        if cacheable and version == self.cache_version():
-            with self._guard:
-                if self._version == version:
-                    self._cache[key] = _copy_hits(hits), tuple(evidence)
+        if cacheable:
+            with self.store._lock:
+                if self.store._closed or version != self.cache_version(bucket, include_l0=raw):
+                    return hits, evidence
+                expires = self._next_boundary(utc_iso(now))
+                with self._guard:
+                    self._cache[key] = version, expires, _copy_hits(hits), tuple(evidence)
+                    self._cache.move_to_end(key)
                     if len(self._cache) > 128:
                         self._cache.popitem(last=False)
         return hits, evidence
@@ -434,7 +439,41 @@ class RetrievalEngine:
                     local_ids.update(linked)
                     vote('source', .8, linked)
                     hits = finish()
+        if multi and 0 < len(hits) < size and not any('graph_score' in info for _, info in hits):
+            with self.store._lock:
+                if not self.store._closed:
+                    self._bridge(hits, terms, scope)
         return hits
+
+    def _bridge(self, hits, terms, scope):
+        """Fill empty slots only, using two shared non-query terms from one seed."""
+        excluded = {a.id for a, _ in hits}
+        for seed, _ in hits[:3]:
+            hints = [word for word in query_terms(" ".join([*seed.entities, *seed.keywords]))
+                     if word not in terms and len(word) >= 2][:6]
+            if len(hints) < 2:
+                continue
+            # Even wildcard searches must not bridge between tenants.
+            exact = dict(scope, team_id=seed.teamId, agent_id=seed.agentId, user_id=seed.userId,
+                         task_id=seed.taskId, exact_scope=True)
+            if not scope['exact_scope'] and not scope['session_id']:
+                exact['session_id'] = None
+            where, args = _filters(exact)
+            ids = self.store._conn.execute(f"""
+                SELECT r.id FROM l1_fts JOIN l1_records r ON r.rowid=l1_fts.rowid
+                WHERE l1_fts MATCH ? AND {where} ORDER BY rank,r.id LIMIT 16
+            """, (build_fts_match(hints), *args))
+            for candidate in self.store.get_many([r[0] for r in ids if r[0] not in excluded]):
+                if not _allowed(candidate, exact):
+                    continue
+                overlap = set(hints).intersection(query_terms(candidate.content))
+                if len(overlap) < 2:
+                    continue
+                proposal = candidate, dict(bridge_terms=sorted(overlap), final_score=0.0)
+                threshold = float(self.store.retrieval.get('dedup_threshold', .9))
+                if any(atom is candidate for atom, _ in deduplicate_atoms([*hits, proposal], threshold)):
+                    hits.append(proposal)
+                    return
 
     def _rerank(self, candidates, scores, cue, size, multi, scope, now):
         ranked = []

@@ -9,23 +9,27 @@ def field(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
-def extract_tool_call_arguments(response, expected_name=None):
+def raw_tool_arguments(response, expected_name=None):
     choices = field(response, 'choices')
-    if not choices:
+    if not choices or not isinstance(choices, (list, tuple)):
         return None
-    message = field(choices[0], 'message')
-    for call in field(message, 'tool_calls') or []:
-        function = field(call, 'function')
-        if expected_name and field(function, 'name') != expected_name:
-            continue
-        value = field(function, 'arguments')
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except ValueError:
-                return None
-        return value if isinstance(value, dict) else None
+    calls = field(field(choices[0], 'message'), 'tool_calls')
+    if isinstance(calls, (list, tuple)):
+        for call in calls:
+            function = field(call, 'function', call)
+            if not expected_name or field(function, 'name') == expected_name:
+                return field(function, 'arguments')
     return None
+
+
+def extract_tool_call_arguments(response, expected_name=None):
+    value = raw_tool_arguments(response, expected_name)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, dict) else None
 
 
 def tool_name(choice):
@@ -134,16 +138,25 @@ class CodexAuxiliaryClient:
 
 class HttpChatClient:
     """Minimal synchronous chat transport for environments without the OpenAI SDK."""
-    def __init__(self, *, base_url, api_key, default_headers=None):
+    def __init__(self, *, base_url, api_key, default_headers=None, http_client=None):
         import httpx
-        headers = {'Authorization': f'Bearer {api_key}', **(default_headers or {})}
-        self.http = httpx.Client(headers=headers)
+        self.http = http_client if http_client is not None else httpx.Client()
+        self.base_url = base_url
+        self.headers = {'Authorization': f'Bearer {api_key}', **(default_headers or {})}
         url = httpx.URL(base_url)
         self.endpoint = url.copy_with(path=url.path.rstrip('/') + '/chat/completions')
         self.chat = SimpleNamespace(completions=self)
 
     def create(self, *, timeout=30, extra_body=None, **body):
-        response = self.http.post(self.endpoint, json={**body, **(extra_body or {})}, timeout=timeout)
+        response = self.http.post(self.endpoint, headers=self.headers, json={**body, **(extra_body or {})}, timeout=timeout)
+        # httpx exceptions omit the response body. Preserve the one capability
+        # signal needed by both tool retry paths without logging arbitrary text.
+        if response.status_code in (400, 422):
+            detail = response.text.casefold()
+            if 'thinking' in detail and 'tool_choice' in detail:
+                import httpx
+                raise httpx.HTTPStatusError('thinking mode does not support this tool_choice',
+                                            request=response.request, response=response)
         response.raise_for_status()
         data = response.json()
         for choice in data['choices']:

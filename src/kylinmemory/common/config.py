@@ -92,11 +92,14 @@ DEFAULT_CONFIG = {
 _context = ContextVar('kylinmemory_context', default=None)
 
 
-def get_hermes_home() -> Path:
+def get_memory_home() -> Path:
     context = _context.get()
     if context is not None:
         return context[0]
     return Path(os.environ.get('KYLINMEMORY_HOME') or os.environ.get('HERMES_HOME') or Path.home() / '.kylinmemory').expanduser()
+
+
+get_hermes_home = get_memory_home
 
 
 def get_config_path() -> Path:

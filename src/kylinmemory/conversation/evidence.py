@@ -85,14 +85,15 @@ class MemoryDB(SessionDB):
     def __init__(self, db_path: Path = None):
         super().__init__(db_path=db_path or DEFAULT_MEMORY_DB_PATH)
 
-    def count_l0_conversations(self, *, team_id: str, agent_id: str, user_id: str) -> int:
+    def count_l0_conversations(self, *, team_id: str, agent_id: str, user_id: str, task_id: str | None = None) -> int:
         """Count captured messages across all sessions in this scope."""
         with self._lock:
             if self._conn is None:
                 return 0
             return self._conn.execute(
-                "SELECT COUNT(*) FROM l0_conversations WHERE team_id=? AND agent_id=? AND user_id=?",
-                (team_id, agent_id, user_id),
+                "SELECT COUNT(*) FROM l0_conversations WHERE team_id=? AND agent_id=? AND user_id=?"
+                + (" AND task_id=?" if task_id is not None else ""),
+                (team_id, agent_id, user_id) if task_id is None else (team_id, agent_id, user_id, task_id),
             ).fetchone()[0]
 
     def capture_l0_records(

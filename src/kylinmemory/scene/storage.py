@@ -43,6 +43,7 @@ class ScenarioStore:
         self.index_path = self.meta_dir / "scene_index.json"
         self._lock = threading.RLock()
         self._summary_index = None
+        self._listing = threading.local()
         self._archive_cache = {}
         self._closed = False
 
@@ -153,11 +154,23 @@ class ScenarioStore:
             entries = {e.filename: e for e in [*self.index(), *self.archived()]}
             if self._summary_index is None:
                 self._summary_index = SceneSearchIndex()
-            index = self._summary_index
-        eligible = {name for name, e in entries.items() if allowed is None or allowed(e)}
-        texts = {name: f"{Path(name).stem} {e.summary}" for name, e in entries.items()}
-        selected = index.lexical(texts, eligible, build_fts_match(terms))
-        return [entries[name] for name in selected[:limit]]
+            texts = {key: f"{Path(key).stem} {e.summary}" for key, e in entries.items()}
+            ranked = self._summary_index.lexical(texts, None, build_fts_match(terms))
+        # Keep directory membership local to this call. Always recheck the
+        # actual file, its digest and the sources before returning a match.
+        previous = getattr(self._listing, 'names', None)
+        self._listing.names = entries.keys()
+        try:
+            result = []
+            for name in ranked:
+                entry = entries[name]
+                if allowed is None or allowed(entry):
+                    result.append(entry)
+                    if len(result) >= limit:
+                        break
+            return result
+        finally:
+            self._listing.names = previous
 
     def close(self) -> None:
         with self._lock:
@@ -177,7 +190,10 @@ class ScenarioStore:
         with self._lock:
             if any(path.is_symlink() for path in (directory, *directory.parents)):
                 raise ValueError("invalid scene directory")
-            if filename not in {entry.filename for entry in (self.archived() if warm else self.index())}:
+            names = getattr(self._listing, 'names', None)
+            if names is None:
+                names = {entry.filename for entry in (self.archived() if warm else self.index())}
+            if filename not in names:
                 raise ValueError("scene not listed")
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             import stat

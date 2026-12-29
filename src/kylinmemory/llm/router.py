@@ -152,9 +152,9 @@ class RuntimeRouter:
             if factory is None:
                 try:
                     from openai import OpenAI as factory
-                except ImportError:
+                except ImportError as exc:
                     if mode != 'chat_completions':
-                        raise
+                        raise RuntimeError("Responses requires pip install 'kylinmemory[openai]'") from exc
                     factory = HttpChatClient
             raw = factory(**kwargs)
         return _adapter(raw, mode, model, oauth)
