@@ -27,7 +27,7 @@ def test_help_and_version_do_not_create_data_files(tmp_path, monkeypatch, capsys
     monkeypatch.setenv('KYLINMEMORY_HOME', str(home))
     for args, expected in [
         (['--version'], __version__),
-        (['--help'], 'scripts/run_tests.sh'),
+        (['--help'], 'tests/run_tests.sh'),
         (['observe', '--help'], '--no-flush'),
         (['commit', '--help'], 'pending turns'),
     ]:

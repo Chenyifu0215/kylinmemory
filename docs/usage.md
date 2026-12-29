@@ -334,21 +334,21 @@ with MemorySystem(user_id="demo", agent_id="main", session_id="review") as main:
 
 ```bash
 uv sync --locked --extra dev
-bash scripts/run_tests.sh -q
+bash tests/run_tests.sh -q
 ```
 
 核心源码位于 `src/kylinmemory/`，按功能组织。公开入口为 `from kylinmemory import MemorySystem`，由 `runtime.py` 管理实例生命周期。
 
 ### 按模块验证
 
-[测试脚本](../scripts/run_tests.sh) 按源码目录发现模块，另列集成与回归测试组。
+[测试脚本](../tests/run_tests.sh) 按源码目录发现模块，另列集成与回归测试组。
 
 ```bash
-bash scripts/run_tests.sh --help
-bash scripts/run_tests.sh --list
-bash scripts/run_tests.sh --unit retrieval -q
-bash scripts/run_tests.sh --module retrieval -q
-bash scripts/run_tests.sh --module integration -q
+bash tests/run_tests.sh --help
+bash tests/run_tests.sh --list
+bash tests/run_tests.sh --unit retrieval -q
+bash tests/run_tests.sh --module retrieval -q
+bash tests/run_tests.sh --module integration -q
 ```
 
 | 模块名 | 单元测试重点 | 模块目录的测试范围 |
@@ -368,9 +368,9 @@ bash scripts/run_tests.sh --module integration -q
 
 - `--unit all` 为每个功能包启动独立的 pytest 进程，只运行 `tests/<模块名>/test_<模块名>_unit.py`。测试会检查当前进程没有加载 `kylinmemory.runtime`。可使用模块依赖、临时文件和模拟客户端。
 - `--module all` 分组运行各模块目录的全部测试，另含 `integration` 和 `regression`。一组失败后继续检查其他组，最后汇总失败组并返回非零退出码。
-- `bash scripts/run_tests.sh -q` 在同一进程运行全量测试，可发现共享状态和测试顺序引起的问题。以上检查不能替代真实模型质量评测。
+- `bash tests/run_tests.sh -q` 在同一进程运行全量测试，可发现共享状态和测试顺序引起的问题。以上检查不能替代真实模型质量评测。
 
-- **运行环境**　解释器依次选用 `MEMORY_PYTHON`、`.venv/bin/python`、系统 `python3`。`MEMORY_TEST_INSTALLED=1` 测试已安装的包。`bash scripts/run_tests.sh -- --help` 查看 pytest 参数。
+- **运行环境**　解释器依次选用 `MEMORY_PYTHON`、`.venv/bin/python`、系统 `python3`。`MEMORY_TEST_INSTALLED=1` 测试已安装的包。`bash tests/run_tests.sh -- --help` 查看 pytest 参数。
 - **新增模块**　在 `src/kylinmemory/<模块名>/` 添加 `__init__.py`，并建立对应的单元测试文件。缺失测试时脚本会报错。依赖完整 `MemorySystem` 的测试放在模块的其他测试文件或 `tests/integration/`。
 
 ### 插件与配置兼容

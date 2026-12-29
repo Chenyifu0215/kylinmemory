@@ -40,7 +40,7 @@ def main(argv=None):
 If no provider is available, observe and ingest save locally and defer extraction.
 Use --no-flush with either command to skip provider discovery.
 Queries read existing memories without starting pending extraction jobs.
-For module tests in a source checkout, run bash scripts/run_tests.sh --help.""")
+For module tests in a source checkout, run bash tests/run_tests.sh --help.""")
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('--debug', action='store_true', help='show tracebacks for input errors')
     parser.add_argument('--home', type=Path, help='data and configuration directory')
