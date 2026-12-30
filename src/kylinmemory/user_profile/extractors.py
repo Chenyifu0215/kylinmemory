@@ -36,8 +36,8 @@ def _profile_precheck_parameters() -> dict[str, object]:
                 "type": "boolean",
                 "description": (
                     "true when the messages would add, correct, delete, or "
-                    "strengthen something in current_profile; false when the "
-                    "session only repeats what is already stored, is small "
+                    "strengthen or explicitly reconfirm a fact; false when the "
+                    "session only mentions a fact without confirming it, is small "
                     "talk, or asks about external facts without revealing "
                     "anything about the user."
                 ),
@@ -101,9 +101,11 @@ def _profile_extraction_parameters() -> dict[str, object]:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["upsert", "delete"],
+                            "enum": ["upsert", "append", "remove", "delete"],
                             "description": (
-                                "upsert stores or replaces the field. delete "
+                                "upsert sets the complete value. append and remove "
+                                "take nonempty arrays of explicit additions or exact "
+                                "removals only, in chronological order. delete (value=null) "
                                 "removes it and requires explicit=true, so use "
                                 "it only when the user asked for the field to "
                                 "be forgotten."
@@ -152,7 +154,7 @@ def _profile_extraction_parameters() -> dict[str, object]:
                                 "true only when the user stated, confirmed, "
                                 "corrected, chose, or refused something "
                                 "outright; false for a contextual inference. "
-                                "Every boundaries.* field and every delete "
+                                "Every boundaries.* field and every append, remove or delete "
                                 "requires true, and is otherwise discarded."
                             ),
                         },
@@ -251,7 +253,7 @@ C. 兴趣与任务：interests.long_term.* 需要反复出现或用户明确表�
 
 D. 偏好：仅当下方允许字段列表中存在明确对应字段时，才记录用户明确表达的长期使用偏好。仅针对某一次请求的要求（这次写短一点）不构成长期偏好。
 
-E. 用户明确要求不要记住、删除或不要保存某项信息时，输出 action=delete 且 explicit=true。
+E. 用户明确要求忘记整个字段时，输出 action=delete、value=null 且 explicit=true。仅移除某个成员时使用 remove。
 
 ========================
 任务型 session
@@ -270,7 +272,9 @@ E. 用户明确要求不要记住、删除或不要保存某项信息时，输�
 ========================
 
 请严格区分 `action` 和 `path`：
-- `action` 只能填写 `upsert` 或 `delete`。`upsert` 表示新增或替换字段，`delete` 表示删除字段。
+- upsert 设置完整字段值，delete 删除整个字段。再次明确确认已有事实也应提交。
+- 用户明确增删列表成员时按时间顺序提交 append 或 remove，explicit=true，value 为非空数组，只包含要增删的成员。remove 必须使用已有成员的完整值，不做模糊匹配。
+- 例如已有 ["年糕：橘猫"]，用户又养了汤圆时 append ["汤圆：布偶猫"]，不再养年糕时 remove ["年糕：橘猫"]。不要用单个新成员覆盖整个列表。
 - `path` 必须填写下方允许字段列表中的完整字段路径，例如 `basic.education` 或 `occupation.status`。
 
 ========================
@@ -286,8 +290,8 @@ CONSOLIDATION_INSTRUCTIONS = """\
 
 规则：
 1. 只能保留候选中已有的事实和 evidence_quote，不得补充或改写证据。新引入的事实会被丢弃。
-2. 对每个 path 产生 session 结束时唯一有效的更新。后出现的明确纠正、删除或边界优先。
-3. 数组字段可合并不冲突的值，去重并保持简洁；不得合并已被后文否定的值。
+2. 含 append 或 remove 的 path 必须按时间顺序逐条保留有效操作，原样复制候选，不合并或改写。其他 path 产生 session 结束时唯一有效的更新。后出现的明确纠正、删除或边界优先。
+3. 仅整体 upsert 的数组字段可合并不冲突的值，去重并保持简洁；不得合并已被后文否定的值。
 4. 删除假设、引用、无关第三方信息、仅适用于当前请求的回答风格，以及证据不足的推断。只保留允许字段列表中有明确对应路径的事实；无法匹配允许字段时不要提取。
 5. explicit 和 confidence 必须与被保留的证据一致，不得高于对应候选：把推断升级为明确事实，或调高置信度，都会导致该条被丢弃。
 
@@ -303,7 +307,8 @@ SCHEMA_REVIEW_INSTRUCTIONS = """\
 1. 由你理解语义并选择最匹配的 path，不要只搜索字段名的字面同义词。
 2. static 字段描述相对稳定的用户信息；dynamic 字段只能用于允许字段列表中明确标记为 dynamic 的字段，不要据此自行创建短期兴趣、当前任务或进度字段。首轮返回空，往往是因为只盯着 static 字段找长期画像。
 3. evidence_quote 必须是证据中的连续原文片段；value 可结合上下文规范化为简洁、对后续有用的值。
-4. 不得保存密码、完整身份证件、银行卡号、支付凭据等高敏感数据。确实没有任何 path 被证据支持时，才提交空 updates。
+4. 用户明确增删列表成员时按顺序用 append 或 remove，只提交变动成员的数组。只有要求忘记整个字段时才用 delete。
+5. 不得保存密码、完整身份证件、银行卡号、支付凭据等高敏感数据。确实没有任何 path 被证据支持时，才提交空 updates。
 
 允许字段：
 {schema}
@@ -313,8 +318,8 @@ SCHEMA_REVIEW_INSTRUCTIONS = """\
 PROFILE_PRECHECK_INSTRUCTIONS = """\
 你是用户画像更新预判器。输入包含 current_profile（已有用户画像）和 messages（本次待处理的证据）。判断这批证据是否会使 current_profile 发生有效变化，然后调用 submit_profile_precheck 工具提交结论。除这一次工具调用外，不要输出任何正文或解释。
 
-has_profile_update=true：出现已有画像未包含的新信息；用户纠正或删除已有信息；用户设定新的隐私边界；已有推断被用户明确确认从而应提升来源或置信度；动态信息（当前任务、近期兴趣、已选方案等）确实发生变化。
-has_profile_update=false：证据只重复已有画像且没有增强；只是查询外部信息而没有透露用户自身的新情况；与已有画像相比不会产生任何新增、修改、删除或置信度升级。
+has_profile_update=true：用户再次明确确认已有事实或增删列表成员；出现已有画像未包含的新信息；用户纠正或删除已有信息；用户设定新的隐私边界；已有推断被用户明确确认从而应提升来源或置信度；动态信息（当前任务、近期兴趣、已选方案等）确实发生变化。
+has_profile_update=false：仅提及已有信息，没有重新确认或增强；只是查询外部信息而没有透露用户自身的新情况；与已有画像相比不会产生任何新增、修改、删除或置信度升级。
 
 这是一道成本优化的预筛，判为 false 会直接跳过后续抽取。拿不准时选 true，让后续抽取器做精确判断。
 """
@@ -698,7 +703,14 @@ class OpenAICompatibleProfileExtractor:
             candidates_by_path.setdefault(candidate.path, []).append(candidate)
 
         path_groups = []
+        edits = []
         for path_candidates in candidates_by_path.values():
+            if any(item.action in {"append", "remove"} for item in path_candidates):
+                # Review edits without collapsing an ordered sequence to its last action.
+                for group in _chunk_updates(path_candidates, consolidation_budget):
+                    reviewed = self._review_candidates(user_id, group, current_profile, user_texts)
+                    edits.extend(item for item in group if item in reviewed)
+                continue
             while _updates_size(path_candidates) > consolidation_budget:
                 reduced = []
                 for group in _chunk_updates(path_candidates, consolidation_budget):
@@ -723,7 +735,7 @@ class OpenAICompatibleProfileExtractor:
                     user_id, group, current_profile, user_texts
                 )
             )
-        return _latest_update_per_path(final_updates)
+        return _latest_update_per_path(final_updates) + edits
 
     def _review_candidates(
         self,
@@ -1060,12 +1072,13 @@ def _validated_updates(
 
 def _deduplicate_updates(updates: Sequence[ProfileUpdate]) -> list[ProfileUpdate]:
     deduplicated: list[ProfileUpdate] = []
-    seen: set[str] = set()
+    # A -> B -> A is meaningful, especially for append/remove/append.
+    last: dict[str, str] = {}
     for update in updates:
         key = update.model_dump_json()
-        if key not in seen:
+        if last.get(update.path) != key:
             deduplicated.append(update)
-            seen.add(key)
+            last[update.path] = key
     return deduplicated
 
 
@@ -1146,6 +1159,10 @@ def _validated_consolidated_updates(
             if candidate.evidence_quote.strip() == update.evidence_quote.strip()
         ]
         if not evidence_supporting:
+            continue
+        if update.action in {"append", "remove"}:
+            if update in evidence_supporting:
+                validated.append(update)
             continue
         contributors = supporting
         if update.action == "upsert":

@@ -14,6 +14,7 @@ import weakref
 from pathlib import Path
 from typing import Protocol
 
+from .codec import decode_profile, encode_profile
 from .models import UserProfile
 
 
@@ -186,7 +187,7 @@ class EncryptedFileProfileStore:
             crypto = require_profile_crypto()
             try:
                 plaintext = crypto.Fernet(key).decrypt(path.read_bytes())
-                profile = UserProfile.model_validate_json(plaintext)
+                profile = decode_profile(plaintext)
             except (crypto.InvalidToken, ValueError) as exc:
                 raise ProfileDecryptionError(f"cannot decrypt or validate profile for {user_id!r}") from exc
             if not hmac.compare_digest(profile.user_id, user_id):
@@ -197,7 +198,7 @@ class EncryptedFileProfileStore:
         with self._lock:
             self.directory.mkdir(parents=True, exist_ok=True)
             key = self._key()
-            ciphertext = require_profile_crypto().Fernet(key).encrypt(profile.model_dump_json().encode("utf-8"))
+            ciphertext = require_profile_crypto().Fernet(key).encrypt(encode_profile(profile))
             target = self._profile_path_for_key(profile.user_id, key)
             fd, temporary_name = tempfile.mkstemp(prefix=".profile-", dir=self.directory)
             try:

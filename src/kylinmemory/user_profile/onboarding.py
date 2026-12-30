@@ -60,7 +60,6 @@ def submit_answer(profile: UserProfile, answer: str) -> OnboardingPrompt:
         source="onboarding",
         lifecycle=field.lifecycle,
         evidence=[Evidence(quote=answer.strip(), observed_at=now)],
-        created_at=now,
         updated_at=now,
     )
     profile.onboarding.next_question_index += 1

@@ -10,6 +10,7 @@ from typing import Sequence
 
 from kylinmemory.common.config import get_hermes_home
 
+from .codec import compact_document
 from .extractors import OpenAICompatibleProfileExtractor
 from .inspection import load_profile, show_profile_markdown
 from .models import InteractionMessage
@@ -66,7 +67,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     show.add_argument("--platform", default="cli")
     show.add_argument("--platform-user-id")
-    show.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    show.add_argument("--format", choices=("markdown", "json", "compact"), default="markdown")
     show.add_argument("--max-chars", type=int, default=4_000)
     show.add_argument("--min-confidence", type=float, default=0.5)
 
@@ -97,6 +98,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             "platform": args.platform,
             "platform_user_id": args.platform_user_id,
         }
+        if args.format == "compact":
+            print(json.dumps(compact_document(load_profile(**identity)), ensure_ascii=False, indent=2))
+            return
         if args.format == "json":
             print(load_profile(**identity).model_dump_json(indent=2))
         else:

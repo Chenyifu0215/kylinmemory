@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Iterable
 
-from .models import ApplyResult, Evidence, ProfileEntry, ProfileUpdate, UserProfile, utc_now
+from .models import ApplyResult, Evidence, ProfileEntry, ProfileUpdate, ProfileValue, UserProfile, utc_now
 from .schema import FIELD_BY_PATH
 
 MIN_INFERRED_CONFIDENCE = 0.70
@@ -30,6 +30,32 @@ def _matches_path(path: str, restrictions: Iterable[str]) -> bool:
     return any(path == item or path.startswith(f"{item}.") for item in restrictions)
 
 
+def _same_value(left: ProfileValue, right: ProfileValue) -> bool:
+    # Python considers True == 1. Profile values must keep their JSON types.
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            type(a) is type(b) and a == b for a, b in zip(left, right)
+        )
+    return type(left) is type(right) and left == right
+
+
+def _edit_list(existing: ProfileEntry | None, update: ProfileUpdate) -> ProfileValue | None:
+    """Only explicit, exact item edits can change part of a list."""
+    if not update.explicit or not isinstance(update.value, list) or not update.value:
+        return None
+    current = existing.value if existing else []
+    if not isinstance(current, list):
+        return None
+    items = list(current)
+    if update.action == "append":
+        for item in update.value:
+            if not any(_same_value(item, old) for old in items):
+                items.append(item)
+        return items
+    remaining = [old for old in items if not any(_same_value(item, old) for item in update.value)]
+    return remaining if len(remaining) < len(items) else None
+
+
 def apply_updates(
     profile: UserProfile,
     updates: list[ProfileUpdate],
@@ -46,7 +72,7 @@ def apply_updates(
             result.rejected.append(update.path)
             continue
         if update.action == "delete":
-            if not update.explicit:
+            if not update.explicit or update.value is not None:
                 result.rejected.append(update.path)
                 continue
             if profile.entries.pop(update.path, None) is not None:
@@ -69,23 +95,43 @@ def apply_updates(
                 result.rejected.append(update.path)
                 continue
         existing = profile.entries.get(update.path)
-        if existing and existing.value != update.value and not update.explicit:
-            # Explicit/onboarding facts cannot be silently replaced by an inference.
-            if existing.source in {"onboarding", "explicit"} or update.confidence <= existing.confidence:
-                result.conflicts.append(update.path)
+        value = update.value
+        if update.action in {"append", "remove"}:
+            value = _edit_list(existing, update)
+            if value is None:
+                result.rejected.append(update.path)
+                continue
+            if not value:
+                del profile.entries[update.path]
+                result.deleted.append(update.path)
                 continue
 
-        source = "explicit" if update.explicit else "inferred"
-        created_at = existing.created_at if existing else timestamp
-        evidence = list(existing.evidence[-9:]) if existing else []
-        evidence.append(Evidence(quote=update.evidence_quote.strip(), observed_at=timestamp))
+        if existing:
+            same = _same_value(existing.value, value)
+            protected = existing.source in {"onboarding", "explicit"}
+            stronger = update.explicit and not protected
+            if not update.explicit:
+                stronger = not protected and update.confidence > existing.confidence
+                if not same and not stronger:
+                    result.conflicts.append(update.path)
+                    continue
+            if same and not stronger:
+                # Reconfirmation refreshes decay without weakening provenance.
+                existing.updated_at = timestamp
+                if not existing.evidence and (update.explicit or not protected):
+                    existing.evidence.append(Evidence(quote=update.evidence_quote.strip(), observed_at=timestamp))
+                result.applied.append(update.path)
+                continue
+
+        quote = update.evidence_quote.strip()
+        evidence = [item for item in existing.evidence if item.quote != quote] if existing else []
+        evidence = evidence[-9:] + [Evidence(quote=quote, observed_at=timestamp)]
         profile.entries[update.path] = ProfileEntry(
-            value=update.value,
+            value=value,
             confidence=1.0 if update.explicit else update.confidence,
-            source=source,
+            source="explicit" if update.explicit else "inferred",
             lifecycle=field.lifecycle,
             evidence=evidence,
-            created_at=created_at,
             updated_at=timestamp,
         )
         result.applied.append(update.path)
@@ -105,5 +151,5 @@ def effective_profile(profile: UserProfile, now: datetime | None = None) -> User
             continue
         age_days = max(0.0, (timestamp - entry.updated_at).total_seconds() / 86_400)
         entry.confidence *= math.pow(0.5, age_days / field.half_life_days)
-        entry.archived = entry.confidence < 0.25
+        entry.archived = entry.archived or entry.confidence < 0.25
     return view

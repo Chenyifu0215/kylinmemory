@@ -36,7 +36,6 @@ class ProfileEntry(BaseModel):
     source: Literal["onboarding", "explicit", "inferred"]
     lifecycle: Lifecycle
     evidence: list[Evidence] = Field(default_factory=list, max_length=10)
-    created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     archived: bool = False
 
@@ -66,7 +65,7 @@ class UserProfile(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    action: Literal["upsert", "delete"] = "upsert"
+    action: Literal["upsert", "append", "remove", "delete"] = "upsert"
     path: str
     value: ProfileValue | None = None
     confidence: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
