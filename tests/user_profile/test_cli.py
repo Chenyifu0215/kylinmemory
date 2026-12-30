@@ -120,3 +120,12 @@ def test_observe_warns_for_legacy_proxy_configuration(
     assert init.call_args.kwargs["trust_env"] is False
     assert init.call_args.kwargs["proxy_url"] is None
     assert "is no longer supported" not in caplog.text
+
+
+def test_show_compact_omits_reconstructible_fields(tmp_path, monkeypatch, capsys):
+    profile_home = _seed_profile(tmp_path, monkeypatch)
+    main(["--home", str(profile_home), "show", "--format", "compact"])
+    entry = json.loads(capsys.readouterr().out)["entries"]["basic.preferred_name"]
+    assert entry["value"] == "小王"
+    assert "confidence" not in entry
+    assert "lifecycle" not in entry

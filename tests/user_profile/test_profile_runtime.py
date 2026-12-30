@@ -902,3 +902,26 @@ def test_profile_error_summary_redacts_credentials():
 
     assert summary == "request failed Authorization: Bearer ***"
     assert "sk-test" not in summary
+
+
+def test_segmented_list_review_keeps_order_and_rejects_invented_edits(monkeypatch):
+    from kylinmemory.user_profile.extractors import _deduplicate_updates
+    from kylinmemory.user_profile.models import ExtractionBatch, ProfileUpdate, UserProfile
+    from kylinmemory.user_profile.policy import apply_updates
+
+    props = _profile_extraction_chat_tool()["function"]["parameters"]["properties"]["updates"]["items"]["properties"]
+    assert set(props["action"]["enum"]) == {"upsert", "append", "remove", "delete"}
+    extractor = OpenAICompatibleProfileExtractor(model="test", client=MagicMock())
+    profile = UserProfile(user_id="demo")
+    path = "life.relations.pets"
+    add = ProfileUpdate(action="append", path=path, value=["年糕"], explicit=True, evidence_quote="养了年糕")
+    remove = add.model_copy(update={"action": "remove", "evidence_quote": "送走年糕"})
+    invented = add.model_copy(update={"value": ["汤圆"]})
+    candidates = _deduplicate_updates([add, add, remove, add])
+    assert candidates == [add, remove, add]
+    reviewed = ExtractionBatch(updates=[remove, invented, add])
+    monkeypatch.setattr(extractor, "_request_extraction", lambda *args: reviewed)
+    updates = extractor._consolidate_candidates("demo", candidates, profile, ["养了年糕", "送走年糕"])
+    assert updates == candidates
+    apply_updates(profile, updates)
+    assert profile.entries[path].value == ["年糕"]
