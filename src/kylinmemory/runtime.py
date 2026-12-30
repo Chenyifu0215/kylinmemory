@@ -88,10 +88,8 @@ class MemorySystem:
                     agent_context = 'capture_only'
             self._local_only = agent_context in {'report_only', 'capture_only'}
             self._capture_only = agent_context == 'capture_only'
-            self.session_db = session_db if session_db is not None else SessionDB(self.home / 'state.db')
-            self.memory_db = MemoryDB(self.home / 'l0_memory.db')
-            if agent_context != 'report_only':
-                self.session_db.ensure_session(session_id, source=platform, user_id=user_id)
+            self.memory_db = MemoryDB(self.home / 'memory.db')
+            self.session_db = self.memory_db if session_db is None else session_db
             self.agent = SimpleNamespace(
                 platform=platform, _user_id=user_id, session_id=session_id,
                 client=None, model='', api_mode='', _session_db=self.session_db,
@@ -104,7 +102,15 @@ class MemorySystem:
             self.provider = None
             if atom_config.get("enabled"):
                 from kylinmemory.memory.layered import create_atom_memory_provider
-                self.provider = create_atom_memory_provider(self.agent, atom_config)
+                self.provider = create_atom_memory_provider(self.agent, {
+                    **atom_config,
+                    "profile_queue_enabled": self.config["user_profile"].get("enabled", True)
+                    or atom_config.get("host_manages_profile", False),
+                })
+            identity = self.provider.user_key if self.provider else user_id
+            self.memory_db.bind_scope(team_id, identity, agent_id, task_id)
+            if agent_context != 'report_only':
+                self.session_db.ensure_session(session_id, source=platform, user_id=user_id)
             if self.provider:
                 self.manager.add_provider(self.provider)
                 self.manager.initialize_all(session_id, hermes_home=str(self.home), agent_workspace=team_id,
@@ -176,6 +182,13 @@ class MemorySystem:
         if not self._capture_only:
             self.manager.sync_all(user, assistant, session_id=self.session_id)
 
+    def _message_result(self, ids):
+        result = {"session_id": self.session_id, "message_ids": ids}
+        if not self._owns_session_db and self.provider and self.provider._l0_recorder:
+            ref = self.provider._scheduler_key(self.session_id)
+            result["message_ids"] = self.memory_db.imported_ids(ref, ids)
+        return result
+
     @scoped
     @writable
     def observe(self, user: str, assistant: str = '', *, timestamp: float | None = None):
@@ -199,12 +212,12 @@ class MemorySystem:
         if replay or any(p is not self.provider for p in self.manager.providers):
             messages = self.session_db.get_messages(sid)
         self._capture_messages(messages, user, assistant)
-        return {'session_id': self.session_id, 'message_ids': ids}
+        return self._message_result(ids)
 
     @scoped
     @writable
     def ingest(self, messages: list[dict], *, backfill: bool = False):
-        """Import a transcript into state.db and trigger the same L0/L1 path.
+        """Import a transcript into memory.db and trigger the same L0/L1 path.
 
         Backfill is explicit and must be used on a fresh session, allowing an
         offline benchmark to retain historical timestamps without the live
@@ -213,23 +226,13 @@ class MemorySystem:
         builtin_batch = getattr(type(self.session_db), "append_messages", None) is SessionDB.append_messages
         if backfill and not builtin_batch and self.session_db.get_messages(self.session_id):
             raise ValueError('Backfill requires a new empty session')
-        allowed = {'role', 'content', 'tool_name', 'tool_calls', 'tool_call_id', 'timestamp', 'reasoning', 'reasoning_content'}
+        allowed = {'role', 'content', 'timestamp', *SessionDB.DETAIL_FIELDS}
         records = []
         floor = self._timestamp_floor()
         for item in messages:
             if item.get('role') not in {'user', 'assistant', 'tool', 'system'}:
                 raise ValueError('Every message needs a valid role')
             record = {key: value for key, value in item.items() if key in allowed}
-            if (record['role'] == 'tool' and self.provider
-                    and self.provider._pipeline.prompt_mode == 'code'):
-                trace = {key: item[key] for key in ('command', 'path', 'exit_code', 'status')
-                         if type(item.get(key)) in (str, int)}
-                if trace:
-                    from kylinmemory.conversation.recorder import _content_text
-
-                    payload = record.get('content')
-                    record['content'] = ({**payload, **trace} if isinstance(payload, dict)
-                                         else {'output': _content_text(payload), **trace})
             if record.get('timestamp') is None:
                 record['timestamp'] = self._next_timestamp(floor)
             floor = max(floor, int(record['timestamp'] * 1000))
@@ -251,7 +254,7 @@ class MemorySystem:
         finally:
             if recorder:
                 recorder.plugin_start_ms = old_start
-        return {'session_id': self.session_id, 'message_ids': ids}
+        return self._message_result(ids)
 
     @scoped
     def context(self, query: str, *, multi_hop: bool = False):
@@ -339,7 +342,7 @@ class MemorySystem:
             return []
         rows = self.provider._pipeline.atoms.promote(
             team_id=self.team_id, user_id=self.provider.user_key, agent_id=self.agent_id,
-            task_id=self.task_id, session_id=self.session_id, source_task=task_id,
+            task_id=self.task_id, source_task=task_id,
             source_agent=source_agent_id, min_priority=min_priority, types=types, limit=limit)
         return [a.as_dict() for a in rows]
 
@@ -358,8 +361,8 @@ class MemorySystem:
         return self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).read(filename)
 
     def _skill_scene(self, filename):
-        if not self.provider or self.provider._pipeline.prompt_mode != 'code':
-            raise ValueError('Skill export requires code mode')
+        if not self.provider:
+            raise RuntimeError('Local memory is disabled')
         return self.provider._pipeline.scoped_scene_sources(
             filename, team_id=self.team_id, agent_id=self.agent_id,
             user_id=self.provider.user_key, task_id=self.task_id,
@@ -386,7 +389,7 @@ class MemorySystem:
     @scoped
     @writable
     def commit(self):
-        """Original boundary: flush L1, project available L1/L2 into L3."""
+        """Flush L1 and process pending profile evidence."""
         return self._commit_snapshot(self.session_db.get_messages(self.session_id))
 
     def _end_session(self):
@@ -416,7 +419,7 @@ class MemorySystem:
         pipeline = self.provider._pipeline
         first = pipeline.flush_session(self.provider._scheduler_key(self.session_id), run_l2=False,
             session_id=self.session_id, team_id=self.team_id, agent_id=self.agent_id,
-            user_id=self.provider.user_key, task_id=self.task_id, mode=pipeline.prompt_mode)
+            user_id=self.provider.user_key, task_id=self.task_id)
         if first.get('success') is False:
             return first
         return pipeline.run_l2(self.provider._scheduler_key(self.session_id), source='manual',
@@ -526,8 +529,6 @@ class MemorySystem:
                     if isinstance(provider, FileKeyProvider):
                         provider.clear_cache()
                 self.memory_db.close()
-                if self._owns_session_db:
-                    self.session_db.close()
                 for client in self._client_cache.values():
                     close = getattr(client, 'close', None)
                     if callable(close):

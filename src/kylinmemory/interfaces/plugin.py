@@ -28,7 +28,8 @@ class LayeredMemoryProvider(MemoryProvider):
         # Host flags disable its old built-in; the plugin has independent flags.
         config['memory']['atom']['enabled'] = plugin_config.get('enabled', True)
         # The host owns L3 commit and its per-turn system-prompt refresh.
-        # Expose L1/L2 projection hooks below; never create a second L3 writer.
+        # Expose pending L1 evidence below; never create a second L3 writer.
+        config['memory']['atom']['host_manages_profile'] = True
         config['user_profile']['enabled'] = False
 
         def live_runtime():
@@ -120,6 +121,11 @@ class LayeredMemoryProvider(MemoryProvider):
         if self.system and self.system.provider:
             with runtime_context(self.system.home, self.system.config):
                 return self.system.provider.commit_session(messages, **kwargs)
+
+    def bind_profile_queue(self, callback, config, user_id):
+        if self.system and self.system.provider:
+            with runtime_context(self.system.home, self.system.config):
+                self.system.provider.bind_profile_queue(callback, config, user_id)
 
     def prepare_profile_sources(self):
         if self.system:

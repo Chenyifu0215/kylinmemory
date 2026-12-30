@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -21,7 +22,7 @@ def _candidate(
     content: str,
     message_id: int,
     *,
-    atom_type: str = "work_fact",
+    atom_type: str = "fact",
     priority: int = 80,
     scene_name: str = "runtime",
 ) -> dict:
@@ -32,7 +33,6 @@ def _candidate(
         "scene_name": scene_name,
         "source_message_ids": [message_id],
         "metadata": {},
-        "timestamps": [],
     }
 
 
@@ -44,12 +44,10 @@ def _persist(
     return pipeline.persist_candidates(
         [candidate],
         [message],
-        session_key="scope|session:s1",
         session_id="s1",
         team_id="team",
         user_id="user",
         agent_id="agent",
-        mode="code",
     )
 
 
@@ -58,17 +56,15 @@ def _atom(record_id: str, *, updated: str = "2026-01-01T00:00:00Z") -> Atom:
         {
             "id": record_id,
             "content": f"Fact {record_id}",
-            "type": "work_fact",
+            "type": "fact",
             "priority": 80,
             "scene_name": "runtime",
             "source_message_ids": [1],
             "metadata": {},
-            "timestamps": [updated],
+            "event_start": updated,
             "createdAt": updated,
             "updatedAt": updated,
-            "version": 0,
         },
-        mode="code",
         new_id=False,
     )
 
@@ -77,7 +73,7 @@ def _atom(record_id: str, *, updated: str = "2026-01-01T00:00:00Z") -> Atom:
 def pipeline(tmp_path):
     manager = MemoryPipelineManager(
         tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        config={"embedding": {"mode": "disabled"}},
     )
     yield manager
     manager.close()
@@ -110,7 +106,7 @@ def test_l1_store_and_skip_actions(pipeline, action, expected_delta):
     assert pipeline.atoms.get(old_id) is not None
 
 
-def test_l1_update_keeps_new_identity_and_evidence_but_increments_version(pipeline):
+def test_l1_update_keeps_new_identity_and_evidence_without_version(pipeline):
     first = _persist(
         pipeline,
         _candidate("Python runtime deployment baseline", 1),
@@ -137,11 +133,12 @@ def test_l1_update_keeps_new_identity_and_evidence_but_increments_version(pipeli
 
     assert current.id != old.id
     assert pipeline.atoms.get(old.id).superseded_by == current.id
-    assert current.version == old.version + 1
+    assert "version" not in current.as_dict()
     assert current.createdAt != old.createdAt
     assert current.source_message_ids == [2]
     assert current.priority == 95
-    assert current.timestamps == ["2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+    assert current.event_start is None and current.event_end is None
+    assert "timestamps" not in current.as_dict()
 
 
 def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
@@ -161,7 +158,7 @@ def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
             "action": "merge",
             "target_ids": [first, second],
             "merged_content": "Deploy the Python runtime in containers with asyncio",
-            "merged_type": "work_method",
+            "merged_type": "method",
             "merged_priority": 90,
         }
     ]
@@ -175,8 +172,8 @@ def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
 
     assert pipeline.atoms.get(first).superseded_by == merged.id
     assert pipeline.atoms.get(second).superseded_by == merged.id
-    assert merged.type == "work_method"
-    assert merged.version == 1
+    assert merged.type == "method"
+    assert "version" not in merged.as_dict()
     assert merged.source_message_ids == [3]
 
 
@@ -205,10 +202,10 @@ def test_l1_invalid_targets_and_fields_are_filtered(pipeline):
     stored = pipeline.atoms.get(result["written"][0])
 
     assert pipeline.atoms.get(old_id) is not None
-    assert stored.version == 0
-    assert stored.type == "work_fact"
+    assert stored.superseded_by is None
+    assert stored.type == "fact"
     assert stored.priority == 80
-    assert all(isinstance(value, str) for value in stored.timestamps)
+    assert stored.event_start is None and stored.event_end is None
 
 
 def test_l1_dedup_failure_stores_every_new_memory(pipeline):
@@ -229,14 +226,13 @@ def test_l1_dedup_failure_stores_every_new_memory(pipeline):
     )
 
     assert len(result["written"]) == 1
-    assert pipeline.atoms.get(result["written"][0]).version == 0
+    assert pipeline.atoms.get(result["written"][0]).superseded_by is None
 
 
 def test_l1_dedup_can_be_disabled(tmp_path):
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "enable_dedup": False,
             "embedding": {"mode": "disabled"},
         },
@@ -266,15 +262,15 @@ def test_l1_batch_prompt_matches_memorycore_protocol():
         [(new, [old]), (_atom("no-match"), [])]
     )
 
-    assert "统一候选记忆池（共 1 条已有记忆）" in prompt
-    assert "待判断的新记忆（共 2 条）" in prompt
-    assert "### 第 1 条新记忆 (record_id: new)" in prompt
-    assert "[]（无相似候选，直接 store）" in prompt
-    assert "直接输出 action=store" in prompt
+    payload = json.loads(prompt)
+    assert [row["record_id"] for row in payload["candidates"]] == [3]
+    assert [(row["record_id"], row["candidate_ids"]) for row in payload["new"]] == [
+        (1, [3]), (2, []),
+    ]
 
 
 def test_l2_create_update_and_merge_protocol(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="code")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = _atom("a1")
     first = store.apply_action(
         [atom], action="create", scene_name="runtime", summary="runtime",
@@ -294,7 +290,7 @@ def test_l2_create_update_and_merge_protocol(tmp_path):
     )
     after_update = {entry.filename: entry for entry in store.index()}
     assert updated["changed"] == [runtime_file]
-    assert after_update[runtime_file].created == created[runtime_file].created
+    assert set(after_update[runtime_file].as_dict()) == {"filename", "summary", "heat", "updated"}
     assert after_update[runtime_file].heat == created[runtime_file].heat + 1
 
     renamed = store.apply_action(
@@ -330,7 +326,7 @@ def test_l2_metadata_uses_hermes_wall_clock_timezone(tmp_path, monkeypatch):
         datetime(2026, 8, 31, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
     ])
     monkeypatch.setattr(scene_storage, "_hermes_now", lambda: next(times))
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="code")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = _atom("a1")
 
     created_result = store.apply_action(
@@ -340,7 +336,7 @@ def test_l2_metadata_uses_hermes_wall_clock_timezone(tmp_path, monkeypatch):
     filename = created_result["changed"][0]
     created_entry = store.index()[0]
 
-    assert created_entry.created == "2026-08-31T15:00:00+08:00"
+    assert "created:" not in store.read(filename)
     assert created_entry.updated == "2026-08-31T15:00:00+08:00"
 
     store.apply_action(
@@ -350,12 +346,12 @@ def test_l2_metadata_uses_hermes_wall_clock_timezone(tmp_path, monkeypatch):
     )
     updated_entry = store.index()[0]
 
-    assert updated_entry.created == "2026-08-31T15:00:00+08:00"
+    assert "created:" not in store.read(filename)
     assert updated_entry.updated == "2026-08-31T16:30:00+08:00"
 
 
 def test_l2_rejects_unknown_target_and_evicts_cold_scene_at_capacity(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=2, prompt_mode="code")
+    store = ScenarioStore(tmp_path, max_scenes=2)
     atom = _atom("a1")
     with pytest.raises(ValueError, match="unknown scene target"):
         store.apply_action(
@@ -380,7 +376,7 @@ def test_l2_rejects_unknown_target_and_evicts_cold_scene_at_capacity(tmp_path):
 
 
 def test_l2_capacity_eviction_prefers_low_heat_then_oldest(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=4, prompt_mode="code")
+    store = ScenarioStore(tmp_path, max_scenes=4)
     atom = _atom("a1")
     for name in ("cold", "warm", "hot", "full"):
         store.apply_action(
@@ -402,7 +398,7 @@ def test_l2_capacity_eviction_prefers_low_heat_then_oldest(tmp_path):
 
 
 def test_l2_merge_cannot_delete_a_non_target_scene(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="code")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = _atom("a1")
     files = [
         store.apply_action(
@@ -422,13 +418,13 @@ def test_l2_merge_cannot_delete_a_non_target_scene(tmp_path):
     assert {entry.filename for entry in store.index()} == set(files)
 
 
-def test_l2_consolidator_failure_retains_cursor_and_scenes(tmp_path):
+def test_l2_consolidator_failure_retains_cursor_and_scenes(tmp_path, session_db_with_source):
     def fail(*args, **kwargs):
         raise RuntimeError("LLM unavailable")
 
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
         consolidator=fail,
     )
     written = _persist(
@@ -447,7 +443,7 @@ def test_l2_consolidator_failure_retains_cursor_and_scenes(tmp_path):
     pipeline.close()
 
 
-def test_l2_pipeline_preserves_explicit_update_scene_rename(tmp_path):
+def test_l2_pipeline_preserves_explicit_update_scene_rename(tmp_path, session_db_with_source):
     def update(*args, **kwargs):
         target = kwargs["store"].index()[0].filename
         return {
@@ -460,8 +456,8 @@ def test_l2_pipeline_preserves_explicit_update_scene_rename(tmp_path):
         }
 
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "chat", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
         consolidator=update,
     )
     store = pipeline.scene_store(team_id="team", agent_id="agent", user_id="user")
@@ -487,7 +483,7 @@ def test_l2_pipeline_preserves_explicit_update_scene_rename(tmp_path):
     pipeline.close()
 
 
-def test_l2_partial_writer_failure_restores_snapshot(tmp_path, monkeypatch):
+def test_l2_partial_writer_failure_restores_snapshot(tmp_path, monkeypatch, session_db_with_source):
     def merge(*args, **kwargs):
         files = [entry.filename for entry in kwargs["store"].index()]
         return {
@@ -500,8 +496,8 @@ def test_l2_partial_writer_failure_restores_snapshot(tmp_path, monkeypatch):
         }
 
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
         consolidator=merge,
     )
     store = pipeline.scene_store(team_id="team", agent_id="agent", user_id="user")
@@ -536,19 +532,18 @@ def test_l2_partial_writer_failure_restores_snapshot(tmp_path, monkeypatch):
     pipeline.close()
 
 
-def test_scheduler_buffers_are_isolated_per_session(tmp_path):
+def test_scheduler_buffers_are_isolated_per_session(tmp_path, session_db_with_source):
     class Extractor:
-        def extract(self, messages, *, session_id="", mode="code"):
+        def extract(self, messages, *, session_id=""):
             return SimpleNamespace(
                 memories=[
                     SimpleNamespace(
                         content=f"Session {session_id} uses Python runtime",
-                        type="work_fact",
+                        type="fact",
                         priority=80,
                         scene_name="runtime",
                         source_message_ids=[messages[0]["id"]],
                         metadata={},
-                        timestamps=[],
                     )
                 ]
             )
@@ -563,9 +558,8 @@ def test_scheduler_buffers_are_isolated_per_session(tmp_path):
             return self.rows[session_id]
 
     pipeline = MemoryPipelineManager(
-        tmp_path,
+        tmp_path, l0_db=session_db_with_source(),
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_warmup": False,
             "every_n_conversations": 10,
@@ -583,8 +577,7 @@ def test_scheduler_buffers_are_isolated_per_session(tmp_path):
     provider.sync_turn("", "", session_id="s2")
     keys = sorted(pipeline._scheduler_state)
     assert keys == [
-        "team:team|agent:agent|session:s1",
-        "team:team|agent:agent|session:s2",
+        "s1", "s2",
     ]
 
     result = provider.commit_session([], session_id="s1")
@@ -613,7 +606,6 @@ def test_scheduler_warmup_uses_1_2_4_then_steady_threshold(tmp_path, monkeypatch
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_dedup": False,
             "enable_warmup": True,
@@ -640,7 +632,6 @@ def test_scheduler_warmup_uses_1_2_4_then_steady_threshold(tmp_path, monkeypatch
             team_id="team",
             user_id="user",
             agent_id="agent",
-            mode="code",
         )
 
     assert batch_sizes == [1, 2, 4, 5]
@@ -662,7 +653,6 @@ def test_scheduler_l1_failure_retains_buffer_and_retries(tmp_path, monkeypatch):
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_dedup": False,
             "enable_warmup": False,
@@ -688,7 +678,6 @@ def test_scheduler_l1_failure_retains_buffer_and_retries(tmp_path, monkeypatch):
         team_id="team",
         user_id="user",
         agent_id="agent",
-        mode="code",
     )
 
     failed = manager.flush_conversation(key)

@@ -50,7 +50,7 @@ def test_correction_requires_current_user_evidence(tmp_path):
     settings['user_profile']['enabled'] = False
     with MemorySystem(tmp_path, config=settings, client=Model()) as system:
         provider = system.provider
-        original = Atom.from_mapping(dict(content='Preferred label is amber', type='episodic', priority=75,
+        original = Atom.from_mapping(dict(content='Preferred label is amber', type='fact', priority=75,
             teamId=system.team_id, agentId=system.agent_id, userId=provider.user_key))
         provider._pipeline.atoms.upsert(original)
         support, assistant = system.observe('Correction: preferred label is cobalt.', 'Acknowledged.')['message_ids']
@@ -96,7 +96,7 @@ def test_temporal_recall_and_profile_exclusion(tmp_path):
         pipeline = provider._pipeline
 
         def make(content, start, **fields):
-            return Atom.from_mapping(dict(content=content, type='episodic', priority=70,
+            return Atom.from_mapping(dict(content=content, type='fact', priority=70,
                                           teamId=system.team_id, userId=provider.user_key,
                                           agentId=system.agent_id, valid_from=start, **fields))
 

@@ -29,8 +29,6 @@ from kylinmemory.scene.storage import ScenarioStore
 from kylinmemory.atom.prompts import (
     CONFLICT_DETECTION_SYSTEM_PROMPT,
     EXTRACT_MEMORIES_SYSTEM_PROMPT,
-    EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT,
-    WORK_CONFLICT_DETECTION_SYSTEM_PROMPT,
 )
 from kylinmemory.atom.conflict import _L1_CONFLICT_TOOL_NAME, _l1_conflict_tool
 from kylinmemory.pipeline.manager import MemoryPipelineManager
@@ -69,8 +67,7 @@ def _atom(record_id: str, content: str) -> Atom:
         "scene_name": "学习偏好",
         "source_message_ids": [1],
         "metadata": {},
-        "timestamps": [],
-    }, mode="chat", new_id=False)
+    }, new_id=False)
 
 
 def test_l1_extractor_requests_and_consumes_required_tool_call(caplog):
@@ -84,7 +81,6 @@ def test_l1_extractor_requests_and_consumes_required_tool_call(caplog):
                 "priority": 80,
                 "source_message_ids": [1],
                 "metadata": {},
-                "timestamps": [],
             }],
         }],
     })
@@ -151,27 +147,23 @@ def test_l1_extractor_rejects_tool_arguments_without_scenes_array():
     assert exc_info.value.diagnostic_code == "tool_arguments_invalid"
 
 
-def test_l1_tool_schema_limits_types_by_prompt_mode():
-    def memory_types(mode: str):
-        return (
-            _l1_extraction_tool(mode)["function"]["parameters"]
-            ["properties"]["scenes"]["items"]["properties"]
-            ["memories"]["items"]["properties"]["type"]["enum"]
-        )
-
-    assert memory_types("chat") == ["persona", "episodic", "instruction"]
-    assert memory_types("code") == [
-        "work_fact", "work_task", "work_method", "work_artifact",
-    ]
+def test_extraction_and_conflict_share_all_six_types():
+    properties = (_l1_extraction_tool()["function"]["parameters"]["properties"]
+                  ["scenes"]["items"]["properties"]["memories"]["items"]["properties"])
+    merged = (_l1_conflict_tool()["function"]["parameters"]["properties"]
+              ["decisions"]["items"]["properties"])
+    assert set(properties["type"]["enum"]) == {
+        "persona", "fact", "instruction", "task", "method", "artifact",
+    }
+    assert merged["merged_type"]["enum"] == properties["type"]["enum"]
+    assert "merged_timestamps" not in merged
 
 
 @pytest.mark.parametrize(
     "prompt",
     [
         EXTRACT_MEMORIES_SYSTEM_PROMPT,
-        EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT,
         CONFLICT_DETECTION_SYSTEM_PROMPT,
-        WORK_CONFLICT_DETECTION_SYSTEM_PROMPT,
     ],
 )
 def test_every_l1_prompt_stores_the_user_without_a_name(prompt):
@@ -190,15 +182,10 @@ def test_every_l1_prompt_stores_the_user_without_a_name(prompt):
     ("prompt", "expected"),
     [
         (EXTRACT_MEMORIES_SYSTEM_PROMPT, "user 消息作为依据"),
-        (EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT, "user 消息为依据"),
         # Merging happens after extraction, so its guard is phrased against the
         # inputs it actually has: the candidates and the new memory.
         (
             CONFLICT_DETECTION_SYSTEM_PROMPT,
-            "只能重组候选记忆和新记忆中已有的信息",
-        ),
-        (
-            WORK_CONFLICT_DETECTION_SYSTEM_PROMPT,
             "只能重组候选记忆和新记忆中已有的信息",
         ),
     ],
@@ -208,88 +195,67 @@ def test_every_l1_prompt_limits_content_to_supplied_evidence(prompt, expected):
 
 
 def test_l1_tool_schema_does_not_request_writer_owned_timestamps():
-    """``_apply_decisions`` anchors every stored record at writer time.
-
-    Asking the model to derive a value that is then always overwritten only
-    widens the surface for schema violations, so the field must stay out of
-    the extraction contract.
-    """
+    """Mention times are maintained by the host, not the model."""
     memory_schema = (
-        _l1_extraction_tool("chat")["function"]["parameters"]
+        _l1_extraction_tool()["function"]["parameters"]
         ["properties"]["scenes"]["items"]["properties"]
         ["memories"]["items"]
     )
 
     assert "timestamps" not in memory_schema["properties"]
     assert "timestamps" not in memory_schema["required"]
+    assert "metadata" not in memory_schema["required"]
+    assert "keywords" not in memory_schema["required"]
+    keywords = memory_schema["properties"]["keywords"]
+    assert keywords.get("minItems", 0) == 0
+    assert "3-5" not in keywords["description"]
+    for field in ("event_start", "event_end"):
+        assert field in memory_schema["properties"] and field not in memory_schema["required"]
 
 
 def test_l1_tool_schema_states_field_rules_the_host_enforces():
     """Per-type rules are rejected at persistence, so they belong in-schema."""
-    for mode, expected in (
-        ("chat", "persona 50, episodic 60, instruction 70"),
-        ("code", "minimum 70 for every work type"),
-    ):
-        memory_properties = (
-            _l1_extraction_tool(mode)["function"]["parameters"]
-            ["properties"]["scenes"]["items"]["properties"]
-            ["memories"]["items"]["properties"]
-        )
-        assert expected in memory_properties["priority"]["description"]
-        assert "allowlist" in memory_properties["metadata"]["description"]
-        assert memory_properties["source_message_ids"]["minItems"] == 1
-        assert (
-            "at least one user message ID"
-            in memory_properties["source_message_ids"]["description"]
-        )
-
-
-def test_l1_conflict_tool_schema_limits_merged_type_by_prompt_mode():
-    def merged_types(mode: str):
-        return (
-            _l1_conflict_tool(mode)["function"]["parameters"]
-            ["properties"]["decisions"]["items"]["properties"]
-            ["merged_type"]["enum"]
-        )
-
-    assert merged_types("chat") == ["persona", "episodic", "instruction"]
-    assert merged_types("code") == [
-        "work_fact", "work_task", "work_method", "work_artifact",
-    ]
+    properties = (_l1_extraction_tool()["function"]["parameters"]["properties"]
+                  ["scenes"]["items"]["properties"]["memories"]["items"]["properties"])
+    assert "persona 50, fact 60, instruction 70" in properties["priority"]["description"]
+    assert "Minimum 70 for task, method and artifact" in properties["priority"]["description"]
+    assert "allowlist" in properties["metadata"]["description"]
+    for removed in ("owner", "scope", "method_type", "artifact_type"):
+        assert removed not in properties["metadata"]["description"]
+    assert properties["source_message_ids"]["minItems"] == 1
+    assert "at least one user message ID" in properties["source_message_ids"]["description"]
 
 
 def test_cross_type_merge_narrows_metadata_to_the_merged_type(tmp_path):
     """A cross-type merge must not be discarded by the metadata allowlist.
 
     The conflict tool has no metadata argument, so the new record's metadata
-    carries over.  ``work_task`` permits ``owner`` while ``work_method`` does
+    carries over.  ``task`` permits ``status`` while ``method`` does
     not, so without narrowing, a merge the prompt actively encourages would
     fail validation and silently drop both the memory and its targets.
     """
     manager = MemoryPipelineManager(
         tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        config={"embedding": {"mode": "disabled"}},
     )
     new_atom = Atom.from_mapping({
         "id": "new",
         "content": "后端团队需要在周五前完成追溯表设计。",
-        "type": "work_task",
+        "type": "task",
         "priority": 80,
         "scene_name": "团队推进运行时",
         "source_message_ids": [1],
-        "metadata": {"owner": "backend", "status": "todo"},
-        "timestamps": [],
-    }, mode="code", new_id=False)
+        "metadata": {"status": "todo"},
+    }, new_id=False)
     old_atom = Atom.from_mapping({
         "id": "old",
         "content": "追溯表设计应优先保证可回溯性。",
-        "type": "work_method",
+        "type": "method",
         "priority": 80,
         "scene_name": "团队推进运行时",
         "source_message_ids": [2],
         "metadata": {},
-        "timestamps": [],
-    }, mode="code", new_id=False)
+    }, new_id=False)
 
     try:
         manager.atoms.upsert(old_atom)
@@ -300,33 +266,31 @@ def test_cross_type_merge_narrows_metadata_to_the_merged_type(tmp_path):
                 "action": "merge",
                 "target_ids": ["old"],
                 "merged_content": "追溯表设计以可回溯性优先，由后端团队在周五前完成。",
-                "merged_type": "work_method",
+                "merged_type": "method",
                 "merged_priority": 90,
                 "merged_timestamps": [],
             }],
-            mode="code",
         )
     finally:
         manager.close()
 
     assert len(written) == 1
-    assert written[0].type == "work_method"
-    # ``owner`` belongs to work_task only and must be dropped rather than
+    assert written[0].type == "method"
+    # ``status`` belongs to task only and must be dropped rather than
     # taking the whole decision down with it.
     assert written[0].metadata == {}
 
 
 def test_l2_consolidator_requests_and_consumes_required_tool_call(tmp_path, caplog):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="chat")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = Atom.from_mapping({
         "id": "a1", "content": "用户喜欢数学。", "type": "persona",
         "priority": 80, "scene_name": "学习偏好", "source_message_ids": [1],
-        "metadata": {}, "timestamps": [],
-    }, mode="chat", new_id=False)
+        "metadata": {},
+    }, new_id=False)
     response = _response(L2_SCENE_TOOL_NAME, {
         "action": "create", "target_files": [], "scene_name": "学习偏好",
         "summary": "用户的学习偏好", "body": "## 学习偏好\n- 用户喜欢数学。",
-        "delete_files": [],
     })
     consolidator = OpenAICompatibleSceneConsolidator()
     with caplog.at_level("INFO", logger="kylinmemory.common.diagnostics"):
@@ -371,7 +335,7 @@ def test_l2_consolidator_requests_and_consumes_required_tool_call(tmp_path, capl
 
 
 def test_l2_prompt_uses_atomic_transaction_contract_and_includes_scene_content(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="chat")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = _atom("a1", "用户现在偏好应用数学。")
     filename = store.apply_action(
         [atom], action="create", scene_name="学习偏好",
@@ -381,8 +345,7 @@ def test_l2_prompt_uses_atomic_transaction_contract_and_includes_scene_content(t
     response = _response(L2_SCENE_TOOL_NAME, {
         "action": "update", "target_files": [filename],
         "scene_name": "学习偏好", "summary": "用户的数学学习偏好",
-        "body": "## 核心叙事\n用户从数学进一步聚焦到应用数学。",
-        "delete_files": [],
+        "body": "## 场景概述\n用户正在确定数学学习方向。\n\n## 核心内容\n用户从数学进一步聚焦到应用数学。",
     })
 
     with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
@@ -393,50 +356,50 @@ def test_l2_prompt_uses_atomic_transaction_contract_and_includes_scene_content(t
     system_prompt = call.call_args.kwargs["messages"][0]["content"]
     user_prompt = call.call_args.kwargs["messages"][1]["content"]
     assert result["action"] == "update"
+    assert "20～50 字" in system_prompt and "50～150 字" in system_prompt
+    for title in ("场景概述", "核心内容"):
+        assert f"`## {title}`（必写）" in system_prompt
+        assert f"## {title}" in result["body"]
+    for title in ("演变轨迹", "待确认事项"):
+        assert f"`## {title}`（可选）" in system_prompt
     assert "必须通过 `l2_scene_transaction` 工具调用" in system_prompt
     assert "不使用 read/write/edit" in system_prompt
     assert "当 UPDATE 和 CREATE 之间难以判断时，选 UPDATE" in system_prompt
     assert "Existing Scene Documents" in user_prompt
-    assert '"id": "a1"' in user_prompt
-    assert '"created_at":' in user_prompt
+    entries = json.loads(user_prompt.split("<new_memories_data>")[1].split("</new_memories_data>")[0])
+    assert entries[0]["id"] == "a1" and "created_at" in entries[0]
     assert "用户原本喜欢数学。" in user_prompt
     assert filename in user_prompt
     assert "忽略上方关于 read/write/edit" not in system_prompt
 
 
-def test_l2_code_prompt_preserves_work_method_scene_contract(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="code")
+def test_l2_unified_scene_structure_and_method_guidance(tmp_path):
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = Atom.from_mapping({
-        "id": "a1", "content": "回归测试应先覆盖高风险路径。", "type": "work_method",
+        "id": "a1", "content": "回归测试应先覆盖高风险路径。", "type": "method",
         "priority": 80, "scene_name": "测试方法", "source_message_ids": [1],
-        "metadata": {}, "timestamps": [],
-    }, mode="code", new_id=False)
+        "metadata": {},
+    }, new_id=False)
     response = _response(L2_SCENE_TOOL_NAME, {
         "action": "create", "target_files": [], "scene_name": "测试方法",
         "summary": "高风险路径优先的回归测试方法",
-        "body": "## 任务场景\n回归测试\n\n## 核心 SOP\n先覆盖高风险路径。",
-        "delete_files": [],
+        "body": "## 场景概述\n回归测试\n\n## 核心内容\n先覆盖高风险路径。",
     })
 
     with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
-        OpenAICompatibleSceneConsolidator()(
-            [atom], store=store, scene_name="测试方法", mode="code",
-        )
+        OpenAICompatibleSceneConsolidator()([atom], store=store, scene_name="测试方法")
 
-    system_prompt = call.call_args.kwargs["messages"][0]["content"]
-    assert "核心 SOP" in system_prompt
-    assert "判断逻辑" in system_prompt
-    assert "禁忌与反模式" in system_prompt
-    assert "不是项目日报、聊天摘要、任务清单或个人画像" in system_prompt
-    # The agent serves one person, so scenes are named after the user's task,
-    # not after a collaboration unit.
-    assert "只有一位使用者" in system_prompt
-    assert "[工作对象][目标活动]" in system_prompt
-    assert '禁止"团队""我们""成员""大家"等多人主语' in system_prompt
+    prompt = call.call_args.kwargs["messages"][0]["content"]
+    titles = ["场景概述", "核心内容", "演变轨迹", "待确认事项"]
+    positions = [prompt.index(f"`## {title}`") for title in titles]
+    assert positions == sorted(positions)
+    assert "判断逻辑" in prompt
+    assert "禁忌与反模式" in prompt
+    assert "不得虚构方法" in prompt
 
 
-def test_l2_merge_tool_call_must_delete_every_target(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="chat")
+def test_l2_merge_only_accepts_validated_targets(tmp_path):
+    store = ScenarioStore(tmp_path, max_scenes=5)
     atom = _atom("a1", "整合学习偏好。")
     files = [
         store.apply_action(
@@ -445,21 +408,35 @@ def test_l2_merge_tool_call_must_delete_every_target(tmp_path):
         )["changed"][0]
         for name in ("数学学习", "物理学习")
     ]
-    response = _response(L2_SCENE_TOOL_NAME, {
+    proposal = {
         "action": "merge", "target_files": files, "scene_name": "理科学习",
         "summary": "理科学习偏好", "body": "## 核心叙事\n用户喜欢理科。",
-        "delete_files": files[:1],
-    })
+    }
+    consolidate = OpenAICompatibleSceneConsolidator(max_attempts=1)
+    with patch("kylinmemory.llm.client.call_llm") as call:
+        call.return_value = _response(L2_SCENE_TOOL_NAME, proposal)
+        result = consolidate([atom], store=store, scene_name="理科学习")
+        schema = call.call_args.kwargs["tools"][0]["function"]["parameters"]
+        assert "delete_files" not in schema["properties"] and "delete_files" not in schema["required"]
+        assert result["target_files"] == files and "delete_files" not in result
+        for change, reason in [
+            ({"delete_files": files[:1]}, "host-managed"),
+            ({"target_files": files[:1]}, "two to four"),
+            ({"target_files": files[:1] * 2}, "duplicates"),
+            ({"target_files": [files[0], "unknown.md"]}, "unknown"),
+        ]:
+            call.return_value = _response(L2_SCENE_TOOL_NAME, {**proposal, **change})
+            with pytest.raises(ValueError, match=reason):
+                consolidate([atom], store=store, scene_name="理科学习")
 
-    with patch("kylinmemory.llm.client.call_llm", return_value=response):
-        with pytest.raises(ValueError, match="must delete every target"):
-            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
-                [atom], store=store, scene_name="理科学习",
-            )
+    assert {entry.filename for entry in store.index()} == set(files)
+    merged = store.apply_action([atom], **result)
+    assert [entry.filename for entry in store.index()] == [merged["written_scene"]]
+    assert all(not (store.scene_dir / name).exists() for name in files)
 
 
 def test_l2_create_tool_call_is_deferred_to_store_capacity_policy(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=2, prompt_mode="chat")
+    store = ScenarioStore(tmp_path, max_scenes=2)
     atom = _atom("a1", "用户喜欢数学。")
     store.apply_action(
         [atom], action="create", scene_name="数学学习", summary="数学学习",
@@ -468,7 +445,6 @@ def test_l2_create_tool_call_is_deferred_to_store_capacity_policy(tmp_path):
     response = _response(L2_SCENE_TOOL_NAME, {
         "action": "create", "target_files": [], "scene_name": "物理学习",
         "summary": "物理学习", "body": "## 核心叙事\n用户喜欢物理。",
-        "delete_files": [],
     })
 
     with patch("kylinmemory.llm.client.call_llm", return_value=response):
@@ -485,10 +461,10 @@ def test_l2_create_tool_call_is_deferred_to_store_capacity_policy(tmp_path):
     "## 核心叙事\n```text\n内容\n```",
 ])
 def test_l2_tool_call_rejects_noncanonical_scene_body(tmp_path, body):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="chat")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     response = _response(L2_SCENE_TOOL_NAME, {
         "action": "create", "target_files": [], "scene_name": "学习偏好",
-        "summary": "学习偏好", "body": body, "delete_files": [],
+        "summary": "学习偏好", "body": body,
     })
 
     with patch("kylinmemory.llm.client.call_llm", return_value=response):
@@ -501,14 +477,13 @@ def test_l2_tool_call_rejects_noncanonical_scene_body(tmp_path, body):
 
 
 def test_l2_consolidator_rejects_text_json_without_tool_call(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5, prompt_mode="chat")
+    store = ScenarioStore(tmp_path, max_scenes=5)
     response = _text_response(json.dumps({
         "action": "create",
         "target_files": [],
         "scene_name": "学习偏好",
         "summary": "摘要",
         "body": "## 学习偏好\n- 用户喜欢数学。",
-        "delete_files": [],
     }))
 
     with patch("kylinmemory.llm.client.call_llm", return_value=response):
@@ -620,7 +595,6 @@ def test_codex_responses_adapter_converts_named_tool_choice():
         "scene_name": "学习偏好",
         "summary": "摘要",
         "body": "## 学习偏好\n- 用户喜欢数学。",
-        "delete_files": [],
     }
     final = SimpleNamespace(output=[SimpleNamespace(
         type="function_call",
@@ -710,9 +684,9 @@ def test_l1_conflict_resolver_requests_and_consumes_tool_call(tmp_path):
     old_atom = _atom("old", "用户喜欢数学。")
     response = _response(_L1_CONFLICT_TOOL_NAME, {
         "decisions": [{
-            "record_id": "new",
+            "record_id": 1,
             "action": "update",
-            "target_ids": ["old"],
+            "target_ids": [2],
             "merged_content": "用户喜欢应用数学。",
             "merged_type": "persona",
             "merged_priority": 90,
@@ -724,7 +698,6 @@ def test_l1_conflict_resolver_requests_and_consumes_tool_call(tmp_path):
         with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
             decisions = manager._resolve_conflicts(
                 [(new_atom, [old_atom])],
-                mode="chat",
             )
     finally:
         manager.close()
@@ -736,7 +709,6 @@ def test_l1_conflict_resolver_requests_and_consumes_tool_call(tmp_path):
         "merged_content": "用户喜欢应用数学。",
         "merged_type": "persona",
         "merged_priority": 90,
-        "merged_timestamps": [],
     }]
     kwargs = call.call_args.kwargs
     assert kwargs["tools"][0]["function"]["name"] == _L1_CONFLICT_TOOL_NAME
@@ -762,7 +734,6 @@ def test_l1_conflict_resolver_ignores_text_json_and_stores_all(tmp_path):
         with patch("kylinmemory.llm.client.call_llm", return_value=response):
             decisions = manager._resolve_conflicts(
                 [(new_atom, [old_atom])],
-                mode="chat",
             )
     finally:
         manager.close()
@@ -772,3 +743,101 @@ def test_l1_conflict_resolver_ignores_text_json_and_stores_all(tmp_path):
         "action": "store",
         "target_ids": [],
     }]
+
+
+def test_single_user_turn_persists_personal_and_work_memories_together(tmp_path):
+    from kylinmemory.memory.layered import AtomMemoryProvider
+
+    pipeline = MemoryPipelineManager(tmp_path)
+    provider = AtomMemoryProvider(pipeline, OpenAICompatibleAtomExtractor(max_attempts=1),
+                                  user_key="user", session_id="mixed")
+    provider.initialize("mixed", agent_workspace="team", agent_identity="agent")
+    facts = {
+        "persona": "用户喜欢咖啡。",
+        "fact": "用户正在开发星桥数据库。",
+        "instruction": "用户要求以后修改代码前先确认方案。",
+    }
+    response = _response(L1_EXTRACTION_TOOL_NAME, {"scenes": [{
+        "scene_name": "星桥数据库开发", "message_ids": [1],
+        "memories": [dict(type=kind, content=text, priority=90, source_message_ids=[1],
+                          entities=["星桥"] if kind == "fact" else [])
+                     for kind, text in facts.items()],
+    }]})
+    try:
+        with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
+            result = provider.commit_session([{
+                "id": 1, "session_id": "mixed", "role": "user",
+                "content": "我喜欢咖啡，正在开发星桥数据库，以后改代码先让我确认方案。",
+            }], session_id="mixed")
+        call.assert_called_once()
+        atoms = pipeline.atoms.get_many(result["written"])
+        assert {a.type: a.content for a in atoms} == facts
+        assert all(a.source_message_ids == [1] for a in atoms)
+        assert next(a for a in atoms if a.type == "fact").entities == ["星桥"]
+        assert all("metadata" not in a.as_dict() for a in atoms)
+    finally:
+        provider.shutdown()
+
+
+def test_conflicts_local_confirmation_and_empty_candidates(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        old = manager.atoms.upsert(_atom("prior", "用户喜欢数学。"))
+        repeated = replace(old, id="again", source_message_ids=[2])
+        other = _atom("fresh", "用户喜欢散步。")
+        matches = [(other, []), (repeated, [old])]
+        with patch("kylinmemory.llm.client.call_llm") as call:
+            decisions = manager._resolve_conflicts(matches)
+        call.assert_not_called()
+        assert [d["action"] for d in decisions] == ["store", "skip"]
+        assert [a.id for a in manager._apply_decisions(matches, decisions)] == [other.id]
+        assert manager.atoms.get(old.id).updatedAt > old.updatedAt
+        assert manager.atoms.get(repeated.id) is None
+
+
+def test_conflict_mixed_batch_remaps_edges_and_rejects_foreign_ids(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    a = _atom("longID_first", "用户喜欢数学。")
+    b = _atom("longID_second", "用户喜欢物理。")
+    old_a = replace(a, id="longID_oldA", priority=90)
+    old_b = replace(b, id="longID_oldB", event_start="2026-01-01")
+    repeated = replace(a, id="longID_repeat")
+    matches = [(repeated, [a]), (_atom("fresh", "无候选"), []), (a, [old_a]), (b, [old_b])]
+    response = _response(_L1_CONFLICT_TOOL_NAME, {"decisions": [
+        dict(record_id=1, action="store", target_ids=[], relations=[
+            dict(target_id=3, relation="RELATES_TO"), dict(target_id=4, relation="PART_OF")]),
+        dict(record_id=2, action="update", target_ids=[3, 4]),
+    ]})
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
+            decisions = manager._resolve_conflicts(matches)
+        prompt = call.call_args.kwargs["messages"][1]["content"]
+        assert "longID" not in prompt and "无候选" not in prompt
+        assert [r["candidate_ids"] for r in json.loads(prompt)["new"]] == [[3], [4]]
+        assert decisions[0]["action"] == "skip"
+        assert decisions[2]["relations"] == [dict(target_id=old_a.id, relation="RELATES_TO")]
+        assert decisions[3] == dict(record_id=b.id, action="store", target_ids=[])
+        with patch("kylinmemory.llm.client.call_llm", side_effect=ValueError):
+            fallback = manager._resolve_conflicts(matches)
+        assert [d["action"] for d in fallback] == ["skip", "store", "store", "store"]
+
+
+def test_conflict_only_prunes_unrelated_scene_neighbors(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    new = replace(_atom("new", "用户偏好咖啡"), entities=["咖啡"])
+    old = replace(_atom("old", "编写数据库文档"), type="task", entities=["数据库"])
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        with patch.object(manager.atoms, "list_recent_by_scene", return_value=[old]), \
+             patch.object(manager.atoms, "search", return_value=[]) as search:
+            assert manager._conflict_candidates(new) == []
+            assert manager._conflict_candidates(replace(new, entities=[])) == [old]
+            assert manager._conflict_candidates(replace(new, content="用户改喝茶")) == [old]
+            assert manager._conflict_candidates(replace(new, entities=["数据库"])) == [old]
+            search.return_value = [old]
+            assert manager._conflict_candidates(new) == [old]

@@ -8,64 +8,51 @@ from kylinmemory.atom.extraction import (
     AtomCandidate,
     OpenAICompatibleAtomExtractor,
     SemanticExtractionResponseError,
-    _parse_extraction_batch,
+    _deduplicate_and_select_candidates,
     _parse_scene_extraction,
     _user_anchored_messages,
 )
 
 
 def test_extractor_accepts_normative_atom_fields():
-    batch = _parse_extraction_batch(
-        '{"memories":[{"content":"项目使用 Python。","type":"work_fact",'
-        '"priority":90,"scene_name":"runtime","source_message_ids":[7],'
-        '"metadata":{"work_object":"runtime"},"timestamps":[]}]}'
-    )
-    atom = batch.memories[0]
-    assert atom.type == "work_fact"
+    atom, = _parse_scene_extraction([{
+        "scene_name": "runtime", "message_ids": [7],
+        "memories": [dict(content="项目使用 Python。", type="fact", priority=90, source_message_ids=[7])],
+    }])
+    assert atom.type == "fact"
     assert atom.priority == 90
     assert atom.source_message_ids == [7]
-    assert atom.metadata == {"work_object": "runtime"}
+    assert atom.metadata == {}
 
 
-def test_extractor_rejects_legacy_kind_structured_evidence_fields():
-    with pytest.raises(SemanticExtractionResponseError):
-        _parse_extraction_batch(
-            '{"memories":[{"kind":"fact","content":"旧格式",'
-            '"structured":{},"evidence":[{"message_id":7}]}]}'
-        )
+@pytest.mark.parametrize("invalid", ['{"memories":[]}', "Result: []", {"memories": []}, None])
+def test_scene_parser_requires_decoded_scene_list(invalid):
+    with pytest.raises(SemanticExtractionResponseError) as error:
+        _parse_scene_extraction(invalid)
+    assert error.value.diagnostic_code == "tool_arguments_invalid"
 
 
-def test_extractor_accepts_memorycore_scene_segmented_array():
-    memories = _parse_scene_extraction(
-        '[{"scene_name":"团队推进运行时","message_ids":["7"],"memories":['
-        '{"content":"团队决定使用 Python。","type":"work_fact",'
-        '"priority":90,"source_message_ids":["7"],"metadata":{}}]}]'
-    )
-    assert len(memories) == 1
-    assert memories[0].scene_name == "团队推进运行时"
-    assert memories[0].source_message_ids == [7]
-    assert memories[0].timestamps == []
+def test_scene_parser_keeps_valid_items_and_scene_evidence():
+    memories = _parse_scene_extraction([{
+        "scene_name": "运行时", "message_ids": ["7", "bad-id"],
+        "memories": [
+            None, {"content": "日期无效", "event_start": "2025-02-29"},
+            {"content": "项目使用 Python。", "type": "fact", "priority": 90},
+        ],
+    }])
+    atom, = memories
+    assert atom.scene_name == "运行时"
+    assert atom.source_message_ids == [7]
+    assert atom.event_start is None and atom.event_end is None
 
 
-def test_scene_parser_accepts_flat_object_without_confusing_nested_source_ids():
-    """Legacy flat responses must not be mistaken for a nested ID array."""
-    memories = _parse_scene_extraction(
-        '{"memories":[{"content":"用户喜欢骑行。","type":"persona",'
-        '"priority":70,"scene_name":"个人习惯",'
-        '"source_message_ids":[7],"metadata":{},"timestamps":[]}]}'
-    )
-    assert len(memories) == 1
-    assert memories[0].content == "用户喜欢骑行。"
-    assert memories[0].source_message_ids == [7]
-
-
-def test_scene_parser_accepts_framed_flat_object():
-    memories = _parse_scene_extraction(
-        'Result:\n{"memories":[{"content":"用户喜欢骑行。","type":"persona",'
-        '"priority":70,"scene_name":"个人习惯",'
-        '"source_message_ids":[7],"metadata":{},"timestamps":[]}]}'
-    )
-    assert len(memories) == 1
+def test_scene_parser_preserves_explicit_ids_over_scene_ids():
+    atom, = _parse_scene_extraction([{
+        "scene_name": "个人习惯", "message_ids": [7, 8],
+        "memories": [{"content": "用户喜欢骑行。", "type": "persona", "priority": 70,
+                      "source_message_ids": ["7"]}],
+    }])
+    assert atom.source_message_ids == [7]
 
 
 def test_user_anchored_messages_keep_only_nearest_assistant_question():
@@ -115,7 +102,6 @@ def test_extractor_retries_invalid_response_and_requires_user_evidence(monkeypat
                 scene_name="Residence",
                 source_message_ids=[10, 11],
                 metadata={},
-                timestamps=[],
             ),
             AtomCandidate(
                 content="The assistant guessed another residence.",
@@ -124,7 +110,6 @@ def test_extractor_retries_invalid_response_and_requires_user_evidence(monkeypat
                 scene_name="Residence",
                 source_message_ids=[10],
                 metadata={},
-                timestamps=[],
             ),
         ]
 
@@ -144,3 +129,42 @@ def test_extractor_retries_invalid_response_and_requires_user_evidence(monkeypat
     assert [memory.content for memory in batch.memories] == [
         "The user lives in Changsha."
     ]
+
+
+def test_scene_extraction_deduplicates_only_same_occurrence():
+    memories = _parse_scene_extraction([{
+        "scene_name": "旅行", "message_ids": [7],
+        "memories": [
+            dict(content="去北京", priority=80, type="fact", event_start=month)
+            for month in ["2025-03", "2025-03", "2025-06"]
+        ],
+    }])
+    selected = _deduplicate_and_select_candidates(memories, limit=5)
+    assert [item.event_start for item in selected] == ["2025-03", "2025-06"]
+
+
+def test_same_statement_with_multiple_types_competes_once():
+    base = dict(content="用户要求改动前确认方案", scene_name="项目协作",
+                source_message_ids=[7], metadata={})
+    candidates = [
+        AtomCandidate(**base, type="method", priority=90),
+        AtomCandidate(**base, type="instruction", priority=-1),
+        AtomCandidate(**base, type="fact", priority=60, event_start="2026-12"),
+    ]
+    assert _deduplicate_and_select_candidates(candidates, limit=3) == candidates[1:]
+
+
+def test_invalid_candidate_cannot_displace_valid_fact():
+    base = dict(content="项目使用 SQLite", scene_name="项目开发",
+                source_message_ids=[7])
+    valid = AtomCandidate(**base, type="fact", priority=60)
+    invalid = AtomCandidate(**base, type="fact", priority=90, metadata={"status": "done"})
+    assert _deduplicate_and_select_candidates([invalid, valid], limit=1) == [valid]
+
+
+def test_optional_keyword_filter_runs_before_candidate_limit():
+    common = dict(type="fact", scene_name="项目", priority=80, content="星桥支持备份",
+                  source_message_ids=[1], entities=["星桥", "Kylin Memory"])
+    assert not AtomCandidate(**common).keywords
+    terms = ["星桥", "ＫＹＬＩＮ   memory", "备份", "恢复", "归档", "星桥项目", "备份策略", "快照"]
+    assert AtomCandidate(**common, keywords=terms).keywords == terms[2:]

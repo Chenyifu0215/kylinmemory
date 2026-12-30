@@ -54,8 +54,7 @@ class ProvenanceCache:
         self.root = root
         self._dirs: dict[Path, tuple[tuple[int, ...], list[Path], list[Path]]] = {}
         self._files: dict[Path, _CachedFile] = {}
-        # Multiple logs can describe one revision. Sorted glob historically
-        # chose the last path; deleting it must reveal the previous entry.
+        # Keep all logs so conflicting source sets cannot shadow one another.
         self._index: dict[str, dict[tuple[str, str], dict[Path, frozenset[str]]]] = {}
 
     def _remove(self, path: Path) -> None:
@@ -151,4 +150,9 @@ class ProvenanceCache:
 
     def lookup(self, scope: str) -> dict[tuple[str, str], set[str]]:
         self._sync()
-        return {key: set(logs[max(logs)]) for key, logs in self._index.get(scope, {}).items()}
+        result = {}
+        for key, logs in self._index.get(scope, {}).items():
+            sources = next(iter(logs.values()))
+            # An ambiguous document must never inherit either set of permissions.
+            result[key] = set(sources) if all(ids == sources for ids in logs.values()) else set()
+        return result

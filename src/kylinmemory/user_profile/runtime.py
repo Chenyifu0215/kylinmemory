@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from contextlib import nullcontext
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from kylinmemory.common.config import get_hermes_home
@@ -37,16 +39,16 @@ class RuntimeUserProfile:
         *,
         prompt_max_chars: int = 4_000,
         min_confidence: float = 0.5,
-        precheck_enabled: bool = True,
         max_attempts: int = 3,
         retry_base_delay_seconds: float = 1.0,
         extractor_factory: Callable[[], OpenAICompatibleProfileExtractor | None] | None = None,
     ) -> None:
+        self.queue_lock = RLock()
+        self.urgent_pending = False
         self.service = service
         self.user_id = user_id
         self.prompt_max_chars = prompt_max_chars
         self.min_confidence = min_confidence
-        self.precheck_enabled = precheck_enabled
         self.max_attempts = max(
             1, min(int(max_attempts), _MAX_PROFILE_EXTRACTION_ATTEMPTS)
         )
@@ -56,6 +58,8 @@ class RuntimeUserProfile:
 
     def profile_prompt(self) -> str:
         """Decrypt, filter, and render the profile as sanitized Markdown text."""
+        if self.urgent_pending:
+            return ""
         self.service.get_or_create(self.user_id)
         return self.service.profile_prompt(
             self.user_id,
@@ -79,7 +83,6 @@ class RuntimeUserProfile:
             }
             return True
         # The main agent may have switched model/client since initialization.
-        # Refresh before both the precheck and structured extraction.
         if self._extractor_factory is not None:
             self.service.extractor = self._extractor_factory()
         if self.service.extractor is None:
@@ -92,35 +95,6 @@ class RuntimeUserProfile:
             }
             _notify_status(status_callback, self.last_observation)
             return False
-        precheck = getattr(self.service.extractor, "should_extract", None)
-        if self.precheck_enabled and callable(precheck):
-            try:
-                current_profile = self.service.get_or_create(self.user_id)
-                decision = precheck(self.user_id, interactions, current_profile)
-            except Exception as exc:
-                # The gate is an optimization. Preserve the old behavior when
-                # a provider rejects the short request or is temporarily down.
-                logger.warning("User-profile precheck failed; extracting anyway: %s", exc)
-            else:
-                if decision is False:
-                    logger.info(
-                        "User-profile extraction skipped: precheck found no profile update"
-                    )
-                    self.last_observation = {
-                        "status": "success",
-                        "reason": "no_changes",
-                        "attempts": 1,
-                        "applied": 0,
-                        "deleted": 0,
-                        "conflicts": 0,
-                        "rejected": 0,
-                    }
-                    _notify_status(status_callback, self.last_observation)
-                    return True
-                if decision is None:
-                    logger.warning(
-                        "User-profile precheck returned an unrecognized answer; extracting anyway"
-                    )
         for attempt in range(1, self.max_attempts + 1):
             logger.info(
                 "User-profile extraction LLM call starting: messages=%d model=%s "
@@ -204,18 +178,25 @@ def initialize_user_profile(agent: Any, config: dict[str, Any]) -> RuntimeUserPr
     store = EncryptedFileProfileStore(profile_root / "profiles", key_provider)
     extractor = _extractor_for_agent(agent)
     user_id = _pseudonymous_user_id(agent, key_provider)
-    return RuntimeUserProfile(
+    runtime = RuntimeUserProfile(
         ProfileService(store, extractor),
         user_id,
         prompt_max_chars=int(config.get("prompt_max_chars", 4_000)),
         min_confidence=float(config.get("min_confidence", 0.5)),
-        precheck_enabled=bool(config.get("precheck_enabled", True)),
         max_attempts=int(config.get("max_attempts", 3)),
         retry_base_delay_seconds=float(
             config.get("retry_base_delay_seconds", 1.0)
         ),
         extractor_factory=lambda: _extractor_for_agent(agent),
     )
+
+    # Register the profile owner only. A plugin must not open a second writer.
+    manager = getattr(agent, "_memory_manager", None)
+    for provider in getattr(manager, "providers", ()) or ():
+        bind = getattr(provider, "bind_profile_queue", None)
+        if callable(bind):
+            bind(lambda: process_profile_queue(agent, runtime), config, user_id)
+    return runtime
 
 
 def build_user_profile_prompt(agent: Any) -> str:
@@ -232,7 +213,7 @@ def build_user_profile_prompt(agent: Any) -> str:
 def commit_user_profile_session(
     agent: Any, messages: Iterable[dict[str, Any]] | None
 ) -> dict[str, Any] | None:
-    """Project persisted L1/L2 memory into L3 at a session boundary."""
+    """Flush L1 before processing pending profile changes."""
 
     message_list = list(messages or [])
     session_id = str(getattr(agent, "session_id", "") or "")
@@ -245,6 +226,22 @@ def commit_user_profile_session(
     runtime = getattr(agent, "_user_profile_runtime", None)
     if runtime is None:
         return None
+    return process_profile_queue(agent, runtime)
+
+
+def process_profile_queue(agent, runtime):
+    """Process pending evidence without committing L1 again from its own worker."""
+    lock = runtime.queue_lock if isinstance(runtime, RuntimeUserProfile) else nullcontext()
+    with lock:
+        result = _process_profile_queue(agent, runtime)
+        if isinstance(runtime, RuntimeUserProfile) and result.get("status") == "success":
+            runtime.urgent_pending = False
+        return result
+
+
+def _process_profile_queue(agent, runtime):
+    session_id = str(getattr(agent, "session_id", "") or "")
+    manager = getattr(agent, "_memory_manager", None)
     prepare_sources = getattr(manager, "prepare_profile_sources", None)
     if not callable(prepare_sources):
         return {
@@ -264,6 +261,17 @@ def commit_user_profile_session(
             "attempts": 0,
         }
     source_messages = list(source_batch.get("messages") or [])
+    queued = isinstance(source_batch.get("checkpoint"), list)
+    if queued and not source_messages:
+        return {"status": "skipped", "reason": "no_new_layered_memory", "attempts": 0}
+    if queued and isinstance(runtime, RuntimeUserProfile):
+        expected_key = hashlib.sha256(runtime.user_id.encode("utf-8")).hexdigest()[:32]
+        if source_batch.get("profile_key") != expected_key:
+            return {"status": "skipped", "reason": "profile_scope_mismatch", "attempts": 0}
+    if isinstance(runtime, RuntimeUserProfile) and (
+        source_batch.get("urgent") or any(msg.get("profile_group") == "boundaries" for msg in source_messages)
+    ):
+        runtime.urgent_pending = True
     fingerprint = str(source_batch.get("fingerprint") or "")
     if not fingerprint:
         fingerprint = _session_fingerprint(source_messages)
@@ -271,7 +279,7 @@ def commit_user_profile_session(
     if not isinstance(committed, dict):
         committed = {}
         agent._user_profile_committed_sessions = committed
-    if session_id and committed.get(session_id) == fingerprint:
+    if session_id and not queued and committed.get(session_id) == fingerprint:
         return {"status": "skipped", "reason": "already_committed", "attempts": 0}
     if not source_messages:
         acknowledged = _acknowledge_profile_sources(
@@ -317,7 +325,9 @@ def commit_user_profile_session(
                 changed=changed,
                 output_refs=output_refs,
             )
-            if session_id and acknowledged:
+            if not acknowledged:
+                return {**outcome, "status": "failed", "reason": "queue_ack_failed"}
+            if session_id:
                 committed[session_id] = fingerprint
         return outcome
     except Exception as exc:
@@ -498,6 +508,7 @@ def _interaction_messages(
                     content=content[start : start + 50_000],
                     source=source,
                     source_ref=source_ref,
+                    profile_group=str(message.get("profile_group") or ""),
                 )
             )
     return interactions

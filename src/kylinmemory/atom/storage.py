@@ -1,23 +1,20 @@
-"""L1 SQLite index and JSON Lines audit history."""
+"""SQLite storage and indexes for L1 memories."""
 from __future__ import annotations
 
 import json
-import logging
 import sqlite3
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from kylinmemory.atom.models import Atom
+from kylinmemory.atom.models import ALLOWED_METADATA, ATOM_TYPES, Atom, distinct_keywords
 from kylinmemory.common.config import get_hermes_home
+from kylinmemory.common.scope import SCOPE_SQL, ensure_scope
 from kylinmemory.common.sqlite import apply_wal_with_fallback
 from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.retrieval import graph as memory_graph
 from kylinmemory.retrieval.engine import RetrievalEngine
-from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, extract_local_keywords, needs_reindex
-
-logger = logging.getLogger(__name__)
+from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, needs_reindex
 
 
 _SQLITE_IN_CHUNK = 500
@@ -29,9 +26,9 @@ def _validity_clause(table: str, at: str) -> tuple[str, tuple[str, str]]:
 
 
 class AtomStore:
-    """Durable L1 store.  SQLite contains current versions; JSONL keeps history."""
+    """Durable L1 memory store backed by SQLite."""
 
-    def __init__(self, root: str | Path | None = None, *, db_name: str = "vectors.db",
+    def __init__(self, root: str | Path | None = None, *, db_name: str = "memory.db",
                  embedding: Mapping[str, Any] | None = None,
                  l0_db=None, extra_channels=(), assist_fn=None, main_runtime=None,
                  retrieval: Mapping[str, Any] | None = None):
@@ -39,88 +36,94 @@ class AtomStore:
         self.root = Path(root or get_hermes_home())
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / db_name
-        self.records_dir = self.root / "records"
-        self.records_dir.mkdir(exist_ok=True)
         self._lock = threading.RLock()
-        self._jsonl_lock = threading.Lock()
         self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
         apply_wal_with_fallback(self._conn, db_label=self.db_path.name)
-        self._conn.executescript("""
+        self._conn.executescript(SCOPE_SQL + """
         CREATE TABLE IF NOT EXISTS l1_records (
           id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
-          priority INTEGER NOT NULL, scene_name TEXT, session_key TEXT,
-          session_id TEXT, task_id TEXT, team_id TEXT, user_id TEXT, agent_id TEXT,
-          version INTEGER NOT NULL, timestamp_str TEXT, timestamp_start TEXT,
-          timestamp_end TEXT, created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
-          metadata_json TEXT NOT NULL
+          priority INTEGER NOT NULL, scene_name TEXT,
+          scope_id INTEGER NOT NULL REFERENCES l1_scopes(scope_id),
+          created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
+          metadata_json TEXT, keywords_json TEXT,
+          event_start TEXT, event_end TEXT, valid_from TEXT, valid_until TEXT,
+          superseded_by TEXT, is_ephemeral INTEGER NOT NULL DEFAULT 0
         );
+        CREATE VIEW IF NOT EXISTS l1_scoped_records AS
+          SELECT r.rowid AS record_rowid,r.*,s.team_id,s.user_id,s.agent_id,s.task_id
+          FROM l1_records r JOIN l1_scopes s USING(scope_id);
+        CREATE TABLE IF NOT EXISTS l3_pending (
+          atom_id TEXT PRIMARY KEY REFERENCES l1_records(id) ON DELETE CASCADE,
+          profile_group TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS l1_sources (
+          atom_id TEXT, message_id INTEGER, PRIMARY KEY(atom_id,message_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_l1_sources_msg ON l1_sources(message_id);
+        CREATE INDEX IF NOT EXISTS idx_l1_valid_start ON l1_records(coalesce(valid_from,created_time));
+        CREATE INDEX IF NOT EXISTS idx_l1_valid_until ON l1_records(valid_until) WHERE valid_until IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_l1_scene_recent
-          ON l1_records(scene_name,team_id,agent_id,user_id,task_id,updated_time DESC,id);
+          ON l1_records(scene_name,scope_id,updated_time DESC,id);
         CREATE INDEX IF NOT EXISTS idx_l1_updated ON l1_records(updated_time, id);
-        CREATE INDEX IF NOT EXISTS idx_l1_scope ON l1_records(team_id,agent_id,user_id,session_id,updated_time);
+        CREATE INDEX IF NOT EXISTS idx_l1_scope ON l1_records(scope_id,updated_time);
         """)
         self._conn.executescript(memory_graph.SCHEMA)
         self._conn.commit()
-        # NULL distinguishes unmigrated rows from newly written empty evidence.
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(l1_records)")}
-            for column, declaration in {
-                "keywords_json": "TEXT",
-                "source_message_ids_json": "TEXT", "timestamps_json": "TEXT",
-                "valid_from": "TEXT", "valid_until": "TEXT", "ingested_at": "TEXT",
-                "superseded_by": "TEXT", "is_ephemeral": "INTEGER NOT NULL DEFAULT 0",
-            }.items():
-                if column not in columns:
-                    self._conn.execute(f"ALTER TABLE l1_records ADD COLUMN {column} {declaration}")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_l1_valid_start ON l1_records(coalesce(valid_from,created_time))")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_l1_valid_until ON l1_records(valid_until) WHERE valid_until IS NOT NULL")
             memory_graph.backfill_entity_stats(self._conn)
             self._migrate_search()
         self._scope_versions = {}
         self._revision = 0
+        self.profile_queue_enabled = True
         self.l0_db = l0_db
         self.engine = RetrievalEngine(self, extra_channels, assist_fn, main_runtime)
 
     def _migrate_search(self):
-        """Rebuild projections in the same transaction as the schema change."""
+        """Rebuild the full-text index if missing or its tokenizer changed."""
         db = self._conn
-        fields = [row[1] for row in db.execute("PRAGMA table_info(l1_fts)")]
-        if (not needs_reindex(db, 'l1') and self._table_exists('l1_sources')
-                and fields == ['entities', 'keywords', 'scene_name', 'content']):
+        if not needs_reindex(db, 'l1', revision=3) and self._table_exists('l1_fts'):
             return
-        db.execute("DROP TABLE IF EXISTS l1_fts_trigram")
         db.execute("DROP TABLE IF EXISTS l1_fts")
         # Newer SQLite can discard the redundant text while supporting normal DELETE.
         options = ", content='', contentless_delete=1" if sqlite3.sqlite_version_info >= (3, 43) else ""
         db.execute(f"CREATE VIRTUAL TABLE l1_fts USING fts5(entities, keywords, scene_name, content{options})")
-        db.execute("CREATE TABLE IF NOT EXISTS l1_sources(atom_id TEXT, message_id INTEGER, PRIMARY KEY(atom_id,message_id)) WITHOUT ROWID")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_l1_sources_msg ON l1_sources(message_id)")
-        db.execute("DELETE FROM l1_sources")
-        cursor = db.execute("SELECT rowid,* FROM l1_records")
+        cursor = db.execute("SELECT * FROM l1_scoped_records")
         while rows := cursor.fetchmany(256):
             for row, atom in zip(rows, self._rows(rows)):
-                self._project(row['rowid'], atom)
+                self._project(row['record_rowid'], atom)
 
     def _project(self, rowid, atom):
-        tags = atom.keywords or extract_local_keywords(atom.content)
-        fields = (' '.join(atom.entities), ' '.join(tags), atom.scene_name, atom.content)
+        fields = (' '.join(atom.entities), ' '.join(atom.keywords), atom.scene_name, atom.content)
         self._conn.execute("INSERT INTO l1_fts(rowid, entities, keywords, scene_name, content) VALUES (?,?,?,?,?)",
                            (rowid, *map(index_text, fields)))
-        self._conn.executemany("INSERT OR IGNORE INTO l1_sources VALUES (?,?)",
-                               ((atom.id, mid) for mid in atom.source_message_ids))
 
-    def _remove_indexes(self, record_id):
-        row = self._conn.execute("SELECT rowid,team_id,user_id,agent_id,task_id FROM l1_records WHERE id=?", (record_id,)).fetchone()
+    def _remove_fts_and_sources(self, record_id: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT record_rowid,scope_id,team_id,user_id,agent_id,task_id FROM l1_scoped_records WHERE id=?",
+            (record_id,),
+        ).fetchone()
         if row is None:
-            return False
-        self._changed(tuple(row[1:]))
-        self._conn.execute("DELETE FROM l1_fts WHERE rowid=?", (row[0],))
+            return None
+        self._changed(tuple(row[2:]))
+        self._conn.execute("DELETE FROM l1_fts WHERE rowid=?", (row["record_rowid"],))
         self._conn.execute("DELETE FROM l1_sources WHERE atom_id=?", (record_id,))
-        return True
+        return row["scope_id"]
+
+    def _scope_for_write(self, atom: Atom) -> int:
+        """Called inside BEGIN IMMEDIATE, so another writer cannot insert between statements."""
+        values = (atom.teamId, atom.userId, atom.agentId, atom.taskId)
+        return ensure_scope(self._conn, values)
+
+    def _prune_scope(self, scope_id: int) -> None:
+        self._conn.execute("""
+            DELETE FROM l1_scopes WHERE scope_id=?
+            AND NOT EXISTS (SELECT 1 FROM l1_records WHERE scope_id=?)
+            AND NOT EXISTS (SELECT 1 FROM sessions WHERE scope_id=?)
+        """, (scope_id, scope_id, scope_id))
 
     def _changed(self, scope):
         # Track only scopes that have been read. Eviction creates a fresh revision.
@@ -156,83 +159,127 @@ class AtomStore:
     def _table_exists(self, name: str) -> bool:
         return self._conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
 
-    def _write_jsonl_many(self, atoms: Sequence[Atom], *, event: dict | None = None) -> None:
-        path = self.records_dir / f"{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"
-        try:
-            with self._jsonl_lock, path.open("a", encoding="utf-8") as stream:
-                for atom in atoms:
-                    record = atom.as_dict()
-                    if event:
-                        record["audit"] = event
-                    stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError:
-            logger.warning("L1 JSONL audit append failed", exc_info=True)
-
-    def _write_jsonl(self, atom: Atom, *, event: dict | None = None) -> None:
-        self._write_jsonl_many([atom], event=event)
-
-    def _write_record(self, atom: Atom) -> int:
+    def _write_record(self, atom: Atom, scope_id: int) -> int:
+        if atom.type not in ATOM_TYPES:
+            raise ValueError(f"unsupported atom type: {atom.type}")
+        if atom.metadata:
+            system_keys = {"promoted_from", "promoted_from_task", "promoted_from_agent"}
+            if set(atom.metadata) - ALLOWED_METADATA[atom.type] - system_keys:
+                raise ValueError("unknown atom metadata")
         inserted = self._conn.execute("""INSERT OR REPLACE INTO l1_records (
-            id,content,type,priority,scene_name,session_key,session_id,task_id,team_id,user_id,agent_id,
-            version,timestamp_str,timestamp_start,timestamp_end,created_time,updated_time,metadata_json,
-            source_message_ids_json,timestamps_json,valid_from,valid_until,ingested_at,superseded_by,is_ephemeral,keywords_json
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-            atom.id, atom.content, atom.type, atom.priority, atom.scene_name, atom.sessionKey, atom.sessionId,
-            atom.taskId, atom.teamId, atom.userId, atom.agentId, atom.version,
-            atom.timestamps[0] if atom.timestamps else None, min(atom.timestamps, default=None),
-            max(atom.timestamps, default=None), atom.createdAt, atom.updatedAt,
-            json.dumps(atom.metadata, ensure_ascii=False), json.dumps(atom.source_message_ids), json.dumps(atom.timestamps),
-            atom.valid_from, atom.valid_until, atom.ingested_at or atom.createdAt, atom.superseded_by, int(atom.is_ephemeral), json.dumps(atom.keywords, ensure_ascii=False),
+            id,content,type,priority,scene_name,scope_id,
+            event_start,event_end,created_time,updated_time,metadata_json,
+            valid_from,valid_until,superseded_by,is_ephemeral,keywords_json
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            atom.id, atom.content, atom.type, atom.priority, atom.scene_name, scope_id,
+            atom.event_start, atom.event_end, atom.createdAt, atom.updatedAt,
+            json.dumps(atom.metadata, ensure_ascii=False) if atom.metadata else None,
+            atom.valid_from, atom.valid_until, atom.superseded_by, int(atom.is_ephemeral), json.dumps(atom.keywords, ensure_ascii=False) if atom.keywords else None,
         ))
         self._changed((atom.teamId, atom.userId, atom.agentId, atom.taskId))
+        self._conn.executemany("INSERT OR IGNORE INTO l1_sources(atom_id,message_id) VALUES (?,?)",
+                               ((atom.id, mid) for mid in atom.source_message_ids))
         return inserted.lastrowid
 
-    def _expire(self, record_id: str, at: str, replacement: str | None) -> Atom | None:
+    def _expire(self, record_id: str, at: str, replacement: str | None) -> bool:
         changed = self._conn.execute(
             """UPDATE l1_records SET valid_until=?,superseded_by=? WHERE id=?
                AND (valid_until IS NULL OR julianday(valid_until)>julianday(?))""",
             (at, replacement, record_id, at),
         ).rowcount
-        atom = self.get(record_id) if changed else None
-        if atom:
-            self._changed((atom.teamId, atom.userId, atom.agentId, atom.taskId))
-        return atom
+        if changed:
+            self._conn.execute("DELETE FROM l3_pending WHERE atom_id=?", (record_id,))
+            scope = self._conn.execute(
+                "SELECT team_id,user_id,agent_id,task_id FROM l1_scoped_records WHERE id=?", (record_id,)
+            ).fetchone()
+            self._changed(tuple(scope))
+        return bool(changed)
 
     def expire(self, record_id: str, *, reason: str = "") -> bool:
         with self._lock:
             if self._closed:
                 return False
             with self._conn:
-                expired = self._expire(record_id, utc_iso(), None)
-            if expired:
-                self._write_jsonl(expired, event={"action": "forget", "reason": reason})
-            return expired is not None
+                return self._expire(record_id, utc_iso(), None)
 
-    def upsert(self, atom: Atom, *, replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
+    def _pending_group(self, atom, ids):
+        for mid in ids:
+            row = self._conn.execute("""
+                SELECT profile_group FROM l3_pending q JOIN l1_scoped_records r ON r.id=q.atom_id
+                WHERE r.id=? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?
+            """, (mid, atom.teamId, atom.userId, atom.agentId, atom.taskId)).fetchone()
+            if row:
+                return row[0]
+        return ""
+
+    def _enqueue_profile(self, atom, group):
+        if not self.profile_queue_enabled or atom.is_ephemeral or atom.superseded_by:
+            return
+        if not group and atom.type == "persona":
+            # Untagged persona from a custom extractor can still be classified by L3.
+            group = "persona"
+        if group and atom.source_message_ids:
+            self._conn.execute("INSERT OR REPLACE INTO l3_pending VALUES (?,?)", (atom.id, group))
+
+    def pending_profile(self, *, team_id, user_id, agent_id, task_id=""):
+        """Read a scoped snapshot. Its L1 timestamps protect new confirmations during ACK."""
+        now = utc_iso()
+        active, bounds = _validity_clause("r", now)
         with self._lock:
             self._require_open()
-            expired = []
+            return [dict(row) for row in self._conn.execute(f"""
+                SELECT r.id, r.content, r.updated_time, q.profile_group,
+                       r.superseded_by IS NOT NULL OR r.is_ephemeral OR
+                       julianday(r.valid_until)<=julianday(?) AS expired
+                FROM l3_pending q JOIN l1_scoped_records r ON r.id=q.atom_id
+                WHERE team_id=? AND user_id=? AND agent_id=? AND task_id=?
+                  AND ({active} OR julianday(r.valid_until)<=julianday(?))
+                ORDER BY r.updated_time, r.record_rowid
+            """, (now, team_id, user_id, agent_id, task_id, *bounds, now))]
+
+    def acknowledge_profile(self, snapshot):
+        if not snapshot:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany("""
+                DELETE FROM l3_pending WHERE atom_id=? AND profile_group=?
+                AND EXISTS (SELECT 1 FROM l1_records WHERE id=atom_id AND updated_time=?)
+            """, snapshot)
+
+    def upsert(self, atom: Atom, *, profile_group: str = "", replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
+        with self._lock:
+            self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
+                if replace_ids and not profile_group:
+                    profile_group = self._pending_group(atom, replace_ids)
                 for old_id in replace_ids:
                     if old_id != atom.id:
-                        old = self._expire(old_id, utc_iso(), atom.id)
-                        if old:
-                            expired.append(old)
-                self._index_atom(atom, relations)
-            self._write_jsonl(atom)
-            if expired:
-                self._write_jsonl_many(expired, event={"action": "supersede", "reason": reason})
+                        self._expire(old_id, utc_iso(), atom.id)
+                self._index_atom(atom, relations, profile_group)
         return atom
 
-    def _index_atom(self, atom: Atom, relations=()):
-        self._remove_indexes(atom.id)
-        rowid = self._write_record(atom)
-        memory_graph.associate(self._conn, atom, relations)
+    def _index_atom(self, atom: Atom, relations=(), profile_group=""):
+        # Callers can change entities after constructing the Atom.
+        if atom.keywords:
+            atom.keywords = distinct_keywords(atom.keywords, atom.entities)
+        previous = self._remove_fts_and_sources(atom.id)
+        scope_id = self._scope_for_write(atom)
+        # INSERT OR REPLACE cascades to the queue, so retain pending routing on same-scope edits.
+        if previous == scope_id and not profile_group:
+            profile_group = self._pending_group(atom, [atom.id])
+        rowid = self._write_record(atom, scope_id)
+        self._enqueue_profile(atom, profile_group)
+        moved = previous is not None and previous != scope_id
+        if moved:
+            self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (atom.id, atom.id))
+        memory_graph.associate(self._conn, atom, relations, scope_id)
+        if moved:
+            self._prune_scope(previous)
         self._project(rowid, atom)
 
     def upsert_many(self, atoms: Sequence[Atom]) -> list[Atom]:
-        """Append and index a batch, within one transaction."""
+        """Store and index a batch, within one transaction."""
         values = list(atoms)
         if not values:
             return []
@@ -242,7 +289,6 @@ class AtomStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 for atom in values:
                     self._index_atom(atom)
-            self._write_jsonl_many(values)
         return values
 
     def count_atoms(self, *, team_id: str, agent_id: str, user_id: str, task_id: str | None = None) -> int:
@@ -250,7 +296,7 @@ class AtomStore:
             if self._closed:
                 return 0
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM l1_records WHERE team_id=? AND agent_id=? AND user_id=?"
+                "SELECT COUNT(*) FROM l1_scoped_records WHERE team_id=? AND agent_id=? AND user_id=?"
                 + (" AND task_id=?" if task_id is not None else ""),
                 (team_id, agent_id, user_id) if task_id is None else (team_id, agent_id, user_id, task_id),
             ).fetchone()
@@ -269,7 +315,7 @@ class AtomStore:
             if self._closed:
                 return 0
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM l1_records "
+                "SELECT COUNT(*) FROM l1_scoped_records "
                 "WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? "
                 "AND is_ephemeral=1 AND julianday(valid_until)<julianday(?)",
                 (team_id, agent_id, user_id, task_id, cutoff_iso),
@@ -280,7 +326,7 @@ class AtomStore:
         with self._lock:
             if self._closed:
                 return None
-            row = self._conn.execute("SELECT * FROM l1_records WHERE id=?", (record_id,)).fetchone()
+            row = self._conn.execute("SELECT * FROM l1_scoped_records WHERE id=?", (record_id,)).fetchone()
             return self._row(row) if row else None
 
     def get_many(self, record_ids: Sequence[str]) -> list[Atom]:
@@ -295,7 +341,7 @@ class AtomStore:
             for start in range(0, len(ids), _SQLITE_IN_CHUNK):
                 batch = ids[start : start + _SQLITE_IN_CHUNK]
                 rows = self._conn.execute(
-                    "SELECT * FROM l1_records WHERE id IN (%s) ORDER BY id"
+                    "SELECT * FROM l1_scoped_records WHERE id IN (%s) ORDER BY id"
                     % ",".join("?" for _ in batch),
                     batch,
                 ).fetchall()
@@ -330,7 +376,7 @@ class AtomStore:
             if self._closed:
                 return []
             rows = self._conn.execute(
-                "SELECT * FROM l1_records WHERE "
+                "SELECT * FROM l1_scoped_records WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY updated_time,id LIMIT ?",
                 (*params, max(1, min(int(limit), 20_000))),
@@ -354,25 +400,37 @@ class AtomStore:
                 entities_by_id.setdefault(atom_id, []).append(entity)
         return entities_by_id
 
-    def _rows(self, rows: Sequence[sqlite3.Row]) -> list[Atom]:
-        """Batch-convert SQLite rows with a single grouped entity lookup."""
-        if not rows:
-            return []
-        entities_map = self._load_entities_map([row["id"] for row in rows])
-        return [self._row(row, entities=entities_map.get(row["id"], [])) for row in rows]
+    def _load_sources_map(self, ids: Sequence[str]) -> dict[str, list[int]]:
+        sources: dict[str, list[int]] = {}
+        for start in range(0, len(ids), _SQLITE_IN_CHUNK):
+            chunk = ids[start : start + _SQLITE_IN_CHUNK]
+            marks = ",".join("?" for _ in chunk)
+            for atom_id, mid in self._conn.execute(
+                f"SELECT atom_id,message_id FROM l1_sources WHERE atom_id IN ({marks}) "
+                "ORDER BY atom_id,message_id", chunk
+            ):
+                sources.setdefault(atom_id, []).append(mid)
+        return sources
 
-    def _row(self, row: sqlite3.Row, *, entities: list[str] | None = None) -> Atom:
-        source_json, timestamps_json = row["source_message_ids_json"], row["timestamps_json"]
-        source_ids = json.loads(source_json or "[]")
-        timestamps = json.loads(timestamps_json) if timestamps_json is not None else [x for x in (row["timestamp_str"],) if x]
+    def _rows(self, rows: Sequence[sqlite3.Row]) -> list[Atom]:
+        ids = [row["id"] for row in rows]
+        entities = self._load_entities_map(ids)
+        sources = self._load_sources_map(ids)
+        return [self._row(row, entities=entities.get(row["id"], []),
+                          source_ids=sources.get(row["id"], [])) for row in rows]
+
+    def _row(self, row: sqlite3.Row, *, entities: list[str] | None = None,
+             source_ids: list[int] | None = None) -> Atom:
+        if source_ids is None:
+            source_ids = self._load_sources_map([row["id"]]).get(row["id"], [])
         if entities is None:
             entities = self._load_entities_map([row["id"]]).get(row["id"], [])
         return Atom(id=row["id"], entities=entities, content=row["content"], type=row["type"], priority=row["priority"], scene_name=row["scene_name"] or "",
-                    keywords=json.loads(row["keywords_json"] or "[]"), source_message_ids=source_ids, metadata=json.loads(row["metadata_json"] or "{}"), timestamps=timestamps,
-                    createdAt=row["created_time"], updatedAt=row["updated_time"], version=row["version"], sessionKey=row["session_key"] or "",
-                    sessionId=row["session_id"] or "", taskId=row["task_id"] or "", teamId=row["team_id"] or "", userId=row["user_id"] or "", agentId=row["agent_id"] or "",
+                    keywords=json.loads(row["keywords_json"] or "[]"), source_message_ids=source_ids, metadata=json.loads(row["metadata_json"] or "{}"),
+                    event_start=row["event_start"], event_end=row["event_end"],
+                    createdAt=row["created_time"], updatedAt=row["updated_time"],
+                    taskId=row["task_id"] or "", teamId=row["team_id"] or "", userId=row["user_id"] or "", agentId=row["agent_id"] or "",
                     valid_from=row["valid_from"], valid_until=row["valid_until"],
-                    ingested_at=row["ingested_at"] or row["created_time"],
                     superseded_by=row["superseded_by"], is_ephemeral=bool(row["is_ephemeral"]))
 
     def list_scoped(self, *, team_id, user_id, agent_id=None, task_id=None, limit=100):
@@ -385,11 +443,11 @@ class AtomStore:
         with self._lock:
             self._require_open()
             return self._rows(self._conn.execute(
-                "SELECT * FROM l1_records WHERE " + " AND ".join(clauses) +
+                "SELECT * FROM l1_scoped_records WHERE " + " AND ".join(clauses) +
                 " ORDER BY updated_time DESC,id LIMIT ?", (*params, max(0, int(limit)))
             ).fetchall())
 
-    def promote(self, *, team_id, user_id, agent_id, task_id, session_id, source_task,
+    def promote(self, *, team_id, user_id, agent_id, task_id, source_task,
                 source_agent, min_priority, types, limit):
         """Copy eligible task facts once per destination under a serialized writer."""
         from dataclasses import replace
@@ -406,7 +464,7 @@ class AtomStore:
         if types:
             filters.append('type IN (' + ','.join('?' for _ in types) + ')')
             params.extend(types)
-        sql = ("SELECT * FROM l1_records WHERE " + " AND ".join(filters) +
+        sql = ("SELECT * FROM l1_scoped_records WHERE " + " AND ".join(filters) +
                " ORDER BY (priority=-1) DESC,priority DESC,updated_time DESC,id")
         promoted = []
         with self._lock:
@@ -425,20 +483,39 @@ class AtomStore:
                             continue
                         metadata = dict(source.metadata, promoted_from=source.id,
                                         promoted_from_task=source_task, promoted_from_agent=source.agentId)
-                        metadata.pop('merged_session_ids', None)
                         # Raw message IDs and session keys belong to the child.
-                        promoted.append(replace(source, id=uid, metadata=metadata, version=0,
-                            taskId=task_id, agentId=agent_id, sessionId=session_id, sessionKey='',
-                            source_message_ids=[], createdAt=now, updatedAt=now, ingested_at=now,
+                        promoted.append(replace(source, id=uid, metadata=metadata,
+                            taskId=task_id, agentId=agent_id,
+                            source_message_ids=[], createdAt=now, updatedAt=now,
                             valid_from=now))
                         if len(promoted) == limit:
                             break
                 cursor.close()
                 for atom in promoted:
                     self._index_atom(atom)
-            if promoted:
-                self._write_jsonl_many(promoted)
         return promoted
+
+    def session_atom_ids(self, session_id: str) -> set[str]:
+        """Resolve session membership only from unambiguous L0 source links."""
+        if not self.l0_db or not session_id:
+            return set()
+        sources = self.l0_db.session_sources(session_id)
+        if not sources:
+            return set()
+        with self._lock:
+            if self._closed:
+                return set()
+            # Start at the source index, not every record in the same team.
+            rows = self._conn.execute("""
+                SELECT s.atom_id FROM json_each(?) j
+                CROSS JOIN l1_sources s ON s.message_id=json_extract(j.value,'$[0]')
+                CROSS JOIN l1_scoped_records r ON r.id=s.atom_id
+                WHERE r.team_id=json_extract(j.value,'$[1]') AND r.user_id=json_extract(j.value,'$[2]')
+                  AND r.agent_id=json_extract(j.value,'$[3]') AND r.task_id=json_extract(j.value,'$[4]')
+                GROUP BY s.atom_id HAVING count(*)=(
+                    SELECT count(*) FROM l1_sources x WHERE x.atom_id=s.atom_id)
+            """, (json.dumps(sources),))
+            return {row[0] for row in rows}
 
     def list_recent_by_scene(
         self, *, scene_name: str, team_id: str, agent_id: str, user_id: str,
@@ -448,13 +525,13 @@ class AtomStore:
         if limit <= 0 or not scene_name:
             return []
         active, bounds = _validity_clause("r", utc_iso())
-        sql = f"""SELECT r.* FROM l1_records r
+        sql = f"""SELECT r.* FROM l1_scoped_records r
                   WHERE team_id=? AND agent_id=? AND user_id=? AND task_id=? AND scene_name=?
                   AND superseded_by IS NULL AND {active}"""
         params = [team_id, agent_id, user_id, task_id, scene_name, *bounds]
         if session_id is not None:
-            sql += " AND session_id=?"
-            params.append(session_id)
+            sql += " AND r.id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(list(self.session_atom_ids(session_id))))
         with self._lock:
             if self._closed:
                 return []
@@ -467,7 +544,7 @@ class AtomStore:
         active, bounds = _validity_clause("r", utc_iso())
         with self._lock:
             rows = self._conn.execute(f"""
-                SELECT id,type,content FROM l1_records r WHERE team_id=? AND agent_id=?
+                SELECT id,type,content FROM l1_scoped_records r WHERE team_id=? AND agent_id=?
                 AND user_id=? AND task_id=? AND superseded_by IS NULL AND {active}
                 ORDER BY updated_time DESC,id LIMIT 257""",
                 (team_id, agent_id, user_id, task_id, *bounds)).fetchall()
@@ -491,11 +568,13 @@ class AtomStore:
 
     def _delete_record(self, record_id):
         """Called inside the writer transaction by delete and bulk maintenance."""
-        if not self._remove_indexes(record_id):
+        scope_id = self._remove_fts_and_sources(record_id)
+        if scope_id is None:
             return False
         self._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (record_id,))
         self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (record_id, record_id))
         self._conn.execute("DELETE FROM l1_records WHERE id=?", (record_id,))
+        self._prune_scope(scope_id)
         return True
 
     def retrieval_limit(self, limit: int | None = None) -> int:
@@ -523,7 +602,7 @@ class AtomStore:
             self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                row = self._conn.execute("SELECT rowid,* FROM l1_records WHERE id=?", (record_id,)).fetchone()
+                row = self._conn.execute("SELECT * FROM l1_scoped_records WHERE id=?", (record_id,)).fetchone()
                 if row is None:
                     return False
                 current = self._row(row)
@@ -532,45 +611,53 @@ class AtomStore:
                     return False
                 if current.superseded_by or not current.active_at(utc_iso()):
                     return False
-                # Preserve terms previously projected by the local fallback.
-                terms = current.keywords or extract_local_keywords(current.content)
-                seen = {word.casefold() for word in terms}
-                before = len(terms)
-                for value in new_keywords:
-                    if len(terms) >= min(max_keywords, 24):
-                        break
-                    term = value.strip() if isinstance(value, str) else ""
-                    if 2 <= len(term) <= 32 and term.casefold() not in seen:
-                        terms.append(term)
-                        seen.add(term.casefold())
-                if len(terms) == before:
+                limit = min(max_keywords, 24)
+                if len(current.keywords) >= limit:
                     return False
+                additions = (word.strip() for word in new_keywords
+                             if isinstance(word, str) and 2 <= len(word.strip()) <= 32)
+                terms = distinct_keywords(additions, [*current.entities, *current.keywords],
+                                          limit=limit - len(current.keywords))
+                if not terms:
+                    return False
+                terms = current.keywords + terms
                 current.keywords = terms
                 self._changed(tuple(row[k] for k in ('team_id', 'user_id', 'agent_id', 'task_id')))
                 self._conn.execute("UPDATE l1_records SET keywords_json=? WHERE id=?",
                                    (json.dumps(terms, ensure_ascii=False), record_id))
-                self._conn.execute("DELETE FROM l1_fts WHERE rowid=?", (row["rowid"],))
-                self._project(row["rowid"], current)
+                self._conn.execute("DELETE FROM l1_fts WHERE rowid=?", (row["record_rowid"],))
+                self._project(row["record_rowid"], current)
                 return True
 
-    def atomic_update(self, record_id: str, patch: Mapping[str, Any], *, mode: str = "chat") -> Atom:
+    def confirm(self, expected: Atom, *, profile_group: str = "") -> bool:
+        """Refresh one unchanged, active candidate without creating another version."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.get(expected.id)
+            now = utc_iso()
+            if (current is None or current != expected or current.superseded_by
+                    or not current.active_at(now) or current.updatedAt >= now):
+                return False
+            self._conn.execute("UPDATE l1_records SET updated_time=? WHERE id=?", (now, current.id))
+            self._changed((current.teamId, current.userId, current.agentId, current.taskId))
+            self._enqueue_profile(current, profile_group or self._pending_group(current, [current.id]))
+            return True
+
+    def atomic_update(self, record_id: str, patch: Mapping[str, Any]) -> Atom:
         """Update a current record while retaining its id and createdAt."""
         self._require_open()
         current = self.get(record_id)
         if current is None:
             raise KeyError(record_id)
         value = current.as_dict(); value.update(dict(patch)); value["id"] = record_id
-        value["version"] = current.version + 1; value["createdAt"] = current.createdAt
-        # A replacement version is evidenced only by the newly supplied
-        # messages, while temporal coverage remains the union of old and new
-        # timestamps.  The historical JSONL rows retain the old evidence.
-        if "timestamps" in patch:
-            value["timestamps"] = sorted(set(current.timestamps) | set(patch.get("timestamps") or []))
+        value["createdAt"] = current.createdAt
+        if "event_start" in patch and "event_end" not in patch:
+            value.pop("event_end", None)
         value["source_message_ids"] = list(patch.get("source_message_ids", []))
         provenance = {k: v for k, v in current.metadata.items() if k.startswith('promoted_from')}
         if provenance:
             value['metadata'] = {k: v for k, v in value['metadata'].items() if k not in provenance}
-        atom = Atom.from_mapping(value, mode=mode, new_id=False)
+        atom = Atom.from_mapping(value, new_id=False)
         atom.metadata.update(provenance)
         with self._lock:
             self._require_open()
@@ -579,7 +666,6 @@ class AtomStore:
                 if self.get(record_id) != current:
                     raise RuntimeError("Atom changed during atomic_update")
                 self._index_atom(atom)
-            self._write_jsonl(atom)
         return atom
 
     def find_equivalent(self, atom: Atom) -> Atom | None:
@@ -588,23 +674,27 @@ class AtomStore:
             if self._closed:
                 return None
             row = self._conn.execute(
-                "SELECT * FROM l1_records WHERE content=? AND type=? AND team_id=? AND agent_id=? AND user_id=? LIMIT 1",
-                (atom.content, atom.type, atom.teamId, atom.agentId, atom.userId),
+                "SELECT * FROM l1_scoped_records WHERE content=? AND type=? AND team_id=? AND agent_id=? AND user_id=? "
+                "AND task_id=? AND event_start IS ? AND event_end IS ? LIMIT 1",
+                (atom.content, atom.type, atom.teamId, atom.agentId, atom.userId, atom.taskId, atom.event_start, atom.event_end),
             ).fetchone()
             return self._row(row) if row else None
 
     def list_updated(self, *, updated_after: str = "", session_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", limit: int = 100) -> list[Atom]:
         clauses, params = ["1=1"], []
-        for col, val in (("updated_time", updated_after), ("session_id", session_id), ("team_id", team_id), ("user_id", user_id), ("agent_id", agent_id)):
+        for col, val in (("updated_time", updated_after), ("team_id", team_id), ("user_id", user_id), ("agent_id", agent_id)):
             if val:
                 clauses.append(f"{col} > ?" if col == "updated_time" else f"{col} = ?"); params.append(val)
-        clause, bounds = _validity_clause("l1_records", utc_iso())
+        if session_id:
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(self.session_atom_ids(session_id))))
+        clause, bounds = _validity_clause("l1_scoped_records", utc_iso())
         clauses.append(clause)
         params.extend(bounds)
         with self._lock:
             if self._closed:
                 return []
-            rows = self._conn.execute("SELECT * FROM l1_records WHERE " + " AND ".join(clauses) + " ORDER BY updated_time,id LIMIT ?", (*params, max(1, int(limit)))).fetchall()
+            rows = self._conn.execute("SELECT * FROM l1_scoped_records WHERE " + " AND ".join(clauses) + " ORDER BY updated_time,id LIMIT ?", (*params, max(1, int(limit)))).fetchall()
             return self._rows(rows)
 
     def validate_source_ids(self, source_ids: Sequence[int], *, messages: Sequence[Mapping[str, Any]], session_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", task_id: str = "") -> bool:

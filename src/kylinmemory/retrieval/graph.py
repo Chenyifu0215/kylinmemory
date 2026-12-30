@@ -1,14 +1,18 @@
 """Bounded SQLite associations and personalized ranking for Atom retrieval."""
 from collections import defaultdict
 from math import log2
+from types import SimpleNamespace
+
+from .temporal import temporal_match_bonus
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS l1_entities (
-  atom_id TEXT NOT NULL, entity TEXT NOT NULL, entity_type TEXT NOT NULL,
-  PRIMARY KEY(atom_id, entity, entity_type)
-);
-CREATE INDEX IF NOT EXISTS l1_entities_lookup ON l1_entities(entity, entity_type);
+  atom_id TEXT NOT NULL, entity TEXT NOT NULL,
+  scope_id INTEGER NOT NULL REFERENCES l1_scopes(scope_id),
+  PRIMARY KEY(atom_id, entity)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS l1_entities_lookup ON l1_entities(entity,scope_id,atom_id);
 CREATE TABLE IF NOT EXISTS l1_edges (
   src_id TEXT NOT NULL, dst_id TEXT NOT NULL, relation TEXT NOT NULL,
   weight REAL NOT NULL, created_time TEXT NOT NULL, PRIMARY KEY(src_id, dst_id, relation)
@@ -17,76 +21,45 @@ CREATE INDEX IF NOT EXISTS l1_edges_dst ON l1_edges(dst_id);
 """
 
 
+_HOP_CANDIDATES = 512
 RELATIONS = {"RELATES_TO", "CAUSES", "PART_OF"}
 
 
 def backfill_entity_stats(conn):
-    """Install the projection and its maintenance triggers in one migration."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l1_entity_scope'").fetchone():
+    """Rebuild missing scoped counts from the entity index."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='l1_entity_counts'").fetchone():
         return
-    dimensions = "team_id, user_id, agent_id, task_id, entity"
-    columns = ", ".join(f"{name} TEXT NOT NULL" for name in dimensions.split(", "))
-    conn.execute(f"""CREATE TABLE l1_entity_counts (
-        {columns}, mention_count INTEGER NOT NULL, PRIMARY KEY ({dimensions})
+    conn.execute("""CREATE TABLE l1_entity_counts (
+        scope_id INTEGER NOT NULL REFERENCES l1_scopes(scope_id),
+        entity TEXT NOT NULL, mention_count INTEGER NOT NULL, PRIMARY KEY(scope_id,entity)
     ) WITHOUT ROWID""")
-    conn.execute(f"""CREATE TABLE l1_entity_scope (
-        atom_id TEXT NOT NULL, {columns}, updated_time TEXT NOT NULL,
-        PRIMARY KEY(atom_id, entity)
-    ) WITHOUT ROWID""")
-    conn.execute(f"CREATE INDEX idx_entity_recent ON l1_entity_scope({dimensions}, updated_time DESC, atom_id)")
-    conn.execute("""CREATE TRIGGER entity_added AFTER INSERT ON l1_entity_scope BEGIN
-        INSERT INTO l1_entity_counts VALUES(NEW.team_id,NEW.user_id,NEW.agent_id,NEW.task_id,NEW.entity,1)
+    conn.execute("""CREATE TRIGGER entity_added AFTER INSERT ON l1_entities BEGIN
+        INSERT INTO l1_entity_counts VALUES(NEW.scope_id,NEW.entity,1)
         ON CONFLICT DO UPDATE SET mention_count=mention_count+1;
     END""")
-    conn.execute(f"""CREATE TRIGGER entity_removed AFTER DELETE ON l1_entity_scope BEGIN
-        UPDATE l1_entity_counts SET mention_count=mention_count-1 WHERE ({dimensions})=
-            (OLD.team_id,OLD.user_id,OLD.agent_id,OLD.task_id,OLD.entity);
-        DELETE FROM l1_entity_counts WHERE mention_count=0 AND ({dimensions})=
-            (OLD.team_id,OLD.user_id,OLD.agent_id,OLD.task_id,OLD.entity);
+    conn.execute("""CREATE TRIGGER entity_removed AFTER DELETE ON l1_entities BEGIN
+        UPDATE l1_entity_counts SET mention_count=mention_count-1
+            WHERE scope_id=OLD.scope_id AND entity=OLD.entity;
+        DELETE FROM l1_entity_counts WHERE mention_count=0
+            AND scope_id=OLD.scope_id AND entity=OLD.entity;
     END""")
-    conn.execute("""CREATE TRIGGER mention_removed AFTER DELETE ON l1_entities BEGIN
-        DELETE FROM l1_entity_scope WHERE atom_id=OLD.atom_id AND entity=OLD.entity;
-    END""")
-    conn.execute("""CREATE TRIGGER mention_added AFTER INSERT ON l1_entities BEGIN
-        INSERT INTO l1_entity_scope SELECT id,team_id,user_id,agent_id,task_id,NEW.entity,updated_time
-        FROM l1_records WHERE id=NEW.atom_id;
-    END""")
-    conn.execute("""INSERT OR IGNORE INTO l1_entity_scope
-        SELECT r.id,coalesce(team_id,''),coalesce(user_id,''),coalesce(agent_id,''),
-               coalesce(task_id,''),e.entity,r.updated_time
-        FROM l1_entities e JOIN l1_records r ON r.id=e.atom_id""")
+    conn.execute("""INSERT INTO l1_entity_counts
+        SELECT scope_id,entity,count(*) FROM l1_entities GROUP BY scope_id,entity""")
 
 
-def associate(conn, atom, targets):
+def associate(conn, atom, targets, scope_id):
+    """Index mentions once. Only explicit relationships belong in the edge table."""
     conn.execute('DELETE FROM l1_entities WHERE atom_id=?', (atom.id,))
-    conn.execute('DELETE FROM l1_edges WHERE src_id=? AND relation=?', (atom.id, 'RELATES_TO'))
-    scope = (atom.teamId, atom.userId, atom.agentId, atom.taskId)
-    neighbors = defaultdict(float)
-    entities = list(dict.fromkeys(atom.entities))
-    for entity in entities:
-        rows = conn.execute("""
-            SELECT m.atom_id, c.mention_count FROM l1_entity_scope m
-            JOIN l1_entity_counts c USING(team_id,user_id,agent_id,task_id,entity)
-            WHERE entity=? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?
-            ORDER BY m.updated_time DESC, m.atom_id LIMIT 12
-        """, (entity, *scope))
-        for target, degree in rows:
-            neighbors[target] = max(neighbors[target], 1 / (1 + log2(1 + degree)))
-    conn.executemany("INSERT INTO l1_entities VALUES (?, ?, 'mention')",
-                     ((atom.id, entity) for entity in entities))
-    neighbors.pop(atom.id, None)
-    strongest = sorted(neighbors, key=lambda uid: (-neighbors[uid], uid))[:60]
-    links = {(uid, 'RELATES_TO'): neighbors[uid] for uid in strongest}
-    for target, relation in targets[:20]:
-        if relation in RELATIONS:
-            links[target, relation] = 1.0
+    conn.executemany("INSERT INTO l1_entities(atom_id,entity,scope_id) VALUES (?,?,?)",
+                     ((atom.id, entity, scope_id) for entity in dict.fromkeys(atom.entities)))
+    links = {(target, relation): 1.0 for target, relation in targets[:20] if relation in RELATIONS}
     if not links:
         return
     ids = sorted({target for target, _ in links})
     params = ",".join("?" for _ in ids)
     allowed = {row[0] for row in conn.execute(
-        f"SELECT id FROM l1_records WHERE id IN ({params}) AND team_id=? AND user_id=? AND agent_id=? AND task_id=?",
-        (*ids, *scope),
+        f"SELECT id FROM l1_records WHERE id IN ({params}) AND scope_id=?",
+        (*ids, scope_id),
     )}
     allowed.discard(atom.id)
     conn.executemany(
@@ -96,40 +69,95 @@ def associate(conn, atom, targets):
     )
 
 
-def _neighbors(conn, frontier, valid_at, *, lightweight=False):
-    """Stream edges in original frontier order so the global node cap is stable."""
-    from itertools import groupby
-
-    columns = ("r.id,r.team_id,r.user_id,r.agent_id,r.task_id,r.session_id,r.type,"
-               "r.created_time,r.valid_from,r.valid_until" if lightweight else "r.*")
-    for offset in range(0, len(frontier), 200):
-        part = frontier[offset:offset + 200]
-        values = ",".join(f"({i},?)" for i in range(len(part)))
-        rows = conn.execute(f"""
-            WITH anchors(pos, node) AS (VALUES {values}),
-            adjacent AS (
-                SELECT pos, node, dst_id AS neighbor, weight
-                FROM anchors JOIN l1_edges ON src_id=node WHERE created_time<=?
-                UNION ALL
-                SELECT pos, node, src_id, weight
-                FROM anchors JOIN l1_edges ON dst_id=node WHERE created_time<=?
-            )
-            SELECT {columns}, a.weight, a.node AS anchor
-            FROM adjacent a JOIN l1_records r ON r.id=a.neighbor
-            ORDER BY a.pos, a.weight DESC, r.id
-        """, (*part, valid_at, valid_at))
-        yield from groupby(rows, key=lambda row: row["anchor"])
+def _relevance(row, terms, characters, cue, now):
+    text = row['content'].casefold()
+    matches = sum(term in text for term in terms)
+    priority = 100 if row['priority'] == -1 else row['priority']
+    # A Chinese bigram may straddle a word boundary, e.g. 种猫 vs 橘猫.
+    partial = min(4, sum(ch in text for ch in characters))
+    bonus = 0
+    if cue and cue.active:
+        fact = SimpleNamespace(content=text, event_start=row['event_start'], event_end=row['event_end'])
+        bonus = temporal_match_bonus(fact, cue, now)
+    return 1 + min(matches, 4) * .25 + partial * .04 + priority / 100 + bonus
 
 
-def expand(conn, seeds, allowed, valid_at, size=128, *, lightweight=False):
+def neighbors(conn, frontier, valid_at, *, filters=('1', ()), terms=(), cue=None, now=None):
+    """Batch a hop. Read each shared entity once even when many seeds mention it."""
+    if not frontier:
+        return
+    where, args = filters
+    characters = {ch for term in terms for ch in term if '\u3400' <= ch <= '\u9fff'}
+    # A busy entity may exceed the entire hop budget. Give matching text a
+    # chance before truncating equal-priority rows by ID.
+    hints = list(terms[:8])
+    matches = ['(instr(lower(r.content),?)>0)' for _ in hints]
+    if cue:
+        for date in cue.explicit_dates[:2]:
+            matches.append("(coalesce(r.event_start,'') LIKE ?)")
+            hints.append(date + '%')
+    match = ' + '.join(matches) or '0'
+
+    values = ','.join(f'({i},?)' for i in range(len(frontier)))
+    rows = conn.execute(f"""
+        WITH anchors(pos,node) AS (VALUES {values}),
+        shared AS (
+            SELECT e.entity,e.scope_id,group_concat(a.pos) AS positions
+            FROM anchors a JOIN l1_entities e ON e.atom_id=a.node
+            GROUP BY e.entity,e.scope_id
+        ), adjacent(positions,neighbor,degree,explicit_weight) AS (
+            SELECT pos,dst_id,0,weight FROM l1_edges JOIN anchors ON src_id=node WHERE created_time<=?
+            UNION ALL
+            SELECT pos,src_id,0,weight FROM l1_edges JOIN anchors ON dst_id=node WHERE created_time<=?
+            UNION ALL
+            SELECT g.positions,m.atom_id,c.mention_count,0 FROM shared g
+            JOIN l1_entity_counts c USING(entity,scope_id)
+            JOIN l1_entities m USING(entity,scope_id)
+            WHERE c.mention_count>1
+        )
+        SELECT r.id,r.team_id,r.user_id,r.agent_id,r.task_id,r.type,r.content,r.priority,
+               r.created_time,r.valid_from,r.valid_until,r.event_start,r.event_end,
+               a.positions,a.degree,a.explicit_weight
+        FROM adjacent a JOIN l1_scoped_records r ON r.id=a.neighbor
+        WHERE {where}
+        ORDER BY a.degree,
+                 CASE WHEN a.degree>? THEN {match} ELSE 0 END DESC,
+                 (r.priority=-1) DESC,r.priority DESC,r.id
+        LIMIT ?
+    """, (*frontier, valid_at, valid_at, *args, _HOP_CANDIDATES, *hints, _HOP_CANDIDATES))
+    # Aggregate distinct shared terms. A direct model link always takes precedence.
+    scores = defaultdict(dict)
+    records = {}
+    relevance = {}
+    for row in rows:
+        key = row['id']
+        if key not in records:
+            records[key] = row
+            relevance[key] = _relevance(row, terms, characters, cue, now)
+        degree = row['degree']
+        contribution = 1 / (1 + log2(degree)) if degree else row['explicit_weight']
+        for pos in str(row['positions']).split(','):
+            node = frontier[int(pos)]
+            if node == key:
+                continue
+            scores[node][key] = min(1.0, scores[node].get(key, 0) + contribution)
+    for node in frontier:
+        weights = scores[node]
+        ranked = sorted(weights, key=lambda k: (-weights[k] * relevance[k], k))
+        yield node, [(records[k], weights[k] * relevance[k]) for k in ranked]
+
+
+def expand(conn, seeds, allowed, valid_at, size=128, *, filters=("1", ()), terms=(), cue=None, now=None):
     """Expand two hops, filtering each endpoint before traversing it."""
     nodes = dict(seeds)
     edges = defaultdict(dict)
     frontier = list(nodes)
     for _ in range(2):
+        if not frontier:
+            break
         following = []
-        for node, rows in _neighbors(conn, frontier, valid_at, lightweight=lightweight):
-            for row in rows:
+        for node, rows in neighbors(conn, frontier, valid_at, filters=filters, terms=terms, cue=cue, now=now):
+            for row, weight in rows:
                 key = row['id']
                 if key not in nodes:
                     if len(nodes) >= size:
@@ -139,7 +167,9 @@ def expand(conn, seeds, allowed, valid_at, size=128, *, lightweight=False):
                         continue
                     nodes[key] = atom
                     following.append(key)
-                edges[node][key] = edges[key][node] = row['weight']
+                # When the reverse hop is evaluated it receives its own query score.
+                edges[node][key] = weight
+                edges[key].setdefault(node, weight)
                 if len(edges[node]) >= 12:
                     break
         frontier = following

@@ -16,8 +16,8 @@ SCOPE = dict(team_id='team', agent_id='bot', user_id='owner', task_id='', sessio
 
 
 def fact(content, **kwargs):
-    fields = dict(teamId='team', agentId='bot', userId='owner', sessionId='chat',
-                  priority=75, type='episodic', content=content)
+    fields = dict(teamId='team', agentId='bot', userId='owner',
+                  priority=75, type='fact', content=content)
     return Atom.from_mapping({**fields, **kwargs})
 
 
@@ -25,7 +25,7 @@ def capture(db, session, text, **overrides):
     key = f"{session}-{overrides}"
     values = {**SCOPE, 'session_id': session, **overrides}
     db.capture_l0_records(key, [dict(values, id=9, timestamp=1700000000000,
-                                     record_id=key, role='user', content=text)])
+                                     role='user', content=text)])
 
 
 def test_keywords_aliases_precedence_and_replacement(tmp_path):
@@ -51,11 +51,11 @@ def test_l0_upgrade_and_source_identity(tmp_path):
         db._conn.execute('DROP TABLE l0_fts')
     with closing(MemoryDB(tmp_path/'raw.db')) as db, closing(AtomStore(tmp_path, l0_db=db)) as store:
         a = fact('重启连接池', source_message_ids=[9])
-        b = fact('等待复核', sessionId='different', source_message_ids=[9])
+        b = fact('等待复核', source_message_ids=[10])
         store.upsert_many([a, b])
         hits, raw = store.search_bundle('ERR_9042', **SCOPE)
         assert [record.id for record, _ in hits] == [a.id]
-        assert len(raw) == 1 and raw[0].record_id == 'chat-{}'
+        assert len(raw) == 1 and raw[0].message_id == 9
         assert not store.search_bundle('ERR_9042')[1]
         assert not store.search_bundle('ERR_9042', **{**SCOPE, 'session_id': 'different'})[1]
         assert not store.search_bundle('ERR_9042', as_of='2020-01-01T00:00:00Z', **SCOPE)[1]
@@ -91,7 +91,7 @@ def test_raw_cache_and_runtime_context(tmp_path):
 def test_temporal_intent_and_no_broad_relative_channel(tmp_path):
     cue = parse_temporal_cue('2026年3月的路线')
     assert '2026-03' in cue.explicit_dates
-    item = fact('京都', timestamps=['2026-03-02T00:00:00Z'])
+    item = fact('京都', event_start='2026-03-02T00:00:00Z')
     assert temporal_match_bonus(item, parse_temporal_cue('昨天'),
                                 datetime(2026, 3, 3, tzinfo=timezone.utc)) > 0
     with closing(AtomStore(tmp_path)) as store:
@@ -169,3 +169,77 @@ def test_assist_reuses_client_without_extra_extraction(tmp_path):
         assert len(calls) == 1
         assert not store.search('乘车安排', mode='fts', **SCOPE)
         assert len(calls) == 1
+
+
+def test_optional_keywords_do_not_reappear_after_reindex_or_learning(tmp_path):
+    with closing(AtomStore(tmp_path)) as store:
+        item = fact("KylinMemory supports backups", entities=["KylinMemory"],
+                    keywords=[" KYLINMEMORY "], aliases=["ＫｙｌｉｎＭｅｍｏｒｙ"])
+        assert not item.keywords
+        store.upsert(item)
+        assert store._conn.execute("SELECT keywords_json FROM l1_records").fetchone()[0] is None
+        assert "keywords" not in store.get(item.id).as_dict()
+        with store._conn as db:
+            db.execute("DELETE FROM retrieval_versions WHERE layer='l1'")
+
+    with closing(AtomStore(tmp_path)) as store:
+        def keyword_hits():
+            return store._conn.execute(
+                "SELECT count(*) FROM l1_fts WHERE l1_fts MATCH 'keywords:backups'"
+            ).fetchone()[0]
+
+        assert keyword_hits() == 0
+        assert store.search("backups")[0].id == item.id
+        assert not store.append_keywords(item.id, ["kylinmemory"])
+        assert store.append_keywords(item.id, ["ＫｙｌｉｎＭｅｍｏｒｙ", "recovery"])
+        assert store.get(item.id).keywords == ["recovery"]
+        assert keyword_hits() == 0
+        assert store.search("recovery")[0].id == item.id
+
+
+def test_keyword_dedup_keeps_body_terms_and_longer_phrases(tmp_path):
+    with closing(AtomStore(tmp_path)) as store:
+        item = fact("星桥支持增量备份", entities=["星桥"], keywords=["星桥", "增量备份"],
+                    tags=["星桥备份"], aliases=["星桥", "恢复"])
+        store.upsert(item)
+        assert store.get(item.id).keywords == ["增量备份", "星桥备份", "恢复"]
+        store.atomic_update(item.id, {"entities": ["星桥", "恢复"]})
+        assert store.get(item.id).keywords == ["增量备份", "星桥备份"]
+        store.atomic_update(item.id, {"keywords": []})
+        assert store._conn.execute("SELECT keywords_json FROM l1_records").fetchone()[0] is None
+
+
+def test_ambiguous_message_never_links_or_deletes_another_session(tmp_path):
+    from kylinmemory.pipeline.manager import MemoryPipelineManager
+
+    with closing(MemoryDB(tmp_path/'raw.db')) as db, closing(MemoryPipelineManager(tmp_path, l0_db=db)) as pipeline:
+        store = pipeline.atoms
+        capture(db, 'first', 'ERR_COBALT')
+        atom = store.upsert(fact('连接池', source_message_ids=[9]))
+        assert db.read_user_evidence(atom)[0]['session_id'] == 'first'
+        assert store.search('连接池', session_id='first', include_l0=False)
+        capture(db, 'second', 'ERR_BASALT')
+        assert db.read_user_evidence(atom)[0]['session_id'] == 'first'
+        assert store.search_bundle('ERR_BASALT', **SCOPE)[1][0].message_id != 9
+        assert store.search('连接池', session_id='first', include_l0=False)
+        assert not store.search_bundle('ERR_BASALT', **SCOPE)[0]
+        assert pipeline.delete_session('second') == 0
+        assert pipeline.delete_session('first') == 1
+        assert not store.get(atom.id)
+
+
+def test_session_deletion_requires_all_sources_and_matches_scope(tmp_path, l0_db, link_source):
+    from kylinmemory.pipeline.manager import MemoryPipelineManager
+
+    with closing(MemoryPipelineManager(tmp_path, l0_db=l0_db)) as pipeline:
+        first = link_source(fact('第一条'), 'one')
+        second = link_source(fact('第二条'), 'two')
+        mixed = fact('混合来源', source_message_ids=[1, 2])
+        missing = fact('无来源')
+        store = pipeline.atoms
+        store.upsert_many([first, second, mixed, missing])
+        assert not l0_db.read_user_evidence(mixed)
+        assert pipeline.delete_session('one', user_id='other') == 0
+        assert pipeline.delete_session('one', user_id='owner') == 1
+        assert not store.get(first.id)
+        assert all(store.get(a.id) for a in (second, mixed, missing))

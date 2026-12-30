@@ -10,7 +10,7 @@ from kylinmemory.scene.search import SceneSearchIndex
 
 
 def atom(i):
-    return Atom(str(i), f"telescope {i}", "episodic", 70, createdAt="2020-01-01T00:00:00+00:00", entities=[f"z{i}", f"a{i}"])
+    return Atom(str(i), f"telescope {i}", "fact", 70, createdAt="2020-01-01T00:00:00+00:00", entities=[f"z{i}", f"a{i}"])
 
 
 def test_entities_are_loaded_in_bulk(tmp_path):
@@ -41,7 +41,7 @@ def test_concurrent_atoms_and_closed_reads(tmp_path):
     assert store.search_scored("telescope") == []
 
 
-def test_batch_audit_opens_once(tmp_path, monkeypatch):
+def test_batch_writes_only_sqlite(tmp_path, monkeypatch):
     with closing(AtomStore(tmp_path)) as store:
         opened = []
         original = Path.open
@@ -53,8 +53,9 @@ def test_batch_audit_opens_once(tmp_path, monkeypatch):
 
         monkeypatch.setattr(Path, "open", track)
         store.upsert_many([atom(i) for i in range(10)])
-        assert len(opened) == 1
-        assert [json.loads(line)["id"] for line in opened[0].read_text().splitlines()] == list(map(str, range(10)))
+        assert not opened
+        assert not (tmp_path / "records").exists()
+        assert len(store.list_updated()) == 10
 
 
 def test_scene_index_rechecks_permissions_on_reuse():
@@ -90,7 +91,7 @@ def test_concurrent_scene_writes_leave_unrelated_temp_files(tmp_path):
         sentinel.write_text("unrelated")
         def worker(n):
             for i in range(20):
-                doc = store._scene_document(created="now", updated="now", summary="telescope",
+                doc = store._scene_document(updated="now", summary="telescope",
                                             heat=i, body=str(i))
                 store.write(f"scene{n}.md", doc)
                 assert store.index() and store.search_summaries("telescope")

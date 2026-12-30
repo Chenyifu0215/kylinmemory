@@ -23,6 +23,7 @@ class InteractionMessage(BaseModel):
     content: Annotated[str, Field(min_length=1, max_length=50_000)]
     source: Literal["conversation", "l1", "l2"] = "conversation"
     source_ref: Annotated[str, Field(max_length=512)] = ""
+    profile_group: str = ""
 
 
 class Evidence(BaseModel):

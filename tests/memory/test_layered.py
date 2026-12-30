@@ -5,23 +5,23 @@ from kylinmemory.pipeline.manager import MemoryPipelineManager
 
 
 class _Extractor:
-    def extract(self, messages, *, session_id="", mode="chat"):
+    def extract(self, messages, *, session_id=""):
         candidate = SimpleNamespace(
             content="The project runtime is Python.",
-            type="work_fact",
+            type="fact",
             priority=90,
             scene_name="runtime",
             source_message_ids=[messages[0]["id"]],
-            metadata={"work_object": "runtime"},
-            timestamps=[],
+            entities=["Python"],
         )
         return SimpleNamespace(memories=[candidate])
 
 
-def test_boundary_writes_atom_then_builds_scenario_without_legacy_db(tmp_path):
+def test_boundary_writes_atom_then_builds_scenario_without_legacy_db(tmp_path, session_db_with_source):
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
+        consolidator=lambda *args, **kwargs: {"scene_name": "runtime", "body": "## Runtime\nPython"},
     )
     provider = AtomMemoryProvider(pipeline, _Extractor(), user_key="user", session_id="s1")
     provider.initialize("s1", agent_workspace="team", agent_identity="agent")
@@ -33,44 +33,44 @@ def test_boundary_writes_atom_then_builds_scenario_without_legacy_db(tmp_path):
 
     assert result["written"]
     recalled = pipeline.recall("Python", team_id="team", user_id="user", agent_id="agent")
-    assert [atom.type for atom in recalled] == ["work_fact"]
+    assert [atom.type for atom in recalled] == ["fact"]
     assert pipeline.scene_store(team_id="team", agent_id="agent").navigation()
-    assert (tmp_path / "vectors.db").exists()
+    assert (tmp_path / "memory.db").exists()
     assert not (tmp_path / "semantic_memory.db").exists()
     provider.shutdown()
 
 
-def test_pipeline_uses_memorycore_l2_consolidator_when_configured(tmp_path):
+def test_pipeline_uses_memorycore_l2_consolidator_when_configured(tmp_path, session_db_with_source):
     seen = {}
 
-    def consolidate(atoms, *, store, scene_name, summary, mode):
-        seen.update(scene_name=scene_name, mode=mode, files=[x.filename for x in store.index()])
+    def consolidate(atoms, *, store, scene_name, summary):
+        seen.update(scene_name=scene_name, files=[x.filename for x in store.index()])
         return {"scene_name": scene_name, "summary": "LLM summary", "body": "## 任务场景\nRuntime\n\n## 核心 SOP\n- verify"}
 
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
         extractor=lambda messages, **kwargs: [],
         consolidator=consolidate,
     )
     result = pipeline.persist_candidates(
-        [{"content": "The runtime uses Python.", "type": "work_fact", "priority": 90,
-          "scene_name": "runtime", "source_message_ids": [1], "metadata": {}, "timestamps": []}],
+        [{"content": "The runtime uses Python.", "type": "fact", "priority": 90,
+          "scene_name": "runtime", "source_message_ids": [1], "metadata": {}}],
         [{"id": 1, "role": "user", "content": "The runtime uses Python."}],
-        session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code",
+        session_id="s1", team_id="team", user_id="user", agent_id="agent",
     )
     assert result["written"]
     consolidated = pipeline.consolidate(team_id="team", user_id="user", agent_id="agent", session_id="s1")
     assert consolidated["changed"]
-    assert seen["mode"] == "code"
     assert "核心 SOP" in pipeline.scene_store(team_id="team", agent_id="agent").read(consolidated["changed"][0])
     pipeline.close()
 
 
-def test_profile_sources_use_l2_context_and_l1_evidence_once(tmp_path):
+def test_technical_fact_and_l2_scene_do_not_trigger_profile(tmp_path, session_db_with_source):
     pipeline = MemoryPipelineManager(
-        tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        tmp_path, l0_db=session_db_with_source(),
+        config={"embedding": {"mode": "disabled"}},
+        consolidator=lambda *args, **kwargs: {"scene_name": "runtime", "body": "## Runtime\nPython"},
     )
     provider = AtomMemoryProvider(
         pipeline, _Extractor(), user_key="user", session_id="s1"
@@ -90,12 +90,8 @@ def test_profile_sources_use_l2_context_and_l1_evidence_once(tmp_path):
 
     batch = provider.prepare_profile_sources()
 
-    assert [message["memory_layer"] for message in batch["messages"]] == [
-        "l2",
-        "l1",
-    ]
-    assert batch["input_refs"][0].startswith("l2:")
-    assert batch["input_refs"][1].startswith("l1:")
+    assert batch["messages"] == []
+    assert batch["input_refs"] == []
 
     provider.acknowledge_profile_sources(batch)
     assert provider.prepare_profile_sources()["messages"] == []
@@ -105,7 +101,8 @@ def test_profile_sources_use_l2_context_and_l1_evidence_once(tmp_path):
 def test_mixed_user_l2_scene_is_not_projected_into_personal_l3(tmp_path):
     pipeline = MemoryPipelineManager(
         tmp_path,
-        config={"prompt_mode": "code", "embedding": {"mode": "disabled"}},
+        config={"embedding": {"mode": "disabled"}},
+        consolidator=lambda *args, **kwargs: {"scene_name": "runtime", "body": "## Runtime\nPython"},
     )
     for user_id, session_id, message_id, content in (
         ("user-a", "s-a", 1, "User A uses Python."),
@@ -115,12 +112,12 @@ def test_mixed_user_l2_scene_is_not_projected_into_personal_l3(tmp_path):
             [
                 {
                     "content": content,
-                    "type": "work_fact",
+                    "type": "fact",
+                    "profile_group": "ecosystem",
                     "priority": 90,
                     "scene_name": "runtime",
                     "source_message_ids": [message_id],
                     "metadata": {},
-                    "timestamps": [],
                 }
             ],
             [{"id": message_id, "role": "user", "content": content}],
@@ -128,7 +125,6 @@ def test_mixed_user_l2_scene_is_not_projected_into_personal_l3(tmp_path):
             team_id="team",
             user_id=user_id,
             agent_id="agent",
-            mode="code",
         )
         assert persisted["written"]
         pipeline.consolidate(

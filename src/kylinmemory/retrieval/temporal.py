@@ -10,6 +10,7 @@ _ZH = {word: n for n, word in enumerate("一 二 三 四 五 六 七 八 九 十
 _YEAR = r"(?:19|20)\d\d"
 _DATE = re.compile(
     rf"(?<!\d)(?P<year>{_YEAR})[年/-](?P<num>\d{{1,2}})(?:[月/-](?P<day>\d{{1,2}}))?(?!\d)"
+    rf"|(?<!\d)(?P<year_only>{_YEAR})年(?![一二三四五六七八九十\d])"
     r"|(?<![\d一二三四五六七八九十])(?P<zh>1[012]|0?[1-9]|十[一二]?|[一二三四五六七八九])月"
     rf"|\b(?:(?P<before>\d{{1,2}})\s+)?(?P<name>{'|'.join(_MONTH)})\b"
     rf"(?:\s+(?P<after>\d{{1,2}})\b)?(?:,?\s+(?P<yyyy>{_YEAR})\b)?",
@@ -32,6 +33,9 @@ class TemporalCue:
 
 def _calendar_terms(text):
     for match in _DATE.finditer(text):
+        if match['year_only']:
+            yield match['year_only']
+            continue
         year = match['year'] or match['yyyy']
         day = match['day'] or match['before'] or match['after']
         name = match['name']
@@ -67,11 +71,26 @@ def parse_temporal_cue(query):
 def temporal_match_bonus(atom, cue, now=None):
     if not cue.active:
         return 0.0
-    dates = atom.timestamps or [atom.updatedAt]
+    first, last = atom.event_start, atom.event_end
+
+    def overlaps(low, high):
+        if not first or first[:len(high)] > high:
+            return False
+        # A standalone month does not establish a specific day.
+        return (last or first) >= low or bool(last and low.startswith(last))
+
+    def includes_month(term):
+        if not first or len(first) < 7:
+            return False
+        stop = last or first
+        month = int(first[5:7])
+        distance = 12 * (int(stop[:4]) - int(first[:4])) + int(stop[5:7] or 12) - month
+        return (int(term[1:]) - month) % 12 <= distance
+
     if cue.explicit_dates or cue.months:
-        if any(t.startswith(cue.explicit_dates) for t in dates):
+        if any(overlaps(term, term) for term in cue.explicit_dates):
             return 0.5
-        month_match = any(t[4:7] in cue.months for t in (atom.timestamps or ()))
+        month_match = any(includes_month(term) for term in cue.months)
         if not month_match or cue.explicit_dates:
             for term in _calendar_terms(atom.content):
                 if term.startswith(cue.explicit_dates):
@@ -93,5 +112,6 @@ def temporal_match_bonus(atom, cue, now=None):
         start = end-6*day
     elif cue.relative in ('上个月', 'last month'):
         end = today.replace(day=1)-day
-        start = end.replace(day=1)
-    return 0.2 if any(start.isoformat() <= t[:10] <= end.isoformat() for t in dates) else 0.0
+        month = end.isoformat()[:7]
+        return 0.2 if overlaps(month, month) else 0.0
+    return 0.2 if overlaps(start.isoformat(), end.isoformat()) else 0.0

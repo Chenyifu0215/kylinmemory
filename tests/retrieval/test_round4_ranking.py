@@ -8,6 +8,7 @@ import pytest
 from kylinmemory.atom.models import Atom
 from kylinmemory.atom.storage import AtomStore
 from kylinmemory.conversation.evidence import MemoryDB
+from kylinmemory.retrieval import graph
 from kylinmemory.retrieval.temporal import parse_temporal_cue, temporal_match_bonus
 from kylinmemory.retrieval.tokenizer import query_terms
 from kylinmemory.runtime import MemorySystem
@@ -19,8 +20,8 @@ ASSIST = {"llm_assist": {"enabled": True, "learn_keywords": True}}
 
 
 def fact(content, **kwargs):
-    fields = dict(type="episodic", priority=80, teamId="team", userId="person", agentId="bot",
-                  sessionId="chat", content=content)
+    fields = dict(type="fact", priority=80, teamId="team", userId="person", agentId="bot",
+                  content=content)
     return Atom.from_mapping({**fields, **kwargs})
 
 
@@ -46,11 +47,14 @@ def test_graph_weights_use_scoped_degree_before_top_k(tmp_path):
         store.upsert_many([*common, special, outside])
         new = fact("observation", entities=["room", "telescope"])
         store.upsert(new, relations=[(common[-1].id, "RELATES_TO")])
-        weights = dict(store._conn.execute("SELECT dst_id,weight FROM l1_edges WHERE src_id=?", (new.id,)))
+        assert dict(store._conn.execute("SELECT dst_id,weight FROM l1_edges")) == {common[-1].id: 1.0}
+        _, rows = next(graph.neighbors(store._conn, [new.id], "2099"))
+        weights = {row['id']: score for row, score in rows}
         assert outside.id not in weights
-        assert weights.pop(special.id) == .5
-        assert weights.pop(common[-1].id) == 1
-        assert weights and set(weights.values()) == {1 / (1 + log2(16))}
+        explicit = weights.pop(common[-1].id)
+        assert weights.pop(special.id) == pytest.approx(explicit * (.5 + 1 / (1 + log2(16))))
+        assert len(weights) == 13
+        assert all(w == pytest.approx(explicit / (1 + log2(16))) for w in weights.values())
 
 
 def test_old_fts_rebuilt_once_for_both_layers(tmp_path):
@@ -58,7 +62,7 @@ def test_old_fts_rebuilt_once_for_both_layers(tmp_path):
     with closing(AtomStore(tmp_path)) as db, closing(MemoryDB(path)) as raw:
         db.upsert(fact("painted"))
         raw.capture_l0_records("key", [dict(**TENANT, session_id="chat", id=1, role="user",
-                                          record_id="r", timestamp=1700000000000, content="painted")])
+                                          timestamp=1700000000000, content="painted")])
         for store, table, column in [(db, "l1_fts", "content"), (raw, "l0_fts", "body")]:
             with store._conn as conn:
                 conn.execute("DROP TABLE retrieval_versions")
@@ -67,7 +71,7 @@ def test_old_fts_rebuilt_once_for_both_layers(tmp_path):
                 conn.execute(f"INSERT INTO {table}(rowid,{column}) VALUES (1,'painted')")
     with closing(AtomStore(tmp_path)) as db, closing(MemoryDB(path)) as raw:
         assert db.search("painting")[0].content == "painted"
-        assert raw.search_l0_scoped("paint", **TENANT)[0].record_id == "r"
+        assert raw.search_l0_scoped("paint", **TENANT)[0].message_id == 1
         for store, migrate in [(db, db._migrate_search), (raw, raw._init_schema)]:
             before = store._conn.total_changes
             migrate()
@@ -79,7 +83,6 @@ def test_old_fts_rebuilt_once_for_both_layers(tmp_path):
 def test_bare_month_ignores_update_time_without_event_timestamps():
     cue = parse_temporal_cue("12月发生了什么？")
     item = fact("发布计划已确认")
-    item.timestamps = []
     item.updatedAt = "2026-12-15T10:00:00Z"
     assert temporal_match_bonus(item, cue) == 0
 
@@ -88,7 +91,7 @@ def test_bare_month_ignores_update_time_without_event_timestamps():
 
 
 def test_month_without_year_does_not_widen_exact_date(tmp_path):
-    item = fact("Conference on 21 March 2024", timestamps=["2025-02-01"])
+    item = fact("Conference on 21 March 2024", event_start="2025-02-01")
     assert temporal_match_bonus(item, parse_temporal_cue("March 21, 2024")) == .5
     assert temporal_match_bonus(item, parse_temporal_cue("2024-03-20")) == 0
     assert temporal_match_bonus(item, parse_temporal_cue("三月的会议")) == .35
@@ -110,7 +113,7 @@ def test_learned_terms_persist_without_changing_fact_or_losing_existing_tags(tmp
         hit = db.search("commute downtown", **SCOPE)[0]
         assert rewrite.call_count == 1
         assert hit.keywords == ["road", "commute", "downtown"]
-        assert (hit.updatedAt, hit.version, hit.source_message_ids) == (item.updatedAt, item.version, [7])
+        assert (hit.updatedAt, hit.source_message_ids) == (item.updatedAt, [7])
         assert not db.append_keywords(hit.id, ["COMMUTE"])
         db.atomic_update(hit.id, {"content": "changed"})
         assert not db.append_keywords(hit.id, ["unrelated"], expected=hit)

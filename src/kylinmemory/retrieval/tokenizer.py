@@ -1,7 +1,6 @@
 """A common, bounded query language for the three SQLite indexes."""
 import re
 import unicodedata
-from collections import Counter
 
 _WORD = re.compile(r'[\u3400-\u9fff]+|[a-zA-Z0-9]+(?:[._/#-][a-zA-Z0-9]+)*|[^\W_]+')
 _BOUNDARY = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[._/#-]')
@@ -10,13 +9,13 @@ _STOP = set("the what are was were how does and for this that did can you my is 
             "什么 如何 哪些 怎么 请问 我们 我的 之前 最近 用户 这个 那个 时候 一下 有什 么是 哪个 么样 是什".split())
 
 
-def needs_reindex(db, layer):
+def needs_reindex(db, layer, *, revision=2):
     """Record the tokenizer revision in the caller's migration transaction."""
     db.execute("CREATE TABLE IF NOT EXISTS retrieval_versions(layer TEXT PRIMARY KEY, tokenizer INTEGER)")
     row = db.execute("SELECT tokenizer FROM retrieval_versions WHERE layer=?", (layer,)).fetchone()
-    if row and row[0] >= 2:
+    if row and row[0] >= revision:
         return False
-    db.execute("INSERT OR REPLACE INTO retrieval_versions VALUES (?, 2)", (layer,))
+    db.execute("INSERT OR REPLACE INTO retrieval_versions VALUES (?, ?)", (layer, revision))
     return True
 
 
@@ -84,11 +83,6 @@ def index_text(text):
 def build_fts_match(terms, *, require_all=False):
     op = ' AND ' if require_all else ' OR '
     return op.join('"' + t.replace('"', '""') + '"' for t in terms if t)
-
-
-def extract_local_keywords(text, limit=8):
-    counts = Counter(t for t in _tokens(text, stem=False) if t not in _STOP and len(t) <= 64)
-    return [t for t, n in counts.most_common() if n > 1 or len(t) > 3][:limit]
 
 
 def bigrams(text):

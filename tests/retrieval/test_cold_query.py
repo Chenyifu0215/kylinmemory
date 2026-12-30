@@ -14,7 +14,7 @@ SCOPE = dict(team_id='team', agent_id='agent', user_id='user', task_id='', sessi
 
 
 def fact(text, **extra):
-    return Atom.from_mapping(dict(type='episodic', priority=75, content=text, sessionId='chat',
+    return Atom.from_mapping(dict(type='fact', priority=75, content=text,
                                   teamId='team', agentId='agent', userId='user', **extra))
 
 
@@ -27,7 +27,7 @@ def store(tmp_path):
 def capture(store, *texts):
     store.l0_db.capture_l0_records('chat', [
         dict(SCOPE, session_id='chat', role='user', timestamp=1700000000000+i,
-             id=i, record_id=f'raw-{i}', content=text)
+             id=i, content=text)
         for i, text in enumerate(texts, 1)
     ])
 
@@ -53,7 +53,7 @@ def test_adaptive_cache_does_not_override_explicit_modes(store):
     store.retrieval['l0_recall_mode'] = 'always'
     assert store.search_bundle('星桥', **options)[1]
     assert not store.search_bundle('星桥', include_l0=False, **options)[1]
-    assert not store.search_bundle('星桥', types=['episodic'], include_l0=True, **options)[1]
+    assert not store.search_bundle('星桥', types=['fact'], include_l0=True, **options)[1]
     assert not store.search_bundle('星桥', include_l0=True, limit=1)[1]
     store.retrieval['enable_l0_recall'] = False
     assert not store.search_bundle('星桥', **options)[1]
@@ -119,12 +119,13 @@ def test_no_neighbor_sql_when_both_channels_full(store):
     assert any('FROM l1_edges' in s for s in sql)
 
 
-def test_date_windows_reject_gaps_and_preserve_multi_timestamp_hits(store):
+def test_date_windows_reject_gaps_and_preserve_distinct_occurrences(store):
     store.upsert_many([
-        fact('冬季', timestamps=['2025-12-31T23:59:59Z']),
-        fact('跨月', timestamps=['2025-12-01', '2026-02-01']),
-        fact('月中', timestamps=['2026-01-15']),
-        fact('新年', timestamps=['2026-01-01T00:00:00Z']),
+        fact('冬季', event_start='2025-12-31T23:59:59Z'),
+        fact('跨月', event_start='2025-12-01'),
+        fact('跨月', event_start='2026-02-01'),
+        fact('月中', event_start='2026-01-15'),
+        fact('新年', event_start='2026-01-01T00:00:00Z'),
     ])
     def matched(q):
         return {a.content for a, info in store.search_scored(q, limit=5, **SCOPE)
@@ -148,12 +149,15 @@ def test_scope_rechecked_on_id_replacement(store, monkeypatch):
 
 
 def test_cache_does_not_share_nested_lists_or_rank_info(store):
-    store.upsert(fact('星桥计划', metadata={'merged_session_ids': ['chat']}))
+    store.upsert(Atom.from_mapping(dict(content='小王负责星桥计划', type='task', priority=80,
+                                        teamId='team', agentId='agent', userId='user',
+                                        entities=['小王'], metadata={'status': 'todo'})))
     for _ in range(3):
         (atom, scores), = store.search_scored('星桥', **SCOPE)
-        assert atom.metadata['merged_session_ids'] == ['chat']
+        assert atom.entities == ['小王'] and atom.metadata == {'status': 'todo'}
         assert scores['channel_ranks']['fts'] == 1
-        atom.metadata['merged_session_ids'].clear()
+        atom.entities.clear()
+        atom.metadata.clear()
         scores['channel_ranks'].clear()
 
 
@@ -167,3 +171,36 @@ def test_saturated_ordinary_queries_skip_l0_but_not_after_dedup(store, monkeypat
     search.assert_not_called()
     assert store.search_bundle('SQLite', limit=2, **SCOPE)[1]
     search.assert_called_once()
+
+
+def test_date_channel_respects_span_and_calendar_precision(store):
+    trip = fact('旅行', event_start='2025-12-01', event_end='2026-02-01')
+    month = fact('参赛', event_start='2026-01')
+    store.upsert_many([trip, month])
+    assert store.get(trip.id).valid_until is None
+    assert store.get(month.id).event_fields() == {'event_start': '2026-01'}
+
+    def matched(q):
+        return {a.content for a, info in store.search_scored(q, limit=5, **SCOPE)
+                if 'date' in info['channel_ranks']}
+
+    assert matched('2026年') == {'旅行', '参赛'}
+    assert matched('2026-01') == {'旅行', '参赛'}
+    assert matched('2026-01-15') == {'旅行'}
+    assert matched('2026-02-01') == {'旅行'}
+    assert not matched('2026-02-02')
+
+
+@pytest.mark.parametrize('start,end', [
+    ('2025-02-29', None), (None, '2026-01'), ('2026-04', '2026-03'),
+    ('2026-01-01T08:00:00', None),
+])
+def test_event_span_rejects_invalid_dates(start, end):
+    with pytest.raises(ValueError):
+        fact('活动', event_start=start, event_end=end)
+
+
+def test_event_point_normalizes_timezone_and_omits_duplicate_end():
+    item = fact('活动', event_start='2026-01-01T08:00:00+08:00', event_end='2026-01-01T00:00:00Z')
+    assert item.event_fields() == {'event_start': '2026-01-01T00:00:00Z'}
+    assert 'event_end' not in item.as_dict()

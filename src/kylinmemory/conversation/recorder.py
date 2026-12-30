@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
-import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -27,7 +25,6 @@ _INBOUND_METADATA = re.compile(
     r"\(untrusted[\s\S]*?\):\s*```json\s*[\s\S]*?```",
     re.IGNORECASE,
 )
-_CODE_BLOCK = re.compile(r"```[^\n]*\n[\s\S]*?```", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -106,25 +103,6 @@ def _timestamp_ms(value: Any, fallback: int) -> int:
     return int(timestamp * 1000) if timestamp < 10_000_000_000 else int(timestamp)
 
 
-def _message_id(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return time.time_ns() * 1000 + secrets.randbelow(1000)
-
-
-def _record_id(session_key: str, message: Mapping[str, Any]) -> str:
-    identity = "\0".join(
-        (
-            str(session_key),
-            str(message.get("id") or ""),
-            str(message.get("timestamp") or ""),
-            str(message.get("role") or ""),
-        )
-    )
-    return "l0_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
-
-
 def _summarize_trace(message: Mapping[str, Any]) -> str:
     """Retain an inert, bounded preview; never interpret tool output as evidence."""
     from kylinmemory.security.redact import redact_sensitive_text
@@ -141,7 +119,10 @@ def _summarize_trace(message: Mapping[str, Any]) -> str:
             pass
     preview = next((result[key] for key in ("content", "summary", "output", "error")
                     if isinstance(result.get(key), str)), raw_content)
-    content = sanitize_l0_capture_text(_content_text(preview)[:8192])
+    text = _content_text(preview)
+    if role == "assistant" and "```" not in text:
+        return redact_sensitive_text(sanitize_l0_capture_text(text), force=True)
+    content = sanitize_l0_capture_text(text[:8192])
     if role == "tool":
         fields = ["tool=" + str(message.get("tool_name") or message.get("name") or "unknown")[:80]]
         for field in ("command", "path", "exit_code", "status"):
@@ -171,12 +152,13 @@ class L0Recorder:
         if database is None:
             from kylinmemory.conversation.evidence import MemoryDB
 
-            database = MemoryDB(self.root / "l0_memory.db")
+            database = MemoryDB(self.root / "memory.db")
         self.database = database
+        self.local_history = False
 
     def capture(
         self,
-        session_key: str,
+        session_ref: int | str,
         raw_messages: Sequence[Mapping[str, Any]],
         *,
         session_id: str = "",
@@ -184,12 +166,11 @@ class L0Recorder:
         user_id: str = "",
         agent_id: str = "",
         task_id: str = "",
-        prompt_mode: str = "chat",
         original_user_text: str = "",
         original_user_message_count: int | None = None,
     ) -> L0CaptureResult:
         """Clean and atomically store messages newer than the SQLite cursor."""
-        key = str(session_key or session_id or "default")
+        key = session_ref or session_id or "default"
         position_slice = (
             original_user_message_count is not None
             and original_user_message_count > 0
@@ -206,14 +187,14 @@ class L0Recorder:
             if not isinstance(raw, Mapping):
                 continue
             role = str(raw.get("role") or "").lower()
-            if role not in ({"user", "assistant", "tool"} if prompt_mode == "code" else {"user", "assistant"}):
+            if role not in {"user", "assistant", "tool", "system"}:
                 continue
             extracted.append(
                 {
-                    "id": _message_id(raw.get("id", raw.get("message_id"))),
+                    "id": raw.get("id", raw.get("message_id")),
+                    "_raw": raw,
                     "role": role,
-                    "content": (_summarize_trace(raw) if role == "tool" or
-                                (role == "assistant" and prompt_mode == "code") else _content_text(raw.get("content"))),
+                    "content": _content_text(raw.get("content")) if role == "user" else _summarize_trace(raw),
                     "timestamp": _timestamp_ms(
                         raw.get("timestamp", raw.get("time")), fallback_base + index
                     ),
@@ -226,29 +207,23 @@ class L0Recorder:
                     message["content"] = original_user_text
                     break
 
-        filtered: list[dict[str, Any]] = []
         for message in extracted:
-            if prompt_mode == "code" and message["role"] in {"tool", "assistant"}:
-                content = message["content"]
-            else:
-                content = sanitize_l0_capture_text(message["content"])
-            if message["role"] == "assistant" and prompt_mode != "code":
-                content = re.sub(r"\n{3,}", "\n\n", _CODE_BLOCK.sub("", content)).strip()
-            if not should_capture_l0(content):
-                continue
-            filtered.append({**message, "content": content})
+            content = message["content"]
+            if message["role"] == "user":
+                content = sanitize_l0_capture_text(content)
+            message["_filtered"] = message["role"] == "system" or not should_capture_l0(content)
+            message["content"] = content
 
         records = [
             {
                 **message,
-                "record_id": _record_id(key, message),
-                "session_id": str(session_id or "default"),
+                "session_id": str(session_id or key),
                 "team_id": str(team_id or "default"),
                 "user_id": str(user_id or "default"),
                 "agent_id": str(agent_id or "default"),
                 "task_id": str(task_id or ""),
             }
-            for message in filtered
+            for message in extracted
         ]
         if not records:
             return L0CaptureResult([], 0, self.plugin_start_ms)
@@ -257,7 +232,7 @@ class L0Recorder:
             stored, newest = self.database.capture_l0_records(
                 key,
                 records,
-                initial_cursor=self.plugin_start_ms,
+                initial_cursor=self.plugin_start_ms, local=self.local_history,
             )
         messages = [
             {
@@ -272,7 +247,7 @@ class L0Recorder:
 
     def read_after(
         self,
-        session_key: str,
+        session_ref: int | str,
         *,
         after_recorded_at_ms: int = 0,
         limit: int = 20,
@@ -280,10 +255,10 @@ class L0Recorder:
         """Read the oldest SQLite L0 user turns after the L1 cursor.
 
         The turn limit excludes assistant context from the count. Tool-role
-        messages are excluded both at capture time and by the database query.
+        messages are excluded by the extraction query.
         """
         return self.database.query_l0_for_l1(
-            session_key,
+            session_ref,
             after_recorded_at_ms=after_recorded_at_ms,
             limit=limit,
         )

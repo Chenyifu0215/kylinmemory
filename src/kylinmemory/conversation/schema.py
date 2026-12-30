@@ -1,175 +1,70 @@
-"""SQLite tables and search triggers for session history."""
-SCHEMA_VERSION = 12
+"""Canonical messages, optional replay details and the memory projection."""
+from kylinmemory.common.scope import SCOPE_SQL
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS schema_version (
-    version INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    user_id TEXT,
-    model TEXT,
-    model_config TEXT,
-    system_prompt TEXT,
-    parent_session_id TEXT,
-    started_at REAL NOT NULL,
-    ended_at REAL,
-    end_reason TEXT,
-    message_count INTEGER DEFAULT 0,
-    tool_call_count INTEGER DEFAULT 0,
-    input_tokens INTEGER DEFAULT 0,
-    output_tokens INTEGER DEFAULT 0,
-    cache_read_tokens INTEGER DEFAULT 0,
-    cache_write_tokens INTEGER DEFAULT 0,
-    reasoning_tokens INTEGER DEFAULT 0,
-    billing_provider TEXT,
-    billing_base_url TEXT,
-    billing_mode TEXT,
-    estimated_cost_usd REAL,
-    actual_cost_usd REAL,
-    cost_status TEXT,
-    cost_source TEXT,
-    pricing_version TEXT,
-    title TEXT,
-    api_call_count INTEGER DEFAULT 0,
-    handoff_state TEXT,
-    handoff_platform TEXT,
-    handoff_error TEXT,
-    FOREIGN KEY (parent_session_id) REFERENCES sessions(id)
-);
-
+SCHEMA_SQL = SCOPE_SQL + """
+CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES sessions(id),
-    role TEXT NOT NULL,
-    content TEXT,
-    tool_call_id TEXT,
-    tool_calls TEXT,
-    tool_name TEXT,
-    timestamp REAL NOT NULL,
-    token_count INTEGER,
-    finish_reason TEXT,
-    reasoning TEXT,
-    reasoning_content TEXT,
-    reasoning_details TEXT,
-    codex_reasoning_items TEXT,
-    codex_message_items TEXT,
-    platform_message_id TEXT
+    session_ref INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL, content TEXT, timestamp REAL NOT NULL,
+    memory_content TEXT, recorded_at_ms INTEGER
 );
-
-CREATE TABLE IF NOT EXISTS state_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT
+CREATE INDEX IF NOT EXISTS messages_history ON messages(session_ref,id);
+CREATE INDEX IF NOT EXISTS messages_latest ON messages(session_ref,timestamp);
+CREATE INDEX IF NOT EXISTS messages_capture ON messages(session_ref,recorded_at_ms)
+    WHERE recorded_at_ms IS NOT NULL;
+CREATE TABLE IF NOT EXISTS message_details (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS task_runs (
-    id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(id),
-    status TEXT NOT NULL,
-    original_user_message TEXT NOT NULL,
-    model TEXT,
-    priority INTEGER DEFAULT 0,
-    started_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    completed_at REAL,
-    interruption_reason TEXT,
-    current_location TEXT,
-    current_tool TEXT,
-    current_tool_call_id TEXT,
-    current_tool_args TEXT,
-    current_recovery_policy TEXT,
-    todo_snapshot TEXT,
-    completed_steps TEXT,
-    execution_context TEXT,
-    recovery_attempts INTEGER DEFAULT 0
+CREATE TABLE IF NOT EXISTS message_imports (
+    session_ref INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY(session_ref,external_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS l0_capture_checkpoints (
+    session_ref INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    last_captured_timestamp INTEGER NOT NULL, capture_floor INTEGER NOT NULL,
+    last_recorded_at_ms INTEGER NOT NULL
 );
+CREATE VIEW IF NOT EXISTS l0_conversations AS
+    SELECT m.id AS message_id,m.session_ref,s.session_id,team_id,user_id,agent_id,task_id,
+           m.role,coalesce(m.memory_content,m.content) AS message_text,m.recorded_at_ms,
+           CAST(round(m.timestamp*1000) AS INTEGER) AS timestamp
+    FROM messages m JOIN sessions s ON s.id=m.session_ref JOIN l1_scopes USING(scope_id)
+    WHERE m.recorded_at_ms IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS task_subruns (
-    id TEXT PRIMARY KEY,
-    task_run_id TEXT NOT NULL REFERENCES task_runs(id),
-    parent_subrun_id TEXT,
-    child_session_id TEXT,
-    goal TEXT NOT NULL,
-    status TEXT NOT NULL,
-    model TEXT,
-    started_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    completed_at REAL,
-    interruption_reason TEXT,
-    current_tool TEXT,
-    current_tool_call_id TEXT,
-    current_tool_args TEXT,
-    current_recovery_policy TEXT,
-    result_json TEXT,
-    recovery_attempts INTEGER DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS task_checkpoints (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_run_id TEXT NOT NULL REFERENCES task_runs(id),
-    subrun_id TEXT,
-    kind TEXT NOT NULL,
-    location TEXT NOT NULL,
-    status TEXT NOT NULL,
-    payload TEXT,
-    created_at REAL NOT NULL
-);
-
+CREATE TEMP VIEW IF NOT EXISTS history_sessions AS
+    SELECT s.session_id AS id,s.id AS session_ref,s.source,u.user_id,s.started_at,
+           s.parent_session_id,s.title,s.model,s.model_config,s.system_prompt,
+           s.input_tokens,s.output_tokens,s.cache_read_tokens,s.cache_write_tokens,s.reasoning_tokens,
+           (SELECT count(*) FROM messages WHERE session_ref=s.id) AS message_count,
+           (SELECT coalesce(sum(CASE json_type(d.payload,'$.tool_calls')
+                  WHEN 'array' THEN json_array_length(d.payload,'$.tool_calls')
+                  WHEN 'object' THEN 1 ELSE 0 END),0)
+             FROM messages m JOIN message_details d ON m.id=d.message_id WHERE m.session_ref=s.id)
+             AS tool_call_count
+    FROM sessions s JOIN l1_scopes u USING(scope_id)
+    WHERE u.team_id=scope_part(0) AND u.user_id=scope_part(1)
+      AND u.agent_id=scope_part(2) AND u.task_id=scope_part(3);
+CREATE TEMP VIEW IF NOT EXISTS history_messages AS
+    SELECT m.id,s.id AS session_id,m.role,m.content,m.timestamp,d.payload,
+           json_extract(d.payload,'$.tool_name') AS tool_name,
+           json_extract(d.payload,'$.tool_calls') AS tool_calls
+    FROM messages m JOIN history_sessions s ON m.session_ref=s.session_ref
+    LEFT JOIN message_details d ON d.message_id=m.id;
 """
 
-FTS_SQL = """
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    content
-);
 
-CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, content) VALUES (
-        new.id,
-        COALESCE(new.content, '') || ' ' || COALESCE(new.tool_name, '') || ' ' || COALESCE(new.tool_calls, '')
-    );
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
-    DELETE FROM messages_fts WHERE rowid = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
-    DELETE FROM messages_fts WHERE rowid = old.id;
-    INSERT INTO messages_fts(rowid, content) VALUES (
-        new.id,
-        COALESCE(new.content, '') || ' ' || COALESCE(new.tool_name, '') || ' ' || COALESCE(new.tool_calls, '')
-    );
-END;
-"""
-
-# Trigram FTS5 table for CJK substring search.  The default unicode61
-# tokenizer splits CJK characters into individual tokens, breaking phrase
-# matching.  The trigram tokenizer creates overlapping 3-byte sequences so
-# substring queries work natively for any script (CJK, Thai, etc.).
-FTS_TRIGRAM_SQL = """
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_trigram USING fts5(
-    content,
-    tokenize='trigram'
-);
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts_trigram(rowid, content) VALUES (
-        new.id,
-        COALESCE(new.content, '') || ' ' || COALESCE(new.tool_name, '') || ' ' || COALESCE(new.tool_calls, '')
-    );
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_delete AFTER DELETE ON messages BEGIN
-    DELETE FROM messages_fts_trigram WHERE rowid = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_update AFTER UPDATE ON messages BEGIN
-    DELETE FROM messages_fts_trigram WHERE rowid = old.id;
-    INSERT INTO messages_fts_trigram(rowid, content) VALUES (
-        new.id,
-        COALESCE(new.content, '') || ' ' || COALESCE(new.tool_name, '') || ' ' || COALESCE(new.tool_calls, '')
-    );
-END;
-"""
+def history_index(name, tokenizer):
+    return f"""
+    CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING fts5(
+        content,content='messages',content_rowid='id',tokenize='{tokenizer}');
+    CREATE TRIGGER IF NOT EXISTS {name}_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO {name}(rowid,content) VALUES(new.id,new.content);
+    END;
+    CREATE TRIGGER IF NOT EXISTS {name}_delete AFTER DELETE ON messages BEGIN
+        INSERT INTO {name}({name},rowid,content) VALUES('delete',old.id,old.content);
+    END;
+    """

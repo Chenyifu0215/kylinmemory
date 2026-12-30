@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from kylinmemory.common.files import atomic_write_text
+from kylinmemory.common.timestamps import normalize_event_span
+from kylinmemory.atom.models import ATOM_TYPES, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
+from kylinmemory.user_profile.schema import ALLOWED_PATHS
+
+PROFILE_GROUPS = sorted({path.split(".", 1)[0] for path in ALLOWED_PATHS})
 
 try:
     from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -28,17 +33,12 @@ _GENERIC_KEYWORDS = frozenset(
 )
 
 
-def _clean_keywords(raw: Any) -> list[str]:
-    terms = {}
-    if isinstance(raw, (list, tuple)):
-        for value in raw:
-            term = value.strip() if isinstance(value, str) else ""
-            key = term.casefold()
-            if 0 < len(term) <= 32 and key not in _GENERIC_KEYWORDS:
-                terms.setdefault(key, term)
-                if len(terms) == _KEYWORD_LIMIT:
-                    break
-    return list(terms.values())
+def _clean_keywords(raw: Any, entities: list[str]) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    terms = (value.strip() for value in raw if isinstance(value, str)
+             and 0 < len(value.strip()) <= 32 and keyword_key(value) not in _GENERIC_KEYWORDS)
+    return distinct_keywords(terms, entities, limit=_KEYWORD_LIMIT)
 
 
 if BaseModel is not None:
@@ -53,22 +53,20 @@ if BaseModel is not None:
         priority: int
         scene_name: str
         source_message_ids: list[int]
-        metadata: dict[str, Any]
-        # The extractor no longer asks the model for timestamps: every
-        # persisted record is anchored at writer time by ``_apply_decisions``,
-        # so a model-supplied value was always discarded.  The field stays for
-        # adapters that build candidates from another source.
-        timestamps: list[str] = Field(default_factory=list)
+        metadata: dict[str, Any] = Field(default_factory=dict)
+        event_start: str | None = None
+        event_end: str | None = None
         valid_from: str | None = None
         valid_until: str | None = None
+        profile_group: str = ""
         is_ephemeral: bool = False
         entities: list[str] = Field(default_factory=list)
         keywords: list[str] = Field(default_factory=list)
 
         @field_validator("keywords", mode="before")
         @classmethod
-        def normalize_keywords(cls, value: Any) -> list[str]:
-            return _clean_keywords(value)
+        def normalize_keywords(cls, value: Any, info) -> list[str]:
+            return _clean_keywords(value, info.data.get("entities", []))
 
     class ExtractionBatch(_AtomModel):
         memories: list[AtomCandidate] = Field(default_factory=list)
@@ -87,116 +85,74 @@ L1_EXTRACTION_TOOL_NAME = "l1_memory_extraction"
 # JSON Schema cannot express "keys allowed depend on the sibling type value",
 # so the rules are restated in the property descriptions, which is where a
 # tool-calling model reads them most reliably.
-_CHAT_METADATA_RULE = (
-    "Per-type allowlist; any other key discards the whole memory. "
-    "episodic: activity_start_time, activity_end_time (ISO 8601), only when "
-    "derivable from the message timestamps. persona and instruction: always {}."
+_METADATA_RULE = (
+    "Known keys only (allowlist). task: deadline (ISO 8601), status "
+    "(todo|doing|done|blocked|deferred|cancelled). artifact: artifact_ref "
+    "(explicit path/URL). Otherwise omit."
 )
-_WORK_METADATA_RULE = (
-    "Per-type allowlist; any other key discards the whole memory. Omit keys "
-    "you cannot determine; {} when nothing applies. "
-    "work_fact: work_object, status, activity_start_time, activity_end_time. "
-    "work_task: owner, deadline (ISO 8601), "
-    "status (todo|doing|done|blocked|deferred|cancelled). "
-    "work_method: scope (project|team|module|agent|workflow), method_type "
-    "(sop|principle|constraint|anti_pattern|heuristic|evaluation_criterion). "
-    "work_artifact: artifact_type "
-    "(doc|pr|issue|repo|branch|design|report|prompt|dataset|meeting_note), "
-    "artifact_ref."
-)
-_CHAT_PRIORITY_RULE = (
-    "Importance score. Minimum per type, below which the memory must not be "
-    "emitted at all: persona 50, episodic 60, instruction 70. Use 80-100 for "
-    "health/taboo/core traits and important events, 90-100 for core behaviour "
-    "rules. -1 is reserved for an absolute, never-violable instruction."
-)
-_WORK_PRIORITY_RULE = (
-    "Importance score, minimum 70 for every work type; a memory scoring below "
-    "70 must not be emitted at all. Use 90-100 for key decisions, core "
-    "requirements, long-term constraints, blocking tasks, cross-task methods "
-    "and critical assets."
+_PRIORITY_RULE = (
+    "Min: persona 50, fact 60, instruction 70. Minimum 70 for task, method and artifact. "
+    "80+ health, taboos, core traits or major events. 90+ critical rules, decisions, "
+    "constraints, blockers, reusable methods or assets. -1 only for absolute instructions."
 )
 _L1_MEMORY_PROPERTIES = {
+    "profile_group": {
+        "type": "string", "enum": PROFILE_GROUPS,
+        "description": "Only for user profile changes, including confirmations, corrections and privacy requests.",
+    },
     "content": {
         "type": "string",
-        "description": (
-            "One self-contained memory statement that stays understandable "
-            "outside this conversation, with no pronouns referring back to it."
-        ),
+        "description": "One self-contained fact.",
     },
     "type": {
         "type": "string",
-        "enum": [
-            "persona", "episodic", "instruction", "work_fact",
-            "work_task", "work_method", "work_artifact",
-        ],
+        "enum": sorted(ATOM_TYPES),
     },
     "priority": {"type": "integer", "minimum": -1, "maximum": 100},
     "source_message_ids": {
         "type": "array",
         "items": {"type": "integer"},
         "minItems": 1,
-        "description": (
-            "Evidence IDs from the new messages only. Must include at least "
-            "one user message ID; assistant IDs may be added for context. A "
-            "memory with no user evidence is discarded."
-        ),
+        "description": "New IDs only, at least one user message ID. Assistant IDs for context only.",
     },
     "metadata": {"type": "object"},
     "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
-                 "description": (
-                     "Predict 3-5 short phrases a user might search for later. Include colloquial "
-                     "wording, aliases, a relevant broader topic or a likely follow-up question. "
-                     "Ground them in this fact. Avoid generic labels like preference, note, 日常 or 偏好."
-                 )},
+                 "description": "Useful aliases or search phrases only. Exclude entities and generic labels."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
-                 "description": "Up to five explicitly evidenced core entities or project names."},
-    "valid_from": {"type": "string", "description": "ISO 8601 with timezone; use the evidence date when explicit."},
-    "valid_until": {"type": "string", "description": "ISO 8601 expiration with timezone. Resolve relative durations against the source message date."},
-    "is_ephemeral": {"type": "boolean", "description": "True for temporary states with a known expiration."},
+                 "description": "Explicit key entities or projects."},
+    "event_start": {"type": "string", "description": "Event date: YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO datetime."},
+    "event_end": {"type": "string", "description": "Inclusive end of continuous event only, same precision options."},
+    "valid_from": {"type": "string", "description": "Effective time, zoned ISO 8601."},
+    "valid_until": {"type": "string", "description": "Expiration, zoned ISO 8601."},
+    "is_ephemeral": {"type": "boolean", "description": "Temporary with known expiry."},
 }
 _L1_MEMORY_REQUIRED = [
-    "content", "type", "priority", "source_message_ids", "metadata",
+    "content", "type", "priority", "source_message_ids",
 ]
 
 
-def _l1_extraction_tool(mode: str) -> dict[str, Any]:
-    """Build the L1 schema with only the memory types valid for this mode."""
-    is_code = str(mode).lower() == "code"
-    allowed_types = (
-        ["work_fact", "work_task", "work_method", "work_artifact"]
-        if is_code
-        else ["persona", "episodic", "instruction"]
-    )
+def _l1_extraction_tool() -> dict[str, Any]:
     memory_properties = dict(_L1_MEMORY_PROPERTIES)
-    memory_properties["type"] = {"type": "string", "enum": allowed_types}
     memory_properties["priority"] = {
         **_L1_MEMORY_PROPERTIES["priority"],
-        "description": _WORK_PRIORITY_RULE if is_code else _CHAT_PRIORITY_RULE,
+        "description": _PRIORITY_RULE,
     }
     memory_properties["metadata"] = {
         "type": "object",
-        "description": _WORK_METADATA_RULE if is_code else _CHAT_METADATA_RULE,
+        "description": _METADATA_RULE,
     }
     return {
         "type": "function",
         "function": {
             "name": L1_EXTRACTION_TOOL_NAME,
-            "description": (
-                "Submit every scene segmented out of the new messages, each "
-                "with the long-term memories extracted from it. Call once."
-            ),
+            "description": "Submit scenes and memories.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "scenes": {
                         "type": "array",
-                        "description": (
-                            "One entry per scene, in message order. Together "
-                            "the scenes must cover every new message exactly "
-                            "once."
-                        ),
+                        "description": "Scenes in message order.",
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
@@ -204,28 +160,17 @@ def _l1_extraction_tool(mode: str) -> dict[str, Any]:
                                 "scene_name": {
                                     "type": "string",
                                     "minLength": 1,
-                                    "description": (
-                                        "Single sentence naming the scene, in "
-                                        "the messages' dominant language. "
-                                        "Reuse the previous scene name "
-                                        "verbatim when the scene continues."
-                                    ),
+                                    "description": "Specific scene title.",
                                 },
                                 "message_ids": {
                                     "type": "array",
                                     "items": {"type": "integer"},
                                     "minItems": 1,
-                                    "description": (
-                                        "IDs of the new messages belonging to "
-                                        "this scene."
-                                    ),
+                                    "description": "New message IDs in this scene.",
                                 },
                                 "memories": {
                                     "type": "array",
-                                    "description": (
-                                        "Memories extracted from this scene; "
-                                        "empty when nothing is worth keeping."
-                                    ),
+                                    "description": "Empty if nothing to retain.",
                                     "items": {
                                         "type": "object",
                                         "additionalProperties": False,
@@ -244,9 +189,8 @@ def _l1_extraction_tool(mode: str) -> dict[str, Any]:
     }
 
 
-L1_EXTRACTION_TOOL = _l1_extraction_tool("chat")
+L1_EXTRACTION_TOOL = _l1_extraction_tool()
 
-_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE | re.MULTILINE)
 _MEMORY_CONTEXT_RE = re.compile(
     r"<\s*memory-context\s*>.*?</\s*memory-context\s*>", re.IGNORECASE | re.DOTALL
 )
@@ -261,25 +205,6 @@ _DIAGNOSTIC_SCHEMA_FIELDS = {
     "source_message_ids",
     "metadata",
 }
-
-
-def _json_array_text(text: str) -> str:
-    """Extract the first JSON array while tolerating harmless model framing."""
-    stripped = _FENCE_RE.sub("", str(text or "")).strip()
-    decoder = json.JSONDecoder()
-    cursor = 0
-    while True:
-        start = stripped.find("[", cursor)
-        if start < 0:
-            return ""
-        try:
-            value, _ = decoder.raw_decode(stripped[start:])
-        except (json.JSONDecodeError, ValueError):
-            cursor = start + 1
-            continue
-        if isinstance(value, list):
-            return json.dumps(value, ensure_ascii=False)
-        cursor = start + 1
 
 
 class SemanticExtractionResponseError(ValueError):
@@ -341,152 +266,12 @@ def _validation_diagnostic(exc: Exception) -> str:
     return "schema:" + ",".join(parts) + suffix
 
 
-def _parse_extraction_batch(text: str) -> ExtractionBatch:
-    """Parse one JSON object while tolerating harmless model framing text."""
-    stripped = _FENCE_RE.sub("", text).strip()
-    try:
-        return ExtractionBatch.model_validate_json(stripped)
-    except Exception as direct_exc:
-        decoder = json.JSONDecoder()
-        candidates: list[dict[str, Any]] = []
-        cursor = 0
-        while True:
-            start = stripped.find("{", cursor)
-            if start < 0:
-                break
-            try:
-                value, end = decoder.raw_decode(stripped[start:])
-            except (json.JSONDecodeError, ValueError):
-                cursor = start + 1
-                continue
-            if isinstance(value, dict) and "memories" in value:
-                candidates.append(value)
-            # Treat braces inside a decoded value as part of that document,
-            # not as additional top-level JSON candidates.
-            cursor = start + max(end, 1)
-
-        if len(candidates) > 1:
-            raise SemanticExtractionResponseError("multiple_json_objects")
-        if not candidates:
-            raise SemanticExtractionResponseError(
-                _validation_diagnostic(direct_exc)
-            ) from direct_exc
-        try:
-            return ExtractionBatch.model_validate(candidates[0])
-        except Exception as exc:
-            raise SemanticExtractionResponseError(
-                _validation_diagnostic(exc)
-            ) from exc
-
-
-def _parse_scene_extraction(text: str | list[Any]) -> list[AtomCandidate]:
-    """Parse a scene-segmented L1 response into Atom candidates.
-
-    Under forced tool calling the caller already holds a decoded ``scenes``
-    list, so pass it straight through to the normalizer.  The text path
-    remains for adapters and legacy responses that still return free-form
-    content, where the tolerant scanning below is doing real work.
-    """
-    if isinstance(text, list):
-        return _normalize_scenes(text)
-    # Parse the first complete top-level JSON document.  Looking for the first
-    # ``[`` anywhere in the payload is unsafe: in an object response that is
-    # commonly the nested ``source_message_ids``/``message_ids`` array, which
-    # then gets treated as a list of scenes and silently produces zero
-    # candidates.  Compatible models also vary between a scene array, a
-    # single scene object, and the legacy flat ``{"memories": [...]}`` object.
-    stripped = _FENCE_RE.sub("", str(text or "")).strip()
-    decoder = json.JSONDecoder()
-    parsed: Any = None
-    parse_error: Exception | None = None
-    # Scan every possible document start, not just the first ``{``/``[``.
-    # Framing text may contain examples such as ``[... ]`` before the real
-    # response, and nested arrays (for example source IDs) are not documents
-    # we can use.  Prefer semantic top-level objects/scene arrays below.
-    decoded: list[Any] = []
-    cursor = 0
-    while cursor < len(stripped):
-        object_start = stripped.find("{", cursor)
-        array_start = stripped.find("[", cursor)
-        starts = [index for index in (object_start, array_start) if index >= 0]
-        if not starts:
-            break
-        start = min(starts)
-        try:
-            value, end = decoder.raw_decode(stripped[start:])
-        except (json.JSONDecodeError, ValueError) as exc:
-            parse_error = exc
-            cursor = start + 1
-            continue
-        decoded.append(value)
-        cursor = start + max(end, 1)
-
-    # A flat object is authoritative when present. This avoids interpreting
-    # its nested ``source_message_ids`` array as a scene list.
-    for value in decoded:
-        if isinstance(value, dict) and "memories" in value and "scene_name" not in value and "message_ids" not in value:
-            parsed = value
-            break
-    if parsed is None:
-        for value in decoded:
-            if isinstance(value, list) and any(
-                isinstance(item, dict)
-                and ("memories" in item or "content" in item or "scene_name" in item)
-                for item in value
-            ):
-                parsed = value
-                break
-    if parsed is None:
-        for value in decoded:
-            if isinstance(value, dict):
-                parsed = value
-                break
-    if parsed is None:
-        for value in decoded:
-            if isinstance(value, list):
-                parsed = value
-                break
-    if parsed is None:
-        # Compatibility with the tolerant flat-object parser, which can find
-        # a valid object after arbitrary explanatory framing text.
-        try:
-            return _parse_extraction_batch(text).memories
-        except SemanticExtractionResponseError:
-            if parse_error is not None:
-                raise SemanticExtractionResponseError("json_document_invalid") from parse_error
-            raise
-
-    if isinstance(parsed, dict):
-        # Legacy flat object: {"memories": [{...}]}.
-        if "memories" in parsed and "scene_name" not in parsed and "message_ids" not in parsed:
-            try:
-                return _parse_extraction_batch(
-                    json.dumps(parsed, ensure_ascii=False)
-                ).memories
-            except SemanticExtractionResponseError:
-                # Continue through the scene normalizer so a permissive
-                # response still gets individual valid records retained.
-                parsed = [parsed]
-        elif isinstance(parsed.get("scenes"), list):
-            parsed = parsed["scenes"]
-        elif "content" not in parsed and "scene_name" not in parsed:
-            # Preserve the strict failure behaviour for unrelated JSON
-            # objects instead of silently treating them as an empty scene.
-            return _parse_extraction_batch(text).memories
-        else:
-            # A single scene object is a common model deviation from the
-            # requested array contract.
-            parsed = [parsed]
-
-    if not isinstance(parsed, list):
-        raise SemanticExtractionResponseError("json_array_invalid")
-    return _normalize_scenes(parsed)
-
-
-def _normalize_scenes(parsed: Sequence[Any]) -> list[AtomCandidate]:
-    """Turn decoded scene objects into strictly validated candidates."""
+def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
+    """Normalize decoded tool results and isolate malformed memories."""
+    if not isinstance(scenes, list):
+        raise SemanticExtractionResponseError("tool_arguments_invalid")
     candidates: list[AtomCandidate] = []
-    for scene in parsed:
+    for scene in scenes:
         if not isinstance(scene, dict):
             continue
 
@@ -537,14 +322,17 @@ def _normalize_scenes(parsed: Sequence[Any]) -> list[AtomCandidate]:
             except (TypeError, ValueError):
                 priority = 50
             try:
+                start, end = normalize_event_span(raw.get("event_start"), raw.get("event_end"))
                 candidates.append(AtomCandidate(
                     content=str(raw.get("content")).strip(),
-                    type=str(raw.get("type") or "episodic").strip().lower(),
+                    type=str(raw.get("type") or "fact").strip().lower(),
                     priority=priority,
                     scene_name=scene_name,
                     source_message_ids=sorted(set(source_ids)),
                     metadata=metadata,
+                    event_start=start, event_end=end,
                     valid_from=raw.get("valid_from"), valid_until=raw.get("valid_until"),
+                    profile_group=raw.get("profile_group") if raw.get("profile_group") in PROFILE_GROUPS else "",
                     is_ephemeral=raw.get("is_ephemeral", False),
                     keywords=raw.get("keywords") or [],
                     entities=raw.get("entities") or [],
@@ -562,7 +350,6 @@ class SemanticExtractor(Protocol):
         user_key: str = "",
         scope_key: str = "personal",
         session_id: str = "",
-        mode: str = "chat",
     ) -> ExtractionBatch: ...
 
     def should_extract(
@@ -709,7 +496,7 @@ def _candidate_quality_key(candidate: AtomCandidate) -> tuple[float, ...]:
     """Sort candidates by the normative priority and newest L0 evidence."""
     latest_message_id = max(candidate.source_message_ids or [0])
     return (
-        -float(candidate.priority),
+        -float(101 if candidate.priority == -1 else candidate.priority),
         -float(latest_message_id),
     )
 
@@ -720,9 +507,8 @@ def _deduplicate_and_select_candidates(
     """Deduplicate overlapping chunks, then select a stable bounded result.
 
     Chunk overlap commonly causes the same memory to be emitted more than
-    once. Identity deliberately ignores metadata and timestamps: an identical
-    normalized memory statement of the same type should consume
-    only one slot even when those auxiliary fields vary between chunk calls.
+    once, sometimes with different types. Keep distinct event and validity
+    windows separate. Only validated candidates can win a duplicate group.
     The strongest occurrence represents each duplicate group.  Stable input
     order is the final tie-breaker, making retries reproducible.
     """
@@ -732,18 +518,27 @@ def _deduplicate_and_select_candidates(
     # key -> (best candidate, first occurrence).  Dict insertion order also
     # remains deterministic, but the explicit index documents the tie-break.
     deduplicated: dict[
-        tuple[str, str], tuple[AtomCandidate, int]
+        tuple[str | None, ...], tuple[AtomCandidate, int]
     ] = {}
     for position, candidate in enumerate(candidates):
-        key = (candidate.type, _normalized_candidate_content(candidate.content))
+        try:
+            validate_classification(candidate.type, candidate.priority, candidate.metadata)
+        except ValueError:
+            continue
+        key = (_normalized_candidate_content(candidate.content), candidate.scene_name,
+               candidate.event_start, candidate.event_end, candidate.valid_from, candidate.valid_until)
         existing = deduplicated.get(key)
         if existing is None:
             deduplicated[key] = (candidate, position)
             continue
+        group = candidate.profile_group or existing[0].profile_group
         if _candidate_quality_key(candidate) < _candidate_quality_key(existing[0]):
             # Preserve the group's first occurrence as the stable final
             # tie-break even when a later chunk supplies the better version.
             deduplicated[key] = (candidate, existing[1])
+        best, index = deduplicated[key]
+        if group and not best.profile_group:
+            deduplicated[key] = (best.model_copy(update={"profile_group": group}), index)
 
     ranked = sorted(
         deduplicated.values(),
@@ -782,21 +577,21 @@ def _anchored_turns(messages):
 
 
 def _batch_user_anchored_messages(messages, *, max_user_turns=10, max_input_chars=24000,
-                                  mode="chat", previous_scene=lambda: "无"):
+                                  previous_scene=lambda: "无"):
     """Recompute the budget after each response changes the previous scene."""
     turns = deque(_anchored_turns(messages))
     while turns:
-        batch = _next_request(turns, max_input_chars, mode, previous_scene(), max_user_turns)
+        batch = _next_request(turns, max_input_chars, previous_scene(), max_user_turns)
         yield batch, bool(turns)
 
 
-def _next_request(turns, budget, mode, previous, max_user_turns):
+def _next_request(turns, budget, previous, max_user_turns):
     """Consume whole turns, counting the exact rendered system and user text."""
     from kylinmemory.atom.prompts import (
         _render_message, format_extraction_prompt, get_extract_memories_system_prompt,
     )
 
-    remaining = budget - len(get_extract_memories_system_prompt(mode))
+    remaining = budget - len(get_extract_memories_system_prompt())
     remaining -= len(format_extraction_prompt([], [], previous))
     batch = []
     for _ in range(min(max(1, max_user_turns), len(turns))):
@@ -859,6 +654,10 @@ class _BatchProgress:
     def save(self, index: int, accepted: list[AtomCandidate]) -> None:
         try:
             result = ExtractionBatch(memories=accepted).model_dump(mode="json")
+            for memory in result["memories"]:
+                for field in ("metadata", "keywords"):
+                    if not memory.get(field):
+                        memory.pop(field, None)
             payload = {"signature": _digest((self.signature, result)), "result": result}
             atomic_write_text(self.directory / f"{index}.json", json.dumps(payload, ensure_ascii=False))
         except (OSError, TypeError, ValueError):
@@ -883,7 +682,7 @@ class OpenAICompatibleAtomExtractor:
 
     # Bump when the model-facing JSON contract changes. This version is part
     # of durable-job idempotency, so settled sessions can be reprocessed.
-    version = "l1-v5-tools"
+    version = "l1-v12-optional-keywords"
 
     def __init__(
         self,
@@ -966,7 +765,7 @@ class OpenAICompatibleAtomExtractor:
             return value if isinstance(value, dict) else None
         return runtime if isinstance(runtime, dict) else None
 
-    def _progress(self, messages, prepared, user_key, scope_key, session_id, mode):
+    def _progress(self, messages, prepared, user_key, scope_key, session_id):
         if self.checkpoint_dir is None or not session_id:
             return None
         # Store only validated candidates and digests, never the full prompt
@@ -975,7 +774,7 @@ class OpenAICompatibleAtomExtractor:
         route = tuple(runtime.get(k) for k in ("provider", "model", "base_url", "api_mode"))
         first = next(m for m in messages if isinstance(m, dict))
         identity = tuple(first.get(k) for k in ("team_id", "user_id", "agent_id", "task_id"))
-        job = (self.version, mode, self.max_input_chars, self.max_memories, self.model,
+        job = (self.version, self.max_input_chars, self.max_memories, self.model,
                self.provider, self.base_url, self.api_mode, self.extra_body, route, prepared)
         try:
             return _BatchProgress(self.checkpoint_dir, (scope_key, user_key, session_id, identity), job)
@@ -990,7 +789,6 @@ class OpenAICompatibleAtomExtractor:
         user_key: str = "",
         scope_key: str = "personal",
         session_id: str = "",
-        mode: str = "chat",
         previous_scene_name: str = "",
     ) -> ExtractionBatch:
         prepared = preprocess_messages(messages, max_chars=self.max_input_chars)
@@ -1002,17 +800,17 @@ class OpenAICompatibleAtomExtractor:
         batches = 0
         progress = None
         for batch, more in _batch_user_anchored_messages(
-            prepared, max_input_chars=self.max_input_chars, mode=mode, previous_scene=lambda: previous
+            prepared, max_input_chars=self.max_input_chars, previous_scene=lambda: previous
         ):
             if more and batches == 0:
-                progress = self._progress(messages, prepared, user_key, scope_key, session_id, mode)
+                progress = self._progress(messages, prepared, user_key, scope_key, session_id)
             found = progress.read(batches, batch, previous) if progress and more else None
             cached = found is not None
             if not cached:
                 found = request_with_retry(
                     "L1",
                     lambda: self._request(batch, background_messages=[], previous_scene_name=previous,
-                                          mode=mode, session_id=session_id),
+                                          session_id=session_id),
                     self.max_attempts, self.retry_base_delay_seconds,
                 )
             valid = {m["message_id"] for m in batch}
@@ -1048,7 +846,6 @@ class OpenAICompatibleAtomExtractor:
         *,
         background_messages: Sequence[dict[str, Any]] = (),
         previous_scene_name: str = "无",
-        mode: str = "chat",
         session_id: str = "",
     ) -> list[AtomCandidate]:
         from kylinmemory.atom.prompts import (
@@ -1061,12 +858,11 @@ class OpenAICompatibleAtomExtractor:
         )
         from kylinmemory.llm.client import call_llm, extract_tool_call_arguments
 
-        mode = "code" if str(mode).lower() == "code" else "chat"
-        instructions = get_extract_memories_system_prompt(mode)
+        instructions = get_extract_memories_system_prompt()
         user_prompt = format_extraction_prompt(
             new_messages, background_messages, previous_scene_name
         )
-        extraction_tool = _l1_extraction_tool(mode)
+        extraction_tool = _l1_extraction_tool()
         tool_choice = {
             "type": "function",
             "function": {"name": L1_EXTRACTION_TOOL_NAME},
@@ -1084,7 +880,6 @@ class OpenAICompatibleAtomExtractor:
             messages=request_messages,
             tools=[extraction_tool],
             tool_choice=tool_choice,
-            mode=mode,
         )
         response = call_llm(
             task="atom_memory",
@@ -1109,17 +904,11 @@ class OpenAICompatibleAtomExtractor:
             api_mode=self.api_mode,
             session_id=session_id,
             response=response,
-            mode=mode,
         )
         tool_args = extract_tool_call_arguments(response, L1_EXTRACTION_TOOL_NAME)
         if tool_args is None:
             raise SemanticExtractionResponseError("tool_call_missing_or_invalid")
         scenes = tool_args.get("scenes")
-        if not isinstance(scenes, list):
-            raise SemanticExtractionResponseError("tool_arguments_invalid")
-        # The provider already decoded the function arguments, so hand the
-        # scene list straight to the strict candidate validation instead of
-        # re-serializing it only to parse it back.
         try:
             return _parse_scene_extraction(scenes)
         except SemanticExtractionResponseError:

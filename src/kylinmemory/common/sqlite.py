@@ -21,7 +21,7 @@ DEFAULT_BUSY_TIMEOUT_MS = 5000
 def apply_wal_with_fallback(
     conn: sqlite3.Connection,
     *,
-    db_label: str = "state.db",
+    db_label: str = "memory.db",
 ) -> str:
     """Set ``journal_mode=WAL`` on ``conn``, falling back to DELETE on failure.
 

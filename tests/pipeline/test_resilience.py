@@ -24,7 +24,7 @@ def candidate(scene="astronomy"):
 
 
 @pytest.mark.parametrize("durable", [False, True])
-def test_failed_extraction_replays_evidence_through_profile(tmp_path, durable):
+def test_failed_extraction_replays_evidence_through_profile(tmp_path, durable, session_db_with_source):
     def read(key, *, after_recorded_at_ms, limit):
         return [message()] if after_recorded_at_ms < 10 else []
 
@@ -38,14 +38,14 @@ def test_failed_extraction_replays_evidence_through_profile(tmp_path, durable):
         return [candidate()]
 
     extractor._request = request
-    manager = MemoryPipelineManager(tmp_path, config={"max_attempts": 0, "enable_dedup": False,
+    manager = MemoryPipelineManager(tmp_path, l0_db=session_db_with_source('s', content=message()['content']), config={"max_attempts": 0, "enable_dedup": False,
         "scenario": {"l2_delay_after_l1_seconds": 3600, "l2_max_interval_seconds": 0}},
         l0_reader=read if durable else None,
         consolidator=lambda *a, **kw: {"action": "create", "scene_name": "astronomy",
                                        "body": "Telescope project", "summary": "astronomy"})
     provider = AtomMemoryProvider(manager, extractor, user_key="user")
     try:
-        manager.notify_conversation("s", [message()], user_id="user", schedule=False)
+        manager.notify_conversation("s", [message()], user_id="user", team_id="team", agent_id="agent", schedule=False)
         assert not manager.flush_conversation("s")["success"]
         saved = json.loads(manager._scheduler_file("s").read_text())["state"]
         assert saved["last_l1_cursor"] == 0 and saved["buffer"] == [message()]
@@ -56,10 +56,10 @@ def test_failed_extraction_replays_evidence_through_profile(tmp_path, durable):
         assert calls == [[1], [1], [1]]
         assert manager._scheduler_state["s"]["last_l1_cursor"] == (10 if durable else 0)
         assert manager.run_l2("s")["success"]
-        batch = manager.prepare_profile_sources(user_id="user")
-        assert set(batch["input_refs"]) == {"l1:" + result["written"][0], "l2:astronomy.md"}
+        batch = manager.prepare_profile_sources(user_id="user", team_id="team", agent_id="agent")
+        assert set(batch["input_refs"]) == {"l1:" + result["written"][0]}
         manager.acknowledge_profile_sources(batch)
-        assert not manager.prepare_profile_sources(user_id="user")["input_refs"]
+        assert not manager.prepare_profile_sources(user_id="user", team_id="team", agent_id="agent")["input_refs"]
     finally:
         provider.shutdown()
 
@@ -199,10 +199,10 @@ def test_provenance_reuses_json_and_detects_external_revisions(tmp_path, monkeyp
         assert not parsed
         other = path.with_name("zzz.json")
         other.write_text(json.dumps({**payload, "input_refs": ["other"]}))
-        assert lookup("scope")[("a.md", digest)] == {"other"} and len(parsed) == 1
+        assert lookup("scope")[("a.md", digest)] == set() and len(parsed) == 1
         stat = other.stat()
-        other.write_text(json.dumps({**payload, "input_refs": ["third"]}))
+        other.write_text(json.dumps({**payload, "input_refs": ["first"]}))
         os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        assert lookup("scope")[("a.md", digest)] == {"third"} and len(parsed) == 2
+        assert lookup("scope")[("a.md", digest)] == {"first"} and len(parsed) == 2
         other.unlink()
         assert lookup("scope")[("a.md", digest)] == {"first"} and len(parsed) == 2
