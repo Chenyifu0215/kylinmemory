@@ -9,6 +9,7 @@ the pipeline.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextvars import copy_context
@@ -16,7 +17,6 @@ from threading import RLock
 from pathlib import Path
 from typing import Any, Mapping
 
-from kylinmemory.common.scope import normalize_scope
 from kylinmemory.conversation.recorder import L0Recorder
 from kylinmemory.pipeline.manager import MemoryPipelineManager
 from kylinmemory.memory.provider import MemoryProvider
@@ -55,7 +55,7 @@ def _identity(agent: Any, home: Path) -> str:
         raise RuntimeError("Atom memory identity unavailable") from exc
 
 
-def _candidate_to_atom(candidate: Any, *, session_id: str, mode: str) -> dict[str, Any] | None:
+def _candidate_to_atom(candidate: Any) -> dict[str, Any] | None:
     """Return the extractor's normative Atom fields for pipeline validation."""
     content = str(getattr(candidate, "content", "") or "").strip()
     if not content:
@@ -68,7 +68,6 @@ def _candidate_to_atom(candidate: Any, *, session_id: str, mode: str) -> dict[st
     metadata = getattr(candidate, "metadata", {}) or {}
     if not isinstance(metadata, Mapping):
         return None
-    timestamps = getattr(candidate, "timestamps", []) or []
     source_ids: list[int] = []
     for value in getattr(candidate, "source_message_ids", ()) or ():
         try:
@@ -83,14 +82,24 @@ def _candidate_to_atom(candidate: Any, *, session_id: str, mode: str) -> dict[st
         "priority": priority,
         "scene_name": str(getattr(candidate, "scene_name", "") or "general"),
         "source_message_ids": sorted(set(source_ids)),
-        "metadata": dict(metadata),
-        "timestamps": [str(value) for value in timestamps if isinstance(value, str)],
+        "profile_group": getattr(candidate, "profile_group", ""),
+        **({"metadata": dict(metadata)} if metadata else {}),
+        "event_start": getattr(candidate, "event_start", None),
+        "event_end": getattr(candidate, "event_end", None),
         "valid_from": getattr(candidate, "valid_from", None),
         "valid_until": getattr(candidate, "valid_until", None),
         "is_ephemeral": getattr(candidate, "is_ephemeral", False),
         "keywords": getattr(candidate, "keywords", []),
         "entities": getattr(candidate, "entities", []),
     }
+
+
+_URGENT_PROFILE = re.compile(
+    r"(?:忘记|忘掉|删除|清除)(?:关于|有关)?我|别再记|不要(?:再)?(?:记住|记录|保存|透露|提及|推断)|"
+    r"纠正一下|更正一下|我的.{0,12}(?:改为|改成|不是|有误)|"
+    r"\b(?:forget|delete|remove|correct|change) (?:my|that I)|do(?:n't| not) (?:store|remember|mention|infer)\b",
+    re.I,
+)
 
 
 class AtomMemoryProvider(MemoryProvider):
@@ -116,7 +125,6 @@ class AtomMemoryProvider(MemoryProvider):
         self._team_id = "default"
         self._agent_id = "default"
         self._task_id = ""
-        self._scope_key = ""
         self.max_context_chars = max(200, int(max_context_chars))
         self._agent_context = "primary"
         self._prefetch_lock = RLock()
@@ -127,24 +135,27 @@ class AtomMemoryProvider(MemoryProvider):
         self._committed: set[str] = set()
         self._boundary_snapshot: tuple[str, list[dict[str, Any]]] | None = None
         self._l0_capture_ok: dict[str, bool] = {}
+        self._profile_drain = None
+        self._profile_turns = 0
+        self._profile_urgent = False
+        self._captured_turns = {}
 
-    def _scheduler_key(self, session_id: str) -> str:
-        """Return the scoped per-session pipeline key."""
-        scope = self._scope_key or "default"
-        return f"{scope}|session:{str(session_id or 'default')}"
+    def _scheduler_key(self, session_id: str) -> int | str:
+        db = getattr(self._l0_recorder, "database", None)
+        if db is None:
+            return session_id or "default"
+        return db.session_ref(session_id or "default", (self._team_id, self.user_key, self._agent_id, self._task_id))
 
     def _extract_batch(
         self,
         batch: list[dict[str, Any]],
         *,
-        mode: str = "chat",
         session_id: str = "",
     ) -> dict[str, Any]:
         try:
             result = self._extractor.extract(
                 batch,
                 session_id=session_id,
-                mode=mode,
                 previous_scene_name=str(
                     "" if session_id else getattr(self._extractor, "previous_scene_name", "") or ""
                 ),
@@ -155,12 +166,12 @@ class AtomMemoryProvider(MemoryProvider):
             # Preserve the original minimal extractor protocol for third-party
             # adapters which do not support scene continuity yet.
             result = self._extractor.extract(
-                batch, session_id=session_id, mode=mode
+                batch, session_id=session_id
             )
         memories = [
             item
             for item in (
-                _candidate_to_atom(candidate, session_id=session_id, mode=mode)
+                _candidate_to_atom(candidate)
                 for candidate in result.memories
             )
             if item
@@ -186,7 +197,6 @@ class AtomMemoryProvider(MemoryProvider):
         self._team_id = str(kwargs.get("agent_workspace") or kwargs.get("team_id") or "default")
         self._agent_id = str(kwargs.get("agent_identity") or kwargs.get("agent_id") or "default")
         self._task_id = str(kwargs.get("task_id") or "")
-        self._scope_key = normalize_scope(self._team_id, self._agent_id, self.user_key)
         # Re-arm durable threshold/idle/L2 work after a process restart.  The
         # scheduler checkpoint contains only JSON-safe message buffers and is
         # independent from the provider's in-memory lifecycle.
@@ -214,7 +224,7 @@ class AtomMemoryProvider(MemoryProvider):
         if not sid or self._l0_recorder is None:
             return
         self._l0_capture_ok[sid] = False
-        self._l0_recorder.capture(
+        captured = self._l0_recorder.capture(
             self._scheduler_key(sid),
             messages,
             session_id=sid,
@@ -222,9 +232,11 @@ class AtomMemoryProvider(MemoryProvider):
             user_id=self.user_key,
             agent_id=self._agent_id,
             task_id=self._task_id,
-            prompt_mode=self._pipeline.prompt_mode,
         )
         self._l0_capture_ok[sid] = True
+        if self._profile_drain:
+            users = [m["content"] for m in captured.messages if m["role"] == "user"]
+            self._captured_turns[sid] = (len(users), any(_URGENT_PROFILE.search(text) for text in users))
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         # _flush_messages_to_session_memory_db has already captured the durable
@@ -250,16 +262,26 @@ class AtomMemoryProvider(MemoryProvider):
                 # Compatibility path for callers which construct the provider
                 # directly without the built-in L0 recorder.
                 messages = self._l0_messages(sid, [])
+            if self._profile_drain:
+                turns, urgent = self._captured_turns.pop(sid, (1, False))
+                self._profile_turns += turns
+                self._profile_urgent |= urgent or bool(_URGENT_PROFILE.search(user_content or ""))
+            ref = self._scheduler_key(sid)
             self._pipeline.notify_conversation(
-                self._scheduler_key(sid),
+                ref,
                 messages,
+                schedule=not self._profile_urgent,
                 session_id=sid,
                 task_id=self._task_id,
                 team_id=self._team_id,
                 user_id=self.user_key,
                 agent_id=self._agent_id,
-                mode=self._pipeline.prompt_mode,
             )
+            if self._profile_drain:
+                if self._profile_urgent:
+                    self._pipeline.flush_session(ref, run_l2=False)
+                elif self._profile_turns >= self._profile_interval:
+                    self._drain_if_due()
         except Exception:
             logger.debug("memory pipeline turn notification failed", exc_info=True)
 
@@ -353,7 +375,7 @@ class AtomMemoryProvider(MemoryProvider):
                 if self._prefetch_closed or key != self._prefetch_request(query, session_id, multi_hop=multi_hop)[0]:
                     return ""
             config = self._pipeline.retrieval
-            rendered = pack_context(hits, l0_hits=evidence, scenes=scenes,
+            rendered = pack_context(hits, query=query, l0_hits=evidence, scenes=scenes,
                                     max_context_chars=config.get("max_context_chars", self.max_context_chars),
                                     max_context_tokens=config.get("max_context_tokens"))
             try:
@@ -384,7 +406,7 @@ class AtomMemoryProvider(MemoryProvider):
         try:
             self.capture_l0_messages(durable, session_id=sid)
             context = dict(session_id=sid, task_id=self._task_id, team_id=self._team_id,
-                           user_id=self.user_key, agent_id=self._agent_id, mode=self._pipeline.prompt_mode)
+                           user_id=self.user_key, agent_id=self._agent_id)
             key = self._scheduler_key(sid)
             self._pipeline.notify_conversation(key, [] if self._l0_recorder else durable,
                                                schedule=False, **context)
@@ -441,8 +463,8 @@ class AtomMemoryProvider(MemoryProvider):
                 atoms = store.search(query[:2000], **scope, allow_learning=False, types=types, limit=args.get("limit", 5),
                                      as_of=args.get("as_of"), include_superseded=args.get("include_superseded") is True,
                                      multi_hop=args.get("multi_hop") is True)
-                fields = ("id", "content", "type", "scene_name", "timestamps", "valid_from", "valid_until", "superseded_by")
-                return response(atoms=[{name: getattr(atom, name) for name in fields} for atom in atoms])
+                fields = ("id", "content", "type", "scene_name", "valid_from", "valid_until", "superseded_by")
+                return response(atoms=[{**{name: getattr(atom, name) for name in fields}, **atom.event_fields()} for atom in atoms])
             if tool_name == "memory_read_scene":
                 filename = args.get("filename")
                 content = self._pipeline.read_scoped_scene(filename, **scope)
@@ -480,16 +502,18 @@ class AtomMemoryProvider(MemoryProvider):
             sid = self._session_id
             value = atom.as_dict()
             value.update(id=new_atom_id(), content=content, source_message_ids=[correction_id],
-                         createdAt=utc_iso(), valid_from=None, valid_until=None, ingested_at=None,
-                         superseded_by=None, is_ephemeral=False, version=atom.version + 1,
-                         sessionId=sid, sessionKey=self._scheduler_key(sid), timestamps=[])
-            corrected = Atom.from_mapping(value, mode=self._pipeline.prompt_mode, new_id=False)
+                         createdAt=utc_iso(), valid_from=None, valid_until=None,
+                         superseded_by=None, is_ephemeral=False,
+                         event_start=None, event_end=None)
+            corrected = Atom.from_mapping(value, new_id=False)
             evidence = self._l0_recorder.database.read_user_evidence(corrected)
             if not store.validate_source_ids([correction_id], messages=evidence, session_id=sid,
                                              team_id=atom.teamId, user_id=atom.userId,
                                              agent_id=atom.agentId, task_id=atom.taskId):
                 return response(error="correction_evidence_required")
-            store.upsert(corrected, replace_ids=[atom.id], reason=reason)
+            store.upsert(corrected, replace_ids=[atom.id], reason=reason,
+                         profile_group="persona" if atom.type == "persona" else "")
+            self._drain_if_due(force=True)
             self._invalidate_prefetch()
             return response(ok=True, atom_id=corrected.id, superseded=atom.id)
         except (OSError, TypeError, ValueError, AttributeError):
@@ -531,7 +555,6 @@ class AtomMemoryProvider(MemoryProvider):
         if not durable:
             self._committed.add(session_id)
             return {"status": "skipped", "written": []}
-        mode = str(self._pipeline.prompt_mode or "chat").lower()
 
         # Session boundaries repeat the same idempotent capture before L1.
         # This catches hosts which never emitted sync_turn and retries a prior
@@ -546,7 +569,6 @@ class AtomMemoryProvider(MemoryProvider):
                     user_id=self.user_key,
                     agent_id=self._agent_id,
                     task_id=self._task_id,
-                    prompt_mode=mode,
                 )
                 if captured.recorded_count:
                     self._pipeline.notify_conversation(
@@ -557,7 +579,6 @@ class AtomMemoryProvider(MemoryProvider):
                         team_id=self._team_id,
                         user_id=self.user_key,
                         agent_id=self._agent_id,
-                        mode=mode,
                     )
             except Exception:
                 logger.warning("L0 boundary capture failed; keeping SQLite cursor intact", exc_info=True)
@@ -583,7 +604,6 @@ class AtomMemoryProvider(MemoryProvider):
                 team_id=self._team_id,
                 user_id=self.user_key,
                 agent_id=self._agent_id,
-                mode=mode,
             )
             if scheduled.get("scheduler_seen"):
                 if scheduled.get("success") is False:
@@ -597,9 +617,9 @@ class AtomMemoryProvider(MemoryProvider):
             return {"status": "skipped", "written": []}
         try:
             result = self._pipeline.ingest(
-                durable, session_key=self._scheduler_key(session_id), session_id=session_id,
+                durable, session_id=session_id,
                 task_id=self._task_id, team_id=self._team_id, user_id=self.user_key,
-                agent_id=self._agent_id, mode=mode,
+                agent_id=self._agent_id,
             )
             if result.get("written"):
                 self._pipeline.consolidate(
@@ -639,15 +659,42 @@ class AtomMemoryProvider(MemoryProvider):
             except Exception:
                 logger.debug("memory pipeline scheduler recovery failed", exc_info=True)
 
+    def bind_profile_queue(self, callback, config, user_id):
+        if not self.writes_allowed or self.user_key != user_id:
+            return
+        self._profile_drain = callback
+        self._profile_size = max(1, int(config.get("batch_size", 5)))
+        self._profile_interval = max(1, int(config.get("max_pending_turns", 20)))
+        self._pipeline.profile_callback = self._drain_if_due
+        self._drain_if_due(force=True)
+
+    def _drain_if_due(self, *, force=False):
+        if not self._profile_drain or not self.writes_allowed:
+            return
+        rows = self._pipeline.atoms.pending_profile(team_id=self._team_id, user_id=self.user_key,
+                                                    agent_id=self._agent_id, task_id=self._task_id)
+        if not rows:
+            self._profile_urgent = False
+            return
+        urgent = self._profile_urgent or any(row["profile_group"] == "boundaries" or
+                                            _URGENT_PROFILE.search(row["content"]) for row in rows)
+        if force or urgent or len(rows) >= self._profile_size or self._profile_turns >= self._profile_interval:
+            self._profile_drain()
+
     def prepare_profile_sources(self) -> dict[str, Any]:
-        """Return incremental persisted L1/L2 inputs for the encrypted L3 profile."""
+        """Return queued L1 evidence for the encrypted profile."""
         if not self.writes_allowed:
             return {}
-        return self._pipeline.prepare_profile_sources(
+        batch = self._pipeline.prepare_profile_sources(
             team_id=self._team_id,
             agent_id=self._agent_id,
-            user_id=self.user_key,
+            user_id=self.user_key, task_id=self._task_id,
         )
+
+        batch["urgent"] = self._profile_urgent or any(
+            _URGENT_PROFILE.search(m["content"]) for m in batch["messages"]
+        )
+        return batch
 
     def acknowledge_profile_sources(
         self,
@@ -661,6 +708,9 @@ class AtomMemoryProvider(MemoryProvider):
         self._pipeline.acknowledge_profile_sources(
             batch, changed=changed, output_refs=output_refs
         )
+        if batch.get("messages"):
+            self._profile_turns = 0
+            self._profile_urgent = False
 
     def shutdown(self) -> None:
         with self._prefetch_lock:
@@ -684,7 +734,6 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         return None
     home = get_hermes_home()
     user_key = _identity(agent, home)
-    prompt_mode = str(cfg.get("prompt_mode", "chat") or "chat").lower()
     pipeline_cfg = dict(cfg)
     pipeline_cfg.setdefault("scenario", cfg.get("scenario") or {})
     runtime_getter = getattr(agent, "_current_main_runtime", None)
@@ -705,6 +754,7 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         return None
     memory_db = getattr(agent, "_get_l0_memory_db", lambda: None)()
     l0_recorder = L0Recorder(home, database=memory_db) if memory_db else L0Recorder(home)
+    l0_recorder.local_history = memory_db is not None and memory_db is getattr(agent, "_session_db", None)
     extractor = OpenAICompatibleAtomExtractor(
         provider=aux.get("provider") or None, model=aux.get("model") or None,
         base_url=aux.get("base_url") or None, api_mode=aux.get("api_mode") or None,
@@ -720,8 +770,7 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         precheck_enabled=bool(cfg.get("precheck_enabled", False)),
     )
     # L2 uses the same auxiliary route and the Scene Consolidation prompt from
-    # MemoryCore.  It is optional and fail-open; ScenarioStore remains the
-    # durable fallback when no model credentials are configured.
+    # MemoryCore. Without a consolidator, L2 work stays pending in L1.
     scenario_cfg = cfg.get("scenario") if isinstance(cfg.get("scenario"), Mapping) else {}
     if bool(scenario_cfg.get("enabled", True)) and bool(scenario_cfg.get("llm_enabled", True)):
         try:

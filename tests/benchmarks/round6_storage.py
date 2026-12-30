@@ -38,9 +38,10 @@ def validity():
     with TemporaryDirectory() as root, closing(AtomStore(root)) as store:
         db = store._conn
         with db:
+            db.execute("INSERT INTO l1_scopes VALUES (1,'t','u','a','')")
             db.executemany("""INSERT INTO l1_records
-                (id,content,type,priority,version,created_time,updated_time,metadata_json)
-                VALUES (?,'content','episodic',75,1,'2025-01-01','2025-01-01','{}')""",
+                (id,content,type,priority,scope_id,created_time,updated_time)
+                VALUES (?,'content','fact',75,1,'2025-01-01','2025-01-01')""",
                            ((str(i),) for i in range(50000)))
         sql = """SELECT min(bound) FROM (
             SELECT min(coalesce(valid_from,created_time)) bound FROM l1_records WHERE coalesce(valid_from,created_time)>?
@@ -52,7 +53,7 @@ def graph():
     with TemporaryDirectory() as root, closing(AtomStore(root)) as store:
         elapsed = []
         for batch in range(4):
-            atoms = [Atom.from_mapping(dict(content=f'item {batch} {i}', type='episodic',
+            atoms = [Atom.from_mapping(dict(content=f'item {batch} {i}', type='fact',
                                             entities=['shared'], priority=75)) for i in range(500)]
             start = perf_counter()
             store.upsert_many(atoms)

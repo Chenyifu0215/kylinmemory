@@ -187,8 +187,8 @@ class SearchMixin:
                 s.model,
                 s.started_at AS session_started
             FROM messages_fts
-            JOIN messages m ON m.id = messages_fts.rowid
-            JOIN sessions s ON s.id = m.session_id
+            JOIN history_messages m ON m.id = messages_fts.rowid
+            JOIN history_sessions s ON s.id = m.session_id
             WHERE {where_sql}
             {order_by_sql}
             LIMIT ? OFFSET ?
@@ -256,8 +256,8 @@ class SearchMixin:
                         s.model,
                         s.started_at AS session_started
                     FROM messages_fts_trigram
-                    JOIN messages m ON m.id = messages_fts_trigram.rowid
-                    JOIN sessions s ON s.id = m.session_id
+                    JOIN history_messages m ON m.id = messages_fts_trigram.rowid
+                    JOIN history_sessions s ON s.id = m.session_id
                     WHERE {' AND '.join(tri_where)}
                     {order_by_sql}
                     LIMIT ? OFFSET ?
@@ -305,8 +305,8 @@ class SearchMixin:
                                   120) AS snippet,
                            m.content, m.timestamp, m.tool_name,
                            s.source, s.model, s.started_at AS session_started
-                    FROM messages m
-                    JOIN sessions s ON s.id = m.session_id
+                    FROM history_messages m
+                    JOIN history_sessions s ON s.id = m.session_id
                     WHERE {' AND '.join(like_where)}
                     ORDER BY m.timestamp DESC
                     LIMIT ? OFFSET ?
@@ -335,13 +335,13 @@ class SearchMixin:
                     ctx_cursor = self._conn.execute(
                         """WITH target AS (
                                SELECT session_id, timestamp, id
-                               FROM messages
+                               FROM history_messages
                                WHERE id = ?
                            )
                            SELECT role, content
                            FROM (
                                SELECT m.id, m.timestamp, m.role, m.content
-                               FROM messages m
+                               FROM history_messages m
                                JOIN target t ON t.session_id = m.session_id
                                WHERE (m.timestamp < t.timestamp)
                                   OR (m.timestamp = t.timestamp AND m.id < t.id)
@@ -350,13 +350,13 @@ class SearchMixin:
                            )
                            UNION ALL
                            SELECT role, content
-                           FROM messages
+                           FROM history_messages
                            WHERE id = ?
                            UNION ALL
                            SELECT role, content
                            FROM (
                                SELECT m.id, m.timestamp, m.role, m.content
-                               FROM messages m
+                               FROM history_messages m
                                JOIN target t ON t.session_id = m.session_id
                                WHERE (m.timestamp > t.timestamp)
                                   OR (m.timestamp = t.timestamp AND m.id > t.id)
@@ -409,10 +409,10 @@ class SearchMixin:
         """
         select_with_last_active = (
             "SELECT s.*, COALESCE(m.last_active, s.started_at) AS last_active "
-            "FROM sessions s "
+            "FROM history_sessions s "
             "LEFT JOIN ("
             "SELECT session_id, MAX(timestamp) AS last_active "
-            "FROM messages GROUP BY session_id"
+            "FROM history_messages GROUP BY session_id"
             ") m ON m.session_id = s.id "
         )
         with self._lock:

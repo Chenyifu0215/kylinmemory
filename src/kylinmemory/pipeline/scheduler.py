@@ -7,6 +7,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from kylinmemory.common.config import context_timer
+from kylinmemory.conversation.messages import memory_message
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,7 @@ class SchedulingMixin:
 
     def notify_conversation(
         self,
-        session_key: str,
+        session_ref: int | str,
         messages: Sequence[Mapping[str, Any]],
         *,
         session_id: str = "",
@@ -24,7 +25,6 @@ class SchedulingMixin:
         user_id: str = "",
         agent_id: str = "",
         task_id: str = "",
-        mode: str = "chat",
         schedule: bool = True,
     ) -> dict[str, Any]:
         """Record one completed conversation and apply MemoryCore triggers.
@@ -34,7 +34,7 @@ class SchedulingMixin:
         resettable idle timer flushes the pending messages.  A per-session lock
         prevents overlapping L1/L2 jobs.
         """
-        key = str(session_key or session_id or "default")
+        key = session_ref or session_id or "default"
         with self._scheduler_guard:
             if self._closing or self._closed:
                 return {"success": False, "reason": "pipeline_closed"}
@@ -47,7 +47,7 @@ class SchedulingMixin:
             for item in messages:
                 if not isinstance(item, Mapping):
                     continue
-                value = dict(item)
+                value = memory_message(item)
                 try:
                     msg_id = int(value.get("id", value.get("message_id")))
                 except (TypeError, ValueError):
@@ -74,7 +74,7 @@ class SchedulingMixin:
             state["context"] = {
                 "session_id": str(session_id or key), "team_id": str(team_id or ""),
                 "user_id": str(user_id or ""), "agent_id": str(agent_id or ""),
-                "task_id": str(task_id or ""), "mode": str(mode or self.prompt_mode),
+                "task_id": str(task_id or ""),
             }
             threshold = self._l1_trigger_threshold(state)
             self._persist_scheduler_state(key)
@@ -83,12 +83,12 @@ class SchedulingMixin:
             if state["conversation_count"] >= threshold:
                 self._schedule_idle_flush(
                     key, delay=0, session_id=session_id, team_id=team_id,
-                    user_id=user_id, agent_id=agent_id, task_id=task_id, mode=mode,
+                    user_id=user_id, agent_id=agent_id, task_id=task_id,
                 )
             elif self.l1_idle_seconds > 0:
                 self._schedule_idle_flush(
                     key, session_id=session_id, team_id=team_id, user_id=user_id,
-                    agent_id=agent_id, task_id=task_id, mode=mode,
+                    agent_id=agent_id, task_id=task_id,
                 )
             return {"success": True, "queued": True, "conversation_count": state["conversation_count"], "threshold": threshold}
 
@@ -129,7 +129,7 @@ class SchedulingMixin:
 
     def _reconcile_l0_scheduler_state(
         self,
-        key: str,
+        key: int | str,
         state: dict[str, Any],
     ) -> list[dict[str, Any]]:
         """Rebuild pending cadence and missing context from durable L0.
@@ -169,7 +169,6 @@ class SchedulingMixin:
                 "user_id": evidence.get("user_id") or "",
                 "agent_id": evidence.get("agent_id") or "",
                 "task_id": evidence.get("task_id") or "",
-                "mode": self.prompt_mode,
             }
             for field, value in defaults.items():
                 if context.get(field) in (None, ""):
@@ -264,16 +263,16 @@ class SchedulingMixin:
         return result
 
     @staticmethod
-    def _timer_key(layer: str, key: str) -> str:
+    def _timer_key(layer: str, key: int | str) -> str:
         return f"{layer}:{key}"
 
-    def _cancel_scheduler_timer(self, layer: str, key: str) -> None:
+    def _cancel_scheduler_timer(self, layer: str, key: int | str) -> None:
         with self._scheduler_guard:
             timer = self._scheduler_timers.pop(self._timer_key(layer, key), None)
             if timer is not None:
                 timer.cancel()
 
-    def _timer_call(self, layer: str, key: str, callback: Callable[[], Any], *,
+    def _timer_call(self, layer: str, key: int | str, callback: Callable[[], Any], *,
                     timer_ref: threading.Timer) -> None:
         with self._scheduler_guard:
             slot = self._timer_key(layer, key)
@@ -285,7 +284,7 @@ class SchedulingMixin:
         except Exception:
             logger.exception("Memory pipeline %s timer failed for %s", layer, key)
 
-    def _arm_timer(self, layer: str, key: str, seconds: float, callback: Callable[[], Any]) -> None:
+    def _arm_timer(self, layer: str, key: int | str, seconds: float, callback: Callable[[], Any]) -> None:
         """Caller holds the scheduler guard until the new slot is installed."""
         self._cancel_scheduler_timer(layer, key)
         timer = context_timer(seconds, lambda: self._timer_call(layer, key, callback, timer_ref=timer))
@@ -293,21 +292,21 @@ class SchedulingMixin:
         self._scheduler_timers[self._timer_key(layer, key)] = timer
         timer.start()
 
-    def _schedule_idle_flush(self, key: str, *, delay: float | None = None, **kwargs: Any) -> None:
+    def _schedule_idle_flush(self, key: int | str, *, delay: float | None = None, **kwargs: Any) -> None:
         with self._scheduler_guard:
             if self._closing or self._closed:
                 return
             seconds = self.l1_idle_seconds if delay is None else max(0.0, float(delay))
             self._arm_timer("l1", key, seconds, lambda: self.flush_conversation(key, **kwargs))
 
-    def flush_conversation(self, session_key: str, **kwargs: Any) -> dict[str, Any]:
-        with self._l1_job_lock, self._locks[f"scheduler:{session_key}"]:
+    def flush_conversation(self, session_ref: int | str, **kwargs: Any) -> dict[str, Any]:
+        with self._l1_job_lock, self._locks[f"scheduler:{session_ref}"]:
             if self._closed:
                 return {"success": False, "reason": "pipeline_closed", "written": []}
             # A threshold timer and an explicit session flush can arrive
             # together. Re-check only after entering both queue/session locks.
             with self._scheduler_guard:
-                state = self._scheduler_state.get(session_key)
+                state = self._scheduler_state.get(session_ref)
                 if not state:
                     return {"success": True, "skipped": True, "written": []}
                 snapshot = {**state, "buffer": list(state["buffer"])}
@@ -320,7 +319,7 @@ class SchedulingMixin:
                     queried = [
                         dict(item)
                         for item in self.l0_reader(
-                            session_key,
+                            session_ref,
                             after_recorded_at_ms=int(snapshot.get("last_l1_cursor") or 0),
                             limit=self.l1_batch_query,
                         )
@@ -354,7 +353,7 @@ class SchedulingMixin:
                 if not int(snapshot.get("conversation_count") or 0):
                     with self._scheduler_guard:
                         state["l1_backlog_pending"] = False
-                        self._persist_scheduler_state(session_key)
+                        self._persist_scheduler_state(session_ref)
                     return {"success": True, "skipped": True, "written": []}
             try:
                 extraction_batch = batch
@@ -380,15 +379,14 @@ class SchedulingMixin:
                 if durable_l0_mode:
                     result = self._ingest_l0_groups(
                         extraction_batch,
-                        session_key=session_key,
+                        session_ref=session_ref,
                         context=context,
                     )
                 else:
                     result = self.ingest(
-                        batch, session_key=session_key, session_id=str(context.get("session_id") or session_key),
+                        batch, session_id=str(context.get("session_id") or session_ref),
                         task_id=str(context.get("task_id") or ""), team_id=str(context.get("team_id") or ""),
                         user_id=str(context.get("user_id") or ""), agent_id=str(context.get("agent_id") or ""),
-                        mode=str(context.get("mode") or self.prompt_mode),
                     )
             except Exception as exc:
                 logger.warning("L1 pipeline run failed; retaining buffer for retry (%s)", type(exc).__name__)
@@ -398,8 +396,8 @@ class SchedulingMixin:
                     state["conversation_count"] = max(1, int(state.get("conversation_count") or 0))
                     state["l1_retry_count"] = int(state.get("l1_retry_count") or 0) + 1
                     if state["l1_retry_count"] <= self.l1_max_retries:
-                        self._schedule_idle_flush(session_key, delay=self.l1_retry_seconds, **context)
-                    self._persist_scheduler_state(session_key)
+                        self._schedule_idle_flush(session_ref, delay=self.l1_retry_seconds, **context)
+                    self._persist_scheduler_state(session_ref)
                     return result
                 if durable_l0_mode and batch:
                     state["last_l1_cursor"] = max(
@@ -424,17 +422,17 @@ class SchedulingMixin:
                     context = dict(state["context"])
                     if durable_l0_mode:
                         try:
-                            self._reconcile_l0_scheduler_state(session_key, state)
+                            self._reconcile_l0_scheduler_state(session_ref, state)
                         except Exception:
                             logger.warning("L0 refresh failed after concurrent notification", exc_info=True)
                 # MemoryCore advances L2 after every successful L1 run.  The L2
                 # reader itself decides whether there are any rows past its cursor.
-                self._schedule_l2_flush(session_key, source="delay-after-l1", **context)
-                self._persist_scheduler_state(session_key)
+                self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
+                self._persist_scheduler_state(session_ref)
                 if has_full_backlog:
-                    self._schedule_idle_flush(session_key, delay=0, **context)
+                    self._schedule_idle_flush(session_ref, delay=0, **context)
                 elif has_more:
-                    self._schedule_idle_flush(session_key, delay=self.l1_idle_seconds, **context)
+                    self._schedule_idle_flush(session_ref, delay=self.l1_idle_seconds, **context)
             return {
                 **result,
                 "processed_count": self._l1_user_count(batch),
@@ -447,7 +445,7 @@ class SchedulingMixin:
         self,
         batch: Sequence[Mapping[str, Any]],
         *,
-        session_key: str,
+        session_ref: int | str,
         context: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Run L1 per L0 isolation/session group, oldest group first."""
@@ -459,7 +457,7 @@ class SchedulingMixin:
                 str(item.get("team_id") or context.get("team_id") or ""),
                 str(item.get("user_id") or context.get("user_id") or ""),
                 str(item.get("agent_id") or context.get("agent_id") or ""),
-                str(item.get("session_id") or context.get("session_id") or session_key),
+                str(item.get("session_id") or context.get("session_id") or session_ref),
                 str(item.get("task_id") or context.get("task_id") or ""),
             )
             grouped.setdefault(key, []).append(dict(item))
@@ -474,24 +472,22 @@ class SchedulingMixin:
         for (team_id, user_id, agent_id, session_id, task_id), messages in ordered:
             result = self.ingest(
                 messages,
-                session_key=session_key,
                 session_id=session_id,
                 task_id=task_id,
                 team_id=team_id,
                 user_id=user_id,
                 agent_id=agent_id,
-                mode=str(context.get("mode") or self.prompt_mode),
             )
             if result.get("success") is False:
                 return result
             written.extend(str(value) for value in result.get("written", ()))
         return {"success": True, "written": written, "skipped": not bool(written)}
 
-    def _schedule_l2_flush(self, session_key: str, *, source: str, **kwargs: Any) -> None:
+    def _schedule_l2_flush(self, session_ref: int | str, *, source: str, **kwargs: Any) -> None:
         with self._scheduler_guard:
             if self._closing or self._closed or (self.l2_max_interval_seconds <= 0 and source == "max-interval"):
                 return
-            state = self._scheduler_state.setdefault(session_key, self._new_scheduler_state())
+            state = self._scheduler_state.setdefault(session_ref, self._new_scheduler_state())
             now = time.time()
             if source == "max-interval":
                 fire_at = now + self.l2_max_interval_seconds
@@ -502,25 +498,25 @@ class SchedulingMixin:
                 current_fire = float(state.get("l2_fire_at") or 0.0)
                 # L2 delay timers are downward-only: a new L1 event can advance a
                 # later schedule, but can never postpone an earlier one.
-                if self._timer_key("l2", session_key) in self._scheduler_timers and current_fire and current_fire <= fire_at:
+                if self._timer_key("l2", session_ref) in self._scheduler_timers and current_fire and current_fire <= fire_at:
                     return
             state["l2_fire_at"] = fire_at
             state["l2_source"] = source
             state["context"] = {**dict(state.get("context") or {}), **kwargs}
             context = dict(state["context"])
-            self._arm_timer("l2", session_key, max(0.0, fire_at - now),
-                            lambda: self.run_l2(session_key, source=source, **context))
+            self._arm_timer("l2", session_ref, max(0.0, fire_at - now),
+                            lambda: self.run_l2(session_ref, source=source, **context))
 
-    def run_l2(self, session_key: str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
+    def run_l2(self, session_ref: int | str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
         """Run one L2 job through the global MemoryCore-style serial queue."""
-        with self._l2_job_lock, self._locks[f"scheduler:{session_key}"]:
-            return self._run_l2(session_key, source=source, **kwargs)
+        with self._l2_job_lock, self._locks[f"scheduler:{session_ref}"]:
+            return self._run_l2(session_ref, source=source, **kwargs)
 
-    def _run_l2(self, session_key: str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
+    def _run_l2(self, session_ref: int | str, *, source: str = "delay-after-l1", **kwargs: Any) -> dict[str, Any]:
         if self._closed:
             return {"success": False, "reason": "pipeline_closed", "changed": []}
         with self._scheduler_guard:
-            state = self._scheduler_state.setdefault(session_key, self._new_scheduler_state())
+            state = self._scheduler_state.setdefault(session_ref, self._new_scheduler_state())
             context = {**state["context"], **{k: v for k, v in kwargs.items() if v not in (None, "")}}
             state["context"] = context
             now = time.time()
@@ -531,33 +527,37 @@ class SchedulingMixin:
             ):
                 state["l2_fire_at"] = 0.0
                 state["l2_source"] = ""
-                self._persist_scheduler_state(session_key)
+                self._persist_scheduler_state(session_ref)
                 return {"success": True, "skipped": True, "reason": "cold_session", "changed": []}
         result = self.consolidate(
             team_id=str(context.get("team_id") or ""), agent_id=str(context.get("agent_id") or ""),
-            user_id=str(context.get("user_id") or ""), session_id=str(context.get("session_id") or session_key),
+            user_id=str(context.get("user_id") or ""), session_id=str(context.get("session_id") or session_ref),
         )
         with self._scheduler_guard:
-            if result.get("success"):
+            if result.get("deferred"):
+                # Keep the checkpoint for a later session with a consolidator.
+                state["l2_pending"] = 1
+            elif result.get("success"):
                 state["l2_pending"] = 0
                 # A first empty poll must not rate-limit the first real L1 event.
                 if not (not state.get("last_l2") and result.get("skipped")):
                     state["last_l2"] = time.time()
             # Do not persist a fired timer when periodic polling is disabled.
-            if self._timer_key("l2", session_key) not in self._scheduler_timers:
+            if self._timer_key("l2", session_ref) not in self._scheduler_timers:
                 state["l2_fire_at"] = 0.0
                 state["l2_source"] = ""
-            # Failed consolidation leaves the durable cursor untouched.
-            self._schedule_l2_flush(session_key, source="max-interval", **state["context"])
-            self._persist_scheduler_state(session_key)
+            # No periodic polling while this runtime has no consolidator.
+            if not result.get("deferred"):
+                self._schedule_l2_flush(session_ref, source="max-interval", **state["context"])
+            self._persist_scheduler_state(session_ref)
         return result
 
-    def resume_scheduled_work(self, session_key: str) -> None:
+    def resume_scheduled_work(self, session_ref: int | str) -> None:
         """Re-arm durable pending L1/L2 work after provider initialization."""
-        with self._locks[f"scheduler:{session_key}"], self._scheduler_guard:
+        with self._locks[f"scheduler:{session_ref}"], self._scheduler_guard:
             if self._closing or self._closed:
                 return
-            key = str(session_key or "")
+            key = session_ref or ""
             if not key:
                 return
             if key not in self._scheduler_state:
@@ -639,22 +639,22 @@ class SchedulingMixin:
                     self._schedule_l2_flush(key, source="delay-after-l1", **context)
             self._persist_scheduler_state(key)
 
-    def flush_session(self, session_key: str, *, run_l2: bool = False, **kwargs: Any) -> dict[str, Any]:
+    def flush_session(self, session_ref: int | str, *, run_l2: bool = False, **kwargs: Any) -> dict[str, Any]:
         """Flush one session without disturbing other sessions."""
         with self._scheduler_guard:
-            state = self._scheduler_state.get(session_key)
+            state = self._scheduler_state.get(session_ref)
             if state is None:
                 # No turn has reached the scheduler for this key.  Legacy callers
                 # may still use the provider's explicit boundary extraction path.
                 return {"success": True, "skipped": True, "scheduler_seen": False, "written": []}
-            self._cancel_scheduler_timer("l1", session_key)
-        l1_result = self.flush_conversation(session_key, **kwargs)
+            self._cancel_scheduler_timer("l1", session_ref)
+        l1_result = self.flush_conversation(session_ref, **kwargs)
         if l1_result.get("success") is False:
             return {**l1_result, "scheduler_seen": True}
         with self._scheduler_guard:
             pending = state.get("l2_pending")
         if run_l2 and pending:
-            l2_result = self.run_l2(session_key, source="shutdown", **kwargs)
+            l2_result = self.run_l2(session_ref, source="shutdown", **kwargs)
             return {
                 **l1_result,
                 "success": l2_result.get("success") is not False,

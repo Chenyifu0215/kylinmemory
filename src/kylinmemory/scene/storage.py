@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import threading
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -30,12 +29,11 @@ def _scene_iso() -> str:
 class ScenarioStore:
     """Scope-isolated L2 Markdown scenes and navigation index."""
 
-    def __init__(self, root: str | Path | None = None, *, scope: str = "global", max_scenes: int = 15, prompt_mode: str = "chat", candidate_fulltext_k: int = 3, embedding=None):
+    def __init__(self, root: str | Path | None = None, *, scope: str = "global", max_scenes: int = 15, candidate_fulltext_k: int = 3, embedding=None):
         self.root = Path(root or get_hermes_home())
         self.scope = scope
         self.candidate_fulltext_k = max(0, min(15, int(candidate_fulltext_k)))
         self.max_scenes = max(1, int(max_scenes))
-        self.prompt_mode = "code" if str(prompt_mode).lower() == "code" else "chat"
         base = self.root if scope == "global" else self.root / "profiles" / safe_scope(scope)
         self.base = base; self.scene_dir = base / "scene_blocks"; self.meta_dir = base / ".metadata"
         self.scene_dir.mkdir(parents=True, exist_ok=True); self.meta_dir.mkdir(parents=True, exist_ok=True)
@@ -52,9 +50,15 @@ class ScenarioStore:
 
     @staticmethod
     def _parse_meta_text(filename: str, text: str) -> SceneIndexEntry | None:
-        match = re.search(r"-----META-START-----\s*created:\s*(.*?)\s*updated:\s*(.*?)\s*summary:\s*(.*?)\s*heat:\s*(-?\d+)\s*(?:revision: [0-9a-f]+\s*)?-----META-END-----", text, re.S)
-        if not match: return None
-        return SceneIndexEntry(filename, match.group(3).strip(), int(match.group(4)), match.group(1).strip(), match.group(2).strip())
+        match = re.search(
+            r"-----META-START-----\s*(?:created:\s*.*?\s*)?"
+            r"updated:\s*(.*?)\s*summary:\s*(.*?)\s*heat:\s*(-?\d+)\s*"
+            r"(?:revision: [0-9a-f]+\s*)?-----META-END-----", text, re.S,
+        )
+        if not match:
+            return None
+        updated, summary, heat = match.groups()
+        return SceneIndexEntry(filename, summary.strip(), int(heat), updated.strip())
 
     def _scan_scenes(self) -> list[SceneIndexEntry]:
         entries = []
@@ -76,7 +80,7 @@ class ScenarioStore:
             entries = self._scan_scenes()
             atomic_write_text(
                 self.index_path,
-                json.dumps([x.as_dict() for x in entries], ensure_ascii=False, indent=2),
+                json.dumps([x.as_dict() for x in entries], ensure_ascii=False, separators=(",", ":")),
             )
             return entries
 
@@ -89,7 +93,6 @@ class ScenarioStore:
                         str(x["filename"]),
                         str(x.get("summary", "")),
                         int(x.get("heat", 0)),
-                        str(x.get("created", "")),
                         str(x.get("updated", "")),
                     )
                     for x in data
@@ -248,22 +251,20 @@ class ScenarioStore:
         return min(entries, key=lambda entry: (int(entry.heat), entry.updated, entry.filename))
 
     @staticmethod
-    def _scene_document(*, created: str, updated: str, summary: str,
+    def _scene_document(*, updated: str, summary: str,
                         heat: int, body: str) -> str:
         clean_body = str(body or "").strip()
         if not clean_body or clean_body == "[DELETED]":
             raise ValueError("scene body is empty")
-        if "-----META-START-----" in clean_body:
+        if clean_body.startswith("-----META-START-----"):
             if "-----META-END-----" not in clean_body:
                 raise ValueError("invalid scene metadata")
             clean_body = clean_body.split("-----META-END-----", 1)[1].strip()
         return (
             "-----META-START-----\n"
-            f"created: {created}\n"
             f"updated: {updated}\n"
             f"summary: {sanitize_l0_text(summary)[:240]}\n"
             f"heat: {int(heat)}\n"
-            f"revision: {secrets.token_hex(16)}\n"
             "-----META-END-----\n\n"
             f"{clean_body}"
         )
@@ -323,7 +324,7 @@ class ScenarioStore:
                     warm[f"archive/{victim.filename}"] = victim
                 filename = normalize_scene_filename(scene_name, {*by_name, *(Path(name).name for name in warm)})
                 document = self._scene_document(
-                    created=now, updated=now, summary=clean_summary, heat=1,
+                    updated=now, summary=clean_summary, heat=1,
                     body=str(body or ""),
                 )
                 written = self.write(filename, document, rebuild=False)
@@ -341,7 +342,7 @@ class ScenarioStore:
                         self._archive(victim.filename, rebuild=False)
                         evicted.append(victim.filename)
                     name = Path(target).name
-                    document = self._scene_document(created=prior.created, updated=now,
+                    document = self._scene_document(updated=now,
                                                     summary=clean_summary, heat=prior.heat + 1,
                                                     body=str(body or ""))
                     written = self.write(name, document, rebuild=False)
@@ -360,7 +361,7 @@ class ScenarioStore:
                     (set(by_name) - {target}) | {Path(name).name for name in warm},
                 )
                 document = self._scene_document(
-                    created=prior.created, updated=now, summary=clean_summary,
+                    updated=now, summary=clean_summary,
                     heat=prior.heat + 1, body=str(body or ""),
                 )
                 if filename == target:
@@ -377,7 +378,7 @@ class ScenarioStore:
                 filename = normalize_scene_filename(scene_name, {*by_name, *(Path(name).name for name in warm)})
                 heat = sum(by_name[name].heat for name in targets) + 1
                 document = self._scene_document(
-                    created=now, updated=now, summary=clean_summary, heat=heat,
+                    updated=now, summary=clean_summary, heat=heat,
                     body=str(body or ""),
                 )
                 written = self.write(filename, document, rebuild=False)
@@ -412,9 +413,14 @@ class ScenarioStore:
 
     def consolidate(self, atoms: Sequence[Atom], *, scene_name: str, summary: str = "", body: str | None = None) -> dict[str, Any]:
         if not atoms: return {"skipped": True, "changed": [], "latestCursor": ""}
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("scene body is required")
         with self._lock:
             entries = self.index(); by_name = {x.filename: x for x in entries}
-            target = next((x.filename for x in entries if x.filename.rsplit(".", 1)[0].casefold() == scene_name.casefold()), None)
+            # Normalize spaces for repeated writes, but do not equate distinct
+            # names that lose punctuation during filename creation (C++ vs C#).
+            stem = re.sub(r"\s+", "-", scene_name.strip()).casefold()
+            target = next((x.filename for x in entries if Path(x.filename).stem.casefold() == stem), None)
             evicted: list[str] = []
             if target is None:
                 if len(entries) >= self.max_scenes:
@@ -425,52 +431,14 @@ class ScenarioStore:
                     evicted.append(victim.filename)
                     entries = self.index(); by_name = {x.filename: x for x in entries}
                 target = normalize_scene_filename(scene_name, {*by_name, *(Path(e.filename).name for e in self.archived())})
-            now = _scene_iso(); old = self.scene_dir / target
-            if body is None:
-                prior = old.read_text(encoding="utf-8") if old.exists() else ""
-                facts = "\n".join(f"- {a.content}" for a in atoms)
-                if prior:
-                    # Deterministic mode is used only when L2 intentionally has
-                    # no model consolidator.  It must still consume every new
-                    # Atom; retaining the old body verbatim would advance the
-                    # cursor while silently dropping the new evidence.
-                    prior_body = prior.split("-----META-END-----", 1)[-1].strip()
-                    existing_facts = {
-                        line.strip()[2:].strip()
-                        for line in prior_body.splitlines()
-                        if line.strip().startswith("- ")
-                    }
-                    additions = [
-                        f"- {a.content}" for a in atoms
-                        if a.content not in existing_facts
-                    ]
-                    body = prior_body
-                    if additions:
-                        heading = "## 演变轨迹" if self.prompt_mode != "code" else "## 关键事实依据"
-                        if heading in body:
-                            body = body.rstrip() + "\n" + "\n".join(additions)
-                        else:
-                            body = body.rstrip() + f"\n\n{heading}\n" + "\n".join(additions)
-                elif self.prompt_mode == "code":
-                    body = f"## 任务场景\n{sanitize_l0_text(scene_name)}\n\n## 适用条件\n{sanitize_l0_text(summary or scene_name)}\n\n## 核心 SOP\n{facts}\n\n## 判断逻辑\n基于已持久化 Atom 逐项核验，必要时回溯 L0 证据。\n\n## 关键事实依据\n{facts}"
-                else:
-                    narrative = "；".join(sanitize_l0_text(a.content) for a in atoms)
-                    body = (
-                        f"## 用户基础信息\n{sanitize_l0_text(summary or scene_name)}\n\n"
-                        f"## 用户核心特征\n{narrative[:100]}\n\n"
-                        f"## 用户偏好\n{narrative[:240]}\n\n"
-                        f"## 隐性信号\n基于已持久化 Atom，未作额外推断。\n\n"
-                        f"## 核心叙事\n{narrative[:400]}\n\n"
-                        f"## 演变轨迹\n{facts}\n\n"
-                        f"## 待确认/矛盾点\n无。"
-                    )
+            now = _scene_iso()
             prior_scenes = [target] if target in by_name else []
-            created = by_name[target].created if target in by_name else now
-            heat = (by_name[target].heat + 1) if target in by_name else 1
-            meta = f"-----META-START-----\ncreated: {created}\nupdated: {now}\nsummary: {sanitize_l0_text(summary or scene_name)[:240]}\nheat: {heat}\nrevision: {secrets.token_hex(16)}\n-----META-END-----\n\n"
-            # MemoryCore does not impose the historical 1500-character local
-            # truncation.  Preserve the complete scene document; prompt-time
-            # consumers already apply their own context budgets.
-            written = self.write(target, meta + body)
+            previous = by_name.get(target)
+            heat = previous.heat + 1 if previous else 1
+            document = self._scene_document(
+                updated=now, summary=summary or (previous.summary if previous else scene_name),
+                heat=heat, body=body,
+            )
+            written = self.write(target, document)
             return {"skipped": False, "changed": [*evicted, written],
                     "written_scene": written, "prior_scenes": prior_scenes, "latestCursor": max(x.updatedAt for x in atoms), "sceneIndex": [x.as_dict() for x in self.index()]}

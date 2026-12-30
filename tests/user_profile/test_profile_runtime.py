@@ -19,13 +19,9 @@ from kylinmemory.user_profile.runtime import (
 from kylinmemory.user_profile.extractors import (
     CONSOLIDATION_INSTRUCTIONS,
     PROFILE_EXTRACTION_TOOL_NAME,
-    PROFILE_PRECHECK_TOOL_NAME,
-    SCHEMA_REVIEW_INSTRUCTIONS,
     SYSTEM_INSTRUCTIONS,
     _chunk_messages,
-    _parse_precheck_arguments,
     _profile_extraction_chat_tool,
-    _profile_precheck_chat_tool,
 )
 
 
@@ -81,12 +77,6 @@ def _chat_tool_response(
 def _chat_profile_tool_response(arguments: dict, *, content: str | None = None):
     return _chat_tool_response(
         PROFILE_EXTRACTION_TOOL_NAME, arguments, content=content
-    )
-
-
-def _chat_precheck_tool_response(has_profile_update: bool):
-    return _chat_tool_response(
-        PROFILE_PRECHECK_TOOL_NAME, {"has_profile_update": has_profile_update}
     )
 
 
@@ -216,7 +206,7 @@ def test_failed_layered_checkpoint_is_not_marked_committed():
         agent, [{"role": "user", "content": "raw transcript"}]
     )
 
-    assert outcome == {"status": "success", "attempts": 1}
+    assert outcome == {"status": "failed", "reason": "queue_ack_failed", "attempts": 1}
     assert agent._user_profile_committed_sessions == {}
 
 
@@ -268,52 +258,6 @@ def test_runtime_observe_skips_cleanly_without_extractor():
     service.observe.assert_not_called()
 
 
-def test_runtime_observe_skips_structured_extraction_when_precheck_says_no():
-    extractor = SimpleNamespace(
-        model="profile-test-model", should_extract=MagicMock(return_value=False)
-    )
-    service = MagicMock(extractor=extractor)
-    current_profile = UserProfile(user_id="user")
-    service.get_or_create.return_value = current_profile
-    runtime = RuntimeUserProfile(service, "user")
-
-    assert runtime.observe([{"role": "user", "content": "谢谢"}]) is True
-
-    assert extractor.should_extract.call_args.args[2] is current_profile
-    service.observe.assert_not_called()
-
-
-def test_runtime_observe_extracts_when_precheck_is_unknown_or_fails():
-    result = SimpleNamespace(applied=[], deleted=[], conflicts=[], rejected=[])
-    for precheck in (MagicMock(return_value=None), MagicMock(side_effect=RuntimeError("down"))):
-        extractor = SimpleNamespace(model="profile-test-model", should_extract=precheck)
-        service = MagicMock(extractor=extractor)
-        service.observe.return_value = result
-        runtime = RuntimeUserProfile(service, "user")
-
-        assert runtime.observe([{"role": "user", "content": "请帮我查一下天气"}]) is True
-        service.observe.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("arguments", "expected"),
-    [
-        ({"has_profile_update": True}, True),
-        ({"has_profile_update": False}, False),
-        # Providers may hand back the arguments still encoded.
-        ('{"has_profile_update": true}', True),
-        ("not json", None),
-        # A missing, non-boolean, or absent tool call is not a confident "no";
-        # the caller must fail open rather than silently drop the session.
-        ({"has_profile_update": "yes"}, None),
-        ({}, None),
-        (None, None),
-    ],
-)
-def test_parse_precheck_arguments_only_accepts_a_boolean(arguments, expected):
-    assert _parse_precheck_arguments(arguments) is expected
-
-
 def test_extraction_tool_schema_states_rules_the_host_enforces():
     """Rules that silently discard an update belong next to their field.
 
@@ -334,79 +278,9 @@ def test_extraction_tool_schema_states_rules_the_host_enforces():
     assert properties["evidence_quote"]["minLength"] == 1
 
 
-def test_precheck_tool_schema_is_a_single_required_boolean():
-    parameters = _profile_precheck_chat_tool()["function"]["parameters"]
-
-    assert parameters["required"] == ["has_profile_update"]
-    assert parameters["properties"]["has_profile_update"]["type"] == "boolean"
-    assert parameters["additionalProperties"] is False
-
-
-def test_extractor_precheck_uses_a_forced_tool_call():
-    create = MagicMock(return_value=_chat_precheck_tool_response(False))
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    extractor = OpenAICompatibleProfileExtractor(
-        model="profile-test-model", client=client, api_mode="chat_completions"
-    )
-    profile = UserProfile(
-        user_id="user",
-        entries={
-            "basic.preferred_name": ProfileEntry(
-                value="小王",
-                confidence=1.0,
-                source="explicit",
-                lifecycle="static",
-            )
-        },
-    )
-
-    assert extractor.should_extract(
-        "user", [InteractionMessage(role="user", content="我还是叫小王")], profile
-    ) is False
-
-    kwargs = create.call_args.kwargs
-    assert kwargs["tools"][0]["function"]["name"] == PROFILE_PRECHECK_TOOL_NAME
-    assert kwargs["tool_choice"] == {
-        "type": "function",
-        "function": {"name": PROFILE_PRECHECK_TOOL_NAME},
-    }
-    # The old contract capped output at a single token, which a tool call
-    # cannot fit in.
-    assert "max_tokens" not in kwargs
-    assert "max_completion_tokens" not in kwargs
-    payload = json.loads(kwargs["messages"][1]["content"])
-    assert payload["current_profile"]["basic.preferred_name"] == {
-        "value": "小王",
-        "source": "explicit",
-        "confidence": 1.0,
-    }
-
-
-def test_extractor_precheck_fails_open_without_a_tool_call():
-    """A model that answers in prose must not be read as "no update"."""
-
-    create = MagicMock(
-        return_value=SimpleNamespace(
-            choices=[
-                SimpleNamespace(message=SimpleNamespace(content="否", tool_calls=None))
-            ]
-        )
-    )
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    extractor = OpenAICompatibleProfileExtractor(
-        model="profile-test-model", client=client, api_mode="chat_completions"
-    )
-
-    assert extractor.should_extract(
-        "user",
-        [InteractionMessage(role="user", content="我还是叫小王")],
-        UserProfile(user_id="user"),
-    ) is None
-
-
 @pytest.mark.parametrize(
     "template",
-    [SYSTEM_INSTRUCTIONS, CONSOLIDATION_INSTRUCTIONS, SCHEMA_REVIEW_INSTRUCTIONS],
+    [SYSTEM_INSTRUCTIONS, CONSOLIDATION_INSTRUCTIONS],
 )
 def test_prompt_templates_render_with_only_the_schema_placeholder(template):
     """Any literal brace added later must be escaped, not read as a field."""
@@ -568,16 +442,15 @@ def test_layered_extractor_rejects_l2_only_evidence_quote():
     assert result.updates == []
     instructions = create.call_args.kwargs["messages"][0]["content"]
     assert "source=l1" in instructions
-    assert "source=l2" in instructions
+    assert "source=l2" not in instructions
     # L1 is the only evidence; L2 may inform judgement but cannot support a
     # field or a quote on its own.
     assert "唯一的事实来源" in instructions
-    assert "不得单独支撑任何字段" in instructions
     # The conversation-shaped contract must not leak into a layered batch.
     assert "本次输入：已持久化的分层记忆" in instructions
     assert "本次输入：原始会话" not in instructions
     payload = json.loads(create.call_args.kwargs["messages"][1]["content"])
-    assert [message["source"] for message in payload["messages"]] == ["l2", "l1"]
+    assert [message["source"] for message in payload["messages"]] == ["l1"]
 
 
 def test_conversation_input_gets_its_own_evidence_contract():

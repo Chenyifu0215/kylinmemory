@@ -61,7 +61,7 @@ def test_locked_counters_preserve_user_and_task_scope(tmp_path):
         db = memory.memory_db
         scope = dict(team_id=memory.team_id, agent_id=memory.agent_id, user_id=memory.provider.user_key)
         for i, (user, task) in enumerate([(scope["user_id"], ""), (scope["user_id"], "other"), ("other", "")]):
-            store.upsert(Atom(str(i), "Temporary status", "episodic", 70, teamId=scope["team_id"],
+            store.upsert(Atom(str(i), "Temporary status", "fact", 70, teamId=scope["team_id"],
                               agentId=scope["agent_id"], userId=user, taskId=task,
                               is_ephemeral=True, valid_until="2020-01-01T00:00:00Z"))
         expired = dict(**scope, task_id="", cutoff_iso="2021-01-01T00:00:00Z")
@@ -152,5 +152,5 @@ def test_disabled_diagnostics_skip_conversion_and_enabled_logs_redact(caplog):
 def test_l0_store_legacy_import_identity():
     from kylinmemory.conversation import evidence as l0_store, storage as state
     assert l0_store.MemoryDB is state.MemoryDB
-    assert l0_store.L0_MEMORY_SQL == state.L0_MEMORY_SQL
+    assert l0_store.DEFAULT_MEMORY_DB_PATH == state.DEFAULT_DB_PATH
     assert l0_store.DEFAULT_MEMORY_DB_PATH == state.DEFAULT_MEMORY_DB_PATH

@@ -14,7 +14,6 @@ class RetrievalChannel(Protocol):
 
 @dataclass(slots=True, frozen=True)
 class L0Hit:
-    record_id: str
     message_id: int
     session_id: str
     role: str

@@ -6,7 +6,7 @@ from kylinmemory.pipeline.manager import MemoryPipelineManager
 
 
 def _atom(content, **kwargs):
-    return replace(Atom.from_mapping({"type": "episodic", "content": content,
+    return replace(Atom.from_mapping({"type": "fact", "content": content,
                                       "priority": 70, "teamId": "team", "agentId": "agent",
                                       "userId": "user"}), **kwargs)
 

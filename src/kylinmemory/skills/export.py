@@ -8,23 +8,23 @@ from kylinmemory.common.timestamps import utc_iso
 
 
 def skill_version(atom, scene_content):
-    """Bind confirmations to both the method version and the scene revision."""
-    data = json.dumps([atom.id, atom.version, atom.content, scene_content], ensure_ascii=False)
+    """Bind confirmations to the method identity, its text and the scene content."""
+    data = json.dumps([atom.id, atom.content, scene_content], ensure_ascii=False)
     return sha256(data.encode('utf-8')).hexdigest()
 
 
 def candidate(database, filename, scene_content, atoms, atom_id):
     now = utc_iso()
     atom = next((item for item in atoms if item.id == atom_id), None)
-    if not atom or atom.type != 'work_method' or atom.superseded_by or not atom.active_at(now):
-        raise ValueError('An active work_method from this scene is required')
+    if not atom or atom.type != 'method' or atom.superseded_by or not atom.active_at(now):
+        raise ValueError('An active method from this scene is required')
     sources = database.read_user_evidence(atom)
     if not sources:
         raise ValueError('The work method has no verifiable user evidence')
     return atom, {
         'schema_version': 1, 'version': skill_version(atom, scene_content),
         'scene': filename, 'atom_id': atom.id, 'method': atom.content,
-        'source_session_id': atom.sessionId,
+        'source_session_id': sources[0]['session_id'],
         'source_message_ids': sorted({row['id'] for row in sources}),
     }
 

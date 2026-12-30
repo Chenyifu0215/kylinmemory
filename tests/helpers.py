@@ -27,15 +27,13 @@ class Model:
             ids = [int(x) for x in re.findall(r'^\[(\d+)\] \[', kwargs['messages'][-1]['content'], re.MULTILINE)]
             assert ids, kwargs['messages'][-1]['content']
             return response(name, {'scenes': [{'scene_name': '称呼', 'message_ids': ids,
-                'memories': [{'content': '用户希望被称呼为小王。', 'type': 'persona', 'priority': 80,
+                'memories': [{'content': '用户希望被称呼为小王。', 'type': 'persona', 'priority': 80, 'profile_group': 'basic',
                               'source_message_ids': [ids[0]], 'metadata': {}}]}]})
         if name == 'l1_conflict_decisions':
             return response(name, {'decisions': []})
         if name == 'l2_scene_transaction':
             return response(name, {'action': 'create', 'target_files': [], 'scene_name': '称呼',
-                'summary': '用户称呼', 'body': '## 称呼\n- 用户希望被称呼为小王。', 'delete_files': []})
-        if name == 'user_profile_precheck':
-            return response(name, {'has_profile_update': True})
+                'summary': '用户称呼', 'body': '## 称呼\n- 用户希望被称呼为小王。'})
         return response(name, {'updates': [{'path': 'basic.preferred_name', 'value': '小王',
             'action': 'upsert', 'confidence': 1.0, 'explicit': True, 'evidence_quote': '用户希望被称呼为小王。'}]})
 
@@ -45,7 +43,7 @@ def config():
         'memory': {'atom': {'embedding': {'mode': 'disabled'}, 'every_n_conversations': 2,
             'enable_warmup': False, 'l1_idle_timeout_seconds': 0,
             'scenario': {'l2_delay_after_l1_seconds': 9999, 'l2_max_interval_seconds': 0}}},
-        'user_profile': {'precheck_enabled': False, 'retry_base_delay_seconds': 0}}
+        'user_profile': {'retry_base_delay_seconds': 0}}
 
 
 def fake_host(monkeypatch, home, model):

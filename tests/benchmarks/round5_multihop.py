@@ -13,8 +13,8 @@ def measure():
         db.upsert_many([
             Atom.from_mapping(dict(
                 id=f'id{i}', content=f'marker{i // 5} topic{i} {i * 2654435761:012x}',
-                type='episodic', priority=72, entities=[f'group{i // 25}', f'link{i % 25}'],
-                teamId='t', agentId='a', userId='u', taskId='', sessionId='s',
+                type='fact', priority=72, entities=[f'group{i // 25}', f'link{i % 25}'],
+                teamId='t', agentId='a', userId='u', taskId='',
             )) for i in range(500)
         ])
         elapsed = []

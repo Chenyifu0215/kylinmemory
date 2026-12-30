@@ -18,7 +18,7 @@ SCOPE = dict(TENANT, exact_scope=True, session_id=None, limit=5)
 
 def open_db(stack, **options):
     root = Path(stack.enter_context(TemporaryDirectory()))
-    db = MemoryDB(root / 'l0_memory.db')
+    db = MemoryDB(root / 'memory.db')
     stack.callback(db.close)
     store = AtomStore(root, l0_db=db, **options)
     stack.callback(store.close)
@@ -105,11 +105,11 @@ def scale():
             for pos in range(500):
                 topic, tool = topics[pos%10], tools[(pos+batch)%10]
                 body = f'记忆片段 {batch*500+pos}：用户在{topic}场景下使用 {tool} 工具完成任务_{batch}_{pos}'
-                facts.append(parse(dict(id=f'scale_{batch}_{pos}', content=body, type='episodic',
+                facts.append(parse(dict(id=f'scale_{batch}_{pos}', content=body, type='fact',
                                         scene_name='场景_'+topic, priority=60+pos%40, entities=[topic, tool],
                                         keywords=[f'tag_{pos%20}', topics[(pos+3)%10]],
-                                        teamId='t1', userId='u1', agentId='a1', sessionId='s1',
-                                        timestamps=['2026-12-20T10:00:00Z'])))
+                                        teamId='t1', userId='u1', agentId='a1',
+                                        event_start='2026-12-20T10:00:00Z')))
             start = perf_counter()
             store.upsert_many(facts)
             fact_seconds += perf_counter()-start

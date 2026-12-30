@@ -3,142 +3,78 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from kylinmemory.atom.models import ALLOWED_METADATA, CHAT_TYPES, CODE_TYPES, Atom
-from kylinmemory.common.timestamps import utc_iso
+from kylinmemory.atom.models import ALLOWED_METADATA, ATOM_TYPES, Atom
+from kylinmemory.retrieval.tokenizer import query_terms
 
 logger = logging.getLogger(__name__)
 
-
-
-
 _L1_CONFLICT_TOOL_NAME = "l1_conflict_decisions"
-_CHAT_MERGED_TYPE_RULE = (
-    "Type the merged memory belongs to, judged from the merged content; it "
-    "need not match the new memory's original type. Required for "
-    "update/merge, omitted for store/skip."
-)
-_WORK_MERGED_TYPE_RULE = _CHAT_MERGED_TYPE_RULE
-_CHAT_MERGED_PRIORITY_RULE = (
-    "Priority of the merged memory. A merge usually justifies raising it. "
-    "Must not fall below the floor for merged_type: persona 50, episodic 60, "
-    "instruction 70; maximum 100. -1 is reserved for an absolute, "
-    "never-violable instruction. Required for update/merge."
-)
-_WORK_MERGED_PRIORITY_RULE = (
-    "Priority of the merged memory, 70-100. A merge usually justifies raising "
-    "it. Values below 70 are rejected. Required for update/merge."
+_MERGED_TYPE_RULE = "Reclassify by final content."
+_MERGED_PRIORITY_RULE = (
+    "Min: persona 50, fact 60, others 70. -1 only for absolute instructions. "
+    "Consider raising priority on merge."
 )
 
 
-def _l1_conflict_tool(mode: str) -> dict[str, Any]:
-    """Build the conflict schema with only the types valid for this mode."""
-    is_code = str(mode).lower() == "code"
-    merged_types = (
-        ["work_fact", "work_task", "work_method", "work_artifact"]
-        if is_code
-        else ["persona", "episodic", "instruction"]
-    )
+def _l1_conflict_tool() -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
             "name": _L1_CONFLICT_TOOL_NAME,
-            "description": (
-                "Submit exactly one decision for every new memory record. "
-                "Call once."
-            ),
+            "description": "Resolve new memories.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "decisions": {
                         "type": "array",
-                        "description": (
-                            "One entry per new memory record, no omissions "
-                            "and no duplicates."
-                        ),
+                        "description": "One per new record.",
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
                             "properties": {
                                 "record_id": {
-                                    "type": "string",
-                                    "description": (
-                                        "record_id of the new memory this "
-                                        "decision applies to."
-                                    ),
+                                    "type": "integer",
+                                    "description": "New record ID.",
                                 },
                                 "action": {
                                     "type": "string",
                                     "enum": ["store", "skip", "update", "merge"],
-                                    "description": (
-                                        "store: keep as new. skip: an existing "
-                                        "memory already covers it. update: "
-                                        "same fact, the new memory supersedes "
-                                        "the targets. merge: complementary "
-                                        "information combined into one record."
-                                    ),
+                                    "description": "Decision for this record.",
                                 },
                                 "target_ids": {
                                     "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": (
-                                        "Existing record_ids this decision "
-                                        "replaces, taken only from this "
-                                        "record's own candidate list. One or "
-                                        "more for update/merge; empty for "
-                                        "store/skip. An update/merge with no "
-                                        "valid target is downgraded to store."
-                                    ),
+                                    "items": {"type": "integer"},
+                                    "description": "Candidate IDs only. store: none. skip: zero or one. update/merge: all replaced IDs.",
                                 },
                                 "merged_content": {
                                     "type": "string",
-                                    "description": (
-                                        "Final text of the merged memory, in "
-                                        "the existing memories' language. "
-                                        "Required for update/merge, omitted "
-                                        "for store/skip."
-                                    ),
+                                    "description": "Complete replacement text.",
                                 },
                                 "merged_type": {
                                     "type": "string",
-                                    "enum": merged_types,
-                                    "description": (
-                                        _WORK_MERGED_TYPE_RULE
-                                        if is_code
-                                        else _CHAT_MERGED_TYPE_RULE
-                                    ),
+                                    "enum": sorted(ATOM_TYPES),
+                                    "description": _MERGED_TYPE_RULE,
                                 },
                                 "merged_priority": {
                                     "type": "integer",
                                     "minimum": -1,
                                     "maximum": 100,
-                                    "description": (
-                                        _WORK_MERGED_PRIORITY_RULE
-                                        if is_code
-                                        else _CHAT_MERGED_PRIORITY_RULE
-                                    ),
+                                    "description": _MERGED_PRIORITY_RULE,
                                 },
-                                "valid_from": {"type": "string", "description": "ISO 8601 with timezone, when effective."},
-                                "valid_until": {"type": "string", "description": "ISO 8601 with timezone, when temporary state expires."},
+                                "valid_from": {"type": "string", "description": "Effective, zoned ISO 8601."},
+                                "valid_until": {"type": "string", "description": "Expiry, zoned ISO 8601."},
                                 "is_ephemeral": {"type": "boolean"},
                                 "relations": {
                                     "type": "array", "maxItems": 20,
-                                    "description": "Optional links from the new Atom to its existing candidates, independent of replacement.",
+                                    "description": "Links to candidates independent of replacement.",
                                     "items": {"type": "object", "required": ["target_id", "relation"],
-                                              "properties": {"target_id": {"type": "string"},
+                                              "properties": {"target_id": {"type": "integer"},
                                                              "relation": {"type": "string", "enum": ["RELATES_TO", "CAUSES", "PART_OF"]}}},
-                                },
-                                "merged_timestamps": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": (
-                                        "Union of the new memory's and every "
-                                        "target's timestamps, deduplicated and "
-                                        "sorted ascending, preserving the full "
-                                        "timeline. Required for update/merge."
-                                    ),
                                 },
                             },
                             "required": ["record_id", "action", "target_ids"],
@@ -151,76 +87,98 @@ def _l1_conflict_tool(mode: str) -> dict[str, Any]:
     }
 
 
-_L1_CONFLICT_TOOL = _l1_conflict_tool("chat")
+_L1_CONFLICT_TOOL = _l1_conflict_tool()
+
+
+_CHANGE = re.compile(
+    r"更正|纠正|改|换|从|之前|原来|现在|不再|取消|取代|删除|忘记|变更|因为|导致|属于|"
+    r"\b(?:change|changed|instead|now|previously|replace|correct|forget|delete|because)\b", re.I
+)
+
+
+def _unrelated_scene_pair(new: Atom, old: Atom) -> bool:
+    """Only prune incidental scene neighbors, never lexical hits or ambiguous changes."""
+    if "persona" not in {new.type, old.type} or not {new.type, old.type} & {"artifact", "task"}:
+        return False
+    if not new.entities or not old.entities or _CHANGE.search(new.content) or _CHANGE.search(old.content):
+        return False
+
+    def terms(atom):
+        text = " ".join([atom.content, *atom.entities, *atom.keywords])
+        return set(query_terms(text, limit=4096)) | {e.casefold() for e in atom.entities}
+
+    return terms(new).isdisjoint(terms(old))
+
+
+def _same_memory(new: Atom, old: Atom) -> bool:
+    # Compare all semantic fields, including validity, scope, metadata and event time.
+    return replace(new, id=old.id, source_message_ids=old.source_message_ids,
+                   createdAt=old.createdAt, updatedAt=old.updatedAt) == old
+
+
+def _restore_ids(items, aliases):
+    """Reject invalid references before applying any replacement or graph edges."""
+    ids = {number: uid for uid, number in aliases.items()}
+
+    def resolve(number):
+        return ids.get(number) if type(number) is int else None
+
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        record = resolve(item.get("record_id"))
+        targets = item.get("target_ids")
+        if not record or not isinstance(targets, list):
+            continue
+        targets = [resolve(number) for number in targets]
+        if None in targets:
+            continue
+        decision = dict(item, record_id=record, target_ids=targets)
+        if isinstance(item.get("relations"), list):
+            decision["relations"] = [
+                dict(edge, target_id=target) for edge in item["relations"]
+                if isinstance(edge, Mapping) and (target := resolve(edge.get("target_id")))
+            ]
+        yield decision
 
 
 class ConflictResolutionMixin:
     """Resolve conflicts between incoming and persisted atoms."""
 
     @staticmethod
-    def _conflict_prompt(matches: Sequence[tuple[Atom, Sequence[Atom]]]) -> str:
-        """Build the MemoryCore batch conflict prompt in Python.
+    def _conflict_prompt(matches: Sequence[tuple[Atom, Sequence[Atom]]], aliases=None) -> str:
+        """Send each old memory once and bind each new record to its candidates."""
+        if aliases is None:
+            aliases = {}
+        for atom, _ in matches:
+            aliases.setdefault(atom.id, len(aliases) + 1)
 
-        The TypeScript implementation sends one unified candidate pool and a
-        list of candidate IDs for each new memory.  Keeping this shape stable
-        makes custom resolvers interchangeable with MemoryCore.
-        """
+        def fields(atom):
+            return {
+                "record_id": aliases[atom.id],
+                "content": atom.content,
+                "type": atom.type,
+                "priority": atom.priority,
+                "scene_name": atom.scene_name,
+                **atom.event_fields(),
+            }
+
         pool: dict[str, Atom] = {}
-        parts: list[str] = []
-        for index, (atom, candidates) in enumerate(matches):
-            ids: list[str] = []
+        records = []
+        for atom, candidates in matches:
             for candidate in candidates:
+                aliases.setdefault(candidate.id, len(aliases) + 1)
                 pool.setdefault(candidate.id, candidate)
-                ids.append(candidate.id)
-            payload = {
-                "record_id": atom.id,
-                "content": atom.content,
-                "type": atom.type,
-                "priority": atom.priority,
-                "scene_name": atom.scene_name,
-            }
-            parts.append(
-                f"### 第 {index + 1} 条新记忆 (record_id: {atom.id})\n"
-                f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
-                "【关联候选 ID】"
-                + (
-                    json.dumps(ids, ensure_ascii=False)
-                    if ids
-                    else "[]（无相似候选，直接 store）"
-                )
-            )
-        pool_payload = [
-            {
-                "record_id": atom.id,
-                "content": atom.content,
-                "type": atom.type,
-                "priority": atom.priority,
-                "scene_name": atom.scene_name,
-                "timestamps": atom.timestamps,
-            }
-            for atom in pool.values()
-        ]
-        if pool_payload:
-            pool_section = (
-                f"## 统一候选记忆池（共 {len(pool_payload)} 条已有记忆）\n\n"
-                f"{json.dumps(pool_payload, ensure_ascii=False, indent=2)}"
-            )
-        else:
-            pool_section = "## 统一候选记忆池\n\n（空，没有已有记忆，所有新记忆直接 store）"
-        return (
-            "**输出语言**：`merged_content` 使用与候选池中已有记忆相同的语言。\n\n"
-            f"{pool_section}\n\n"
-            f"{'═' * 50}\n\n"
-            f"## 待判断的新记忆（共 {len(matches)} 条）\n\n"
-            + "\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n".join(parts)
-            + "\n\n请逐条判断并调用 l1_conflict_decisions 工具提交决策。"
-            "当某条新记忆的候选列表为空时，该条直接输出 action=store。"
-        )
+            records.append({**fields(atom), "candidate_ids": [aliases[item.id] for item in candidates]})
+        return json.dumps({
+            "candidates": [{**fields(old), "updated_at": old.updatedAt} for old in pool.values()],
+            "new": records,
+        }, ensure_ascii=False, separators=(",", ":"))
 
-    def _conflict_candidates(self, atom: Atom) -> list[Atom]:
+    def _conflict_candidates(self, atom: Atom, *, session_id: str = "") -> list[Atom]:
         scope = dict(
             team_id=atom.teamId, user_id=atom.userId, agent_id=atom.agentId, task_id=atom.taskId,
-            session_id=None if self.cross_session_conflict_detection else atom.sessionId,
+            session_id=None if self.cross_session_conflict_detection else session_id,
         )
         candidates = self.atoms.search(
             atom.content, limit=self.conflict_recall_top_k, **scope,
@@ -228,17 +186,19 @@ class ConflictResolutionMixin:
         )
         scene = atom.scene_name.strip()
         if self.enable_dedup and self.conflict_scene_recent_k and scene and scene.casefold() not in {"general", "未知情境"}:
-            candidates = [*candidates, *self.atoms.list_recent_by_scene(
+            recent = self.atoms.list_recent_by_scene(
                 scene_name=scene, limit=self.conflict_scene_recent_k, **scope,
-            )]
+            )
+            if not callable(self.deduper):
+                recent = [old for old in recent if not _unrelated_scene_pair(atom, old)]
+            candidates = [*candidates, *recent]
 
         # Preserve lexical rank and recheck empty scope fields before sending to the model.
         unique = {}
         for item in candidates:
             if (item.id != atom.id
                     and (item.teamId, item.userId, item.agentId, item.taskId)
-                    == (atom.teamId, atom.userId, atom.agentId, atom.taskId)
-                    and (self.cross_session_conflict_detection or item.sessionId == atom.sessionId)):
+                    == (atom.teamId, atom.userId, atom.agentId, atom.taskId)):
                 unique.setdefault(item.id, item)
         return list(unique.values())
 
@@ -246,27 +206,33 @@ class ConflictResolutionMixin:
         self,
         matches: Sequence[tuple[Atom, Sequence[Atom]]],
         *,
-        mode: str,
         session_id: str = "",
     ) -> list[dict[str, Any]]:
-        """Run batch conflict detection, degrading to ``store all``.
+        """Keep local decisions even if the remaining model request fails."""
+        defaults = {atom.id: dict(record_id=atom.id, action="store", target_ids=[])
+                    for atom, _ in matches}
+        if not self.enable_dedup or not any(candidates for _, candidates in matches):
+            return list(defaults.values())
+        if not callable(self.deduper):
+            pending = []
+            for atom, candidates in matches:
+                if not candidates:
+                    continue
+                if len(candidates) == 1 and _same_memory(atom, candidates[0]):
+                    defaults[atom.id].update(action="skip", target_ids=[candidates[0].id])
+                else:
+                    pending.append((atom, candidates))
+            matches = pending
+        if matches:
+            for decision in self._request_conflicts(matches, session_id):
+                defaults[decision["record_id"]] = decision
+        return list(defaults.values())
 
-        ``deduper`` is intentionally injectable for deployments that already
-        own an LLM client.  The default path uses the same auxiliary route as
-        atom extraction; any transport, parsing, or validation failure is
-        non-fatal and stores every new memory, exactly as MemoryCore does.
-        """
-        memories = [atom for atom, _ in matches]
-        store_all = [{"record_id": atom.id, "action": "store", "target_ids": []} for atom in memories]
-        if (
-            not self.enable_dedup
-            or not matches
-            or not any(candidates for _, candidates in matches)
-        ):
-            return store_all
+    def _request_conflicts(self, matches, session_id):
+        aliases = {}
         try:
             if callable(self.deduper):
-                raw = self.deduper(matches, mode=mode)
+                raw = self.deduper(matches)
             else:
                 from kylinmemory.atom.prompts import (
                     get_conflict_detection_system_prompt,
@@ -288,11 +254,11 @@ class ConflictResolutionMixin:
                 conflict_messages = [
                     {
                         "role": "system",
-                        "content": get_conflict_detection_system_prompt(mode),
+                        "content": get_conflict_detection_system_prompt(),
                     },
-                    {"role": "user", "content": self._conflict_prompt(matches)},
+                    {"role": "user", "content": self._conflict_prompt(matches, aliases)},
                 ]
-                conflict_tools = [_l1_conflict_tool(mode)]
+                conflict_tools = [_l1_conflict_tool()]
                 conflict_tool_choice = {
                     "type": "function",
                     "function": {"name": _L1_CONFLICT_TOOL_NAME},
@@ -306,7 +272,6 @@ class ConflictResolutionMixin:
                     messages=conflict_messages,
                     tools=conflict_tools,
                     tool_choice=conflict_tool_choice,
-                    mode=mode,
                 )
                 response = call_llm(
                     task="atom_memory",
@@ -331,24 +296,18 @@ class ConflictResolutionMixin:
                     api_mode=aux.get("api_mode") or None,
                     session_id=session_id,
                     response=response,
-                    mode=mode,
                 )
                 tool_args = extract_tool_call_arguments(response, _L1_CONFLICT_TOOL_NAME)
                 if tool_args is None:
                     raise ValueError("L1 conflict model returned no valid tool call")
                 raw = tool_args
             if isinstance(raw, Mapping):
-                raw = raw.get("decisions") or raw.get("results") or []
-            if isinstance(raw, str):
-                text = raw.strip()
-                if text.startswith("```"):
-                    text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
-                start, end = text.find("["), text.rfind("]")
-                raw = json.loads(text[start:end + 1]) if start >= 0 and end > start else []
+                raw = raw.get("decisions", [])
             if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-                return store_all
+                return []
+            if aliases:
+                raw = _restore_ids(raw, aliases)
             allowed = {atom.id: {candidate.id for candidate in candidates} for atom, candidates in matches}
-            allowed_types = CODE_TYPES if str(mode).lower() == "code" else CHAT_TYPES
             valid_actions = {"store", "skip", "update", "merge"}
             decisions: list[dict[str, Any]] = []
             seen: set[str] = set()
@@ -361,36 +320,37 @@ class ConflictResolutionMixin:
                 action = str(item.get("action") or "store").lower()
                 if action not in valid_actions:
                     action = "store"
+                if aliases and any(x not in allowed[record_id] for x in item["target_ids"]):
+                    continue
                 targets = [str(x) for x in (item.get("target_ids") or []) if str(x) in allowed[record_id]]
                 if action in {"update", "merge"} and not targets:
                     action = "store"
                 decision = {"record_id": record_id, "action": action, "target_ids": targets}
                 if isinstance(item.get("relations"), list):
-                    decision["relations"] = item["relations"]
+                    decision["relations"] = [
+                        edge for edge in item["relations"] if isinstance(edge, Mapping)
+                        and isinstance(edge.get("target_id"), str) and edge["target_id"] in allowed[record_id]
+                    ]
                 content = item.get("merged_content")
                 if isinstance(content, str) and content.strip():
                     decision["merged_content"] = content.strip()
                 merged_type = str(item.get("merged_type") or "").strip().lower()
-                if merged_type in allowed_types:
+                if merged_type in ATOM_TYPES:
                     decision["merged_type"] = merged_type
                 priority = item.get("merged_priority")
                 if isinstance(priority, (int, float)) and not isinstance(priority, bool):
                     priority = int(priority)
                     if -1 <= priority <= 100:
                         decision["merged_priority"] = priority
-                timestamps = item.get("merged_timestamps")
-                if isinstance(timestamps, list) and all(isinstance(x, str) for x in timestamps):
-                    decision["merged_timestamps"] = timestamps
                 for field in ("valid_from", "valid_until", "is_ephemeral"):
                     if field in item:
                         decision[field] = item[field]
                 decisions.append(decision)
                 seen.add(record_id)
-            decisions.extend(item for item in store_all if item["record_id"] not in seen)
             return decisions
         except Exception:
-            logger.warning("L1 batch conflict detection failed; storing all", exc_info=True)
-            return store_all
+            logger.warning("L1 conflict detection failed for unresolved records", exc_info=True)
+            return []
 
     @staticmethod
     def _candidate_relations(raw: Any, candidates: Mapping[str, Atom]) -> list[tuple[str, str]]:
@@ -411,9 +371,9 @@ class ConflictResolutionMixin:
         self,
         matches: Sequence[tuple[Atom, Sequence[Atom]]],
         decisions: Sequence[Mapping[str, Any]],
-        *,
-        mode: str,
+        profile_groups=None,
     ) -> list[Atom]:
+        from kylinmemory.atom.extraction import PROFILE_GROUPS
         by_id = {atom.id: atom for atom, _ in matches}
         candidates_by_new = {
             atom.id: {candidate.id: candidate for candidate in candidates}
@@ -422,34 +382,45 @@ class ConflictResolutionMixin:
         written: list[Atom] = []
         for decision in decisions:
             atom = by_id.get(str(decision.get("record_id") or ""))
-            if atom is None or str(decision.get("action") or "store") == "skip":
+            if atom is None:
                 continue
+            group = (profile_groups or {}).get(atom.id)
+            group = group if group in PROFILE_GROUPS else ""
             action = str(decision.get("action") or "store")
             targets = [
                 str(x) for x in (decision.get("target_ids") or [])
                 if str(x) in candidates_by_new.get(atom.id, {})
             ]
+            # Distinct dated occurrences must not be merged into a fictitious span.
+            dated = {(item.event_start, item.event_end) for item in
+                     (candidates_by_new[atom.id][target] for target in targets) if item.event_start}
+            if atom.event_start:
+                dated.add((atom.event_start, atom.event_end))
+            if action in {"skip", "merge"} and len(dated) > 1:
+                action, targets = "store", []
+            if action == "skip":
+                if len(targets) == 1:
+                    prior = candidates_by_new[atom.id][targets[0]]
+                    # Replaying the original evidence is not a new confirmation.
+                    if set(atom.source_message_ids) - set(prior.source_message_ids):
+                        self.atoms.confirm(prior, profile_group=group)
+                continue
             final_value = atom.as_dict()
             for field in ("valid_from", "valid_until", "is_ephemeral"):
                 if field in decision:
                     final_value[field] = decision[field]
-            # MemoryCore anchors every newly persisted record at writer time;
-            # extractor-side timestamp suggestions are not copied verbatim.
-            final_value["timestamps"] = [utc_iso()]
             if action in {"update", "merge"} and targets:
+                if not atom.event_start and len(dated) == 1:
+                    final_value["event_start"], final_value["event_end"] = next(iter(dated))
                 existing = [self.atoms.get(target) for target in targets]
                 existing = [item for item in existing if item is not None]
-                # Keep the freshly generated record ID and evidence, and
-                # only carries forward the target version number.  createdAt
-                # is the time this replacement record itself was created.
+                # Keep the replacement's own ID and evidence, and combine keywords.
                 final_value["keywords"] = list(dict.fromkeys(
                     tag for item in [atom, *existing] for tag in item.keywords))
-                final_value["version"] = max((item.version for item in existing), default=0) + 1
                 final_value["content"] = decision.get("merged_content", atom.content)
                 merged_type = decision.get("merged_type", atom.type)
                 final_value["type"] = merged_type
                 final_value["priority"] = decision.get("merged_priority", atom.priority)
-                final_value["timestamps"] = decision.get("merged_timestamps") or [utc_iso()]
                 # The conflict tool intentionally has no metadata argument, so
                 # the new record's metadata carries over.  A cross-type merge
                 # (which the prompt encourages) would then fail the per-type
@@ -462,11 +433,6 @@ class ConflictResolutionMixin:
                         for key, value in (final_value.get("metadata") or {}).items()
                         if key in permitted
                     }
-                sessions = {item.sessionId for item in existing if item.sessionId and item.sessionId != atom.sessionId}
-                for item in existing:
-                    sessions.update(item.metadata.get("merged_session_ids") or ())
-                if sessions:
-                    final_value["metadata"] = {**final_value["metadata"], "merged_session_ids": sorted(sessions)}
             # Re-run the complete Atom protocol validation after applying an
             # LLM decision.  A malformed merged field must never delete the
             # candidate targets; fail this one record closed and continue the
@@ -474,12 +440,12 @@ class ConflictResolutionMixin:
             final_value.pop("createdAt", None)
             final_value.pop("updatedAt", None)
             try:
-                final_atom = Atom.from_mapping(final_value, mode=mode, new_id=False)
+                final_atom = Atom.from_mapping(final_value, new_id=False)
             except (TypeError, ValueError):
                 logger.warning("Rejected invalid L1 %s decision for %s", action, atom.id)
                 continue
             self.atoms.upsert(
-                final_atom,
+                final_atom, profile_group=group,
                 replace_ids=targets if action in {"update", "merge"} else (),
                 relations=self._candidate_relations(decision.get("relations"), candidates_by_new[atom.id]),
             )

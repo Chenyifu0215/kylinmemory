@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 import logging
 import re
 from threading import Lock
@@ -9,15 +10,11 @@ from threading import Lock
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph
 from .assist import expand_query_with_llm, is_low_confidence
-from .packer import deduplicate_atoms
+from .packer import RAW_CUE, deduplicate_atoms
 from .temporal import parse_temporal_cue, temporal_match_bonus
 from .tokenizer import build_fts_match, query_terms
 
 logger = logging.getLogger(__name__)
-# Bare years and software names are weak evidence of a raw-message lookup.
-_RAW_CUE = re.compile(
-    r"[/\\_#]|(?<![a-z])[a-z]+-[a-z0-9]+|(?<!\d)\d+[a-z]+|原话|报错|错误码|取件码|验证码|密码|日志"
-    r"|\b(?:logs?|verbatim|error code|tracking number)\b", re.I | re.ASCII)
 _PREF_INTENT = re.compile(
     r"\b(?:recommend(?:ations?)?|suggest(?:ions?)?|advice|tips?|suitable|preferences?)\b"
     r"|\bwhat do i (?:prefer|like)\b|推荐|建议|适合我|帮我选|挑什么|要注意|注意啥|喜欢什么|平时习惯|我的偏好",
@@ -27,17 +24,22 @@ _PREF_FRAME = frozenset(
     "advice tip tips suggest suggestion suggestions recommend recommendation recommendations "
     "useful interesting interest resources resource upcoming upcom soon lately".split()
 )
-_FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId",
-               session_id="sessionId")
+_FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId")
 
 
 def _filters(scope):
-    predicates, args = [], []
+    predicates, args, fields = [], [], []
     for key in _FIELDS:
         value = scope.get(key)
         if value or (scope.get('exact_scope') and value is not None):
-            predicates.append(f'r.{key}=?')
+            fields.append(f'{key}=?')
             args.append(value)
+    if fields:
+        op = "=" if len(fields) == len(_FIELDS) else "IN"
+        predicates.append(f"r.scope_id {op} (SELECT scope_id FROM l1_scopes WHERE " + " AND ".join(fields) + ")")
+    if 'session_atoms' in scope:
+        predicates.append("r.id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(list(scope['session_atoms'])))
     types = scope.get('types')
     if types:
         predicates.append('r.type IN (' + ','.join('?' for _ in types) + ')')
@@ -50,6 +52,8 @@ def _filters(scope):
 
 
 def _allowed(atom, scope):
+    if 'session_atoms' in scope and atom.id not in scope['session_atoms']:
+        return False
     for key, attr in _FIELDS.items():
         value = scope[key]
         if (value or (scope['exact_scope'] and value is not None)) and getattr(atom, attr) != value:
@@ -113,17 +117,17 @@ class RetrievalEngine:
         """Do not reintroduce forgotten or replaced facts through their source text."""
         if not hits or not scope['valid_at']:
             return hits
-        where, args = _filters({**scope, 'valid_at': None})
+        where, args = _filters({k: v for k, v in scope.items() if k not in ('valid_at', 'session_atoms')})
         marks = ','.join('?' for _ in hits)
         with self.store._lock:
             if self.store._closed:
                 return []
-            hidden = set(map(tuple, self.store._conn.execute(f"""
-                SELECT r.session_id,s.message_id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
+            hidden = {row[0] for row in self.store._conn.execute(f"""
+                SELECT s.message_id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
                 WHERE s.message_id IN ({marks}) AND {where}
                 AND julianday(r.valid_until)<=julianday(?)""",
-                (*[h.message_id for h in hits], *args, scope['valid_at']))))
-        return [h for h in hits if (h.session_id, h.message_id) not in hidden]
+                (*[h.message_id for h in hits], *args, scope['valid_at']))}
+        return [h for h in hits if h.message_id not in hidden]
 
     def hints(self, scope):
         where, args = _filters(scope)
@@ -163,16 +167,19 @@ class RetrievalEngine:
                size, local, multi_hop, at, include_superseded, threshold, raw, include_l0, l0_limit,
                now.date(), repr(cfg))
         cacheable = not (self.channels or use_assist) and len(query) <= 4096
+        session_filter = session_id is not None and (exact_scope or bool(session_id))
         if cacheable:
             tenant = (team_id, user_id, agent_id, task_id)
             bucket = tenant if exact_scope and None not in tenant else None
-            version = self.cache_version(bucket, include_l0=raw)
+            version = self.cache_version(bucket, include_l0=raw or session_filter)
             cached = self._cached(key, version, utc_iso(now))
             if cached is not None:
                 return _copy_hits(cached[0]), list(cached[1])
+        if session_filter:
+            scope['session_atoms'] = self.store.session_atom_ids(session_id)
         evidence = []
 
-        verbatim = bool(_RAW_CUE.search(query))
+        verbatim = bool(RAW_CUE.search(query))
         sampled = []
 
         def load_evidence():
@@ -214,13 +221,13 @@ class RetrievalEngine:
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
         if hits and sampled and not verbatim:
-            covered = {(atom.sessionId, mid) for atom, _ in hits for mid in atom.source_message_ids}
+            covered = {mid for atom, _ in hits for mid in atom.source_message_ids}
             if covered:
-                sampled.sort(key=lambda row: (row.session_id, row.message_id) in covered)
+                sampled.sort(key=lambda row: row.message_id in covered)
                 evidence = sampled[:l0_limit]
         if cacheable:
             with self.store._lock:
-                if self.store._closed or version != self.cache_version(bucket, include_l0=raw):
+                if self.store._closed or version != self.cache_version(bucket, include_l0=raw or session_filter):
                     return hits, evidence
                 expires = self._next_boundary(utc_iso(now))
                 with self._guard:
@@ -235,7 +242,7 @@ class RetrievalEngine:
         try:
             from kylinmemory.security.redact import redact_sensitive_text
 
-            if (len(query) > 512 or '@' in query or _RAW_CUE.search(query)
+            if (len(query) > 512 or '@' in query or RAW_CUE.search(query)
                     or redact_sensitive_text(query, force=True) != query):
                 return
             cues = [word for word in query_terms(query, stem=False)
@@ -312,27 +319,23 @@ class RetrievalEngine:
             saturated = len(fts) >= size and len(entities) >= size
             if entities and (multi or not saturated or not store.retrieval.get('adaptive_neighbor', True)):
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
-                marks = ','.join('?' for _ in seeds)
-                cutoff = scope['valid_at'] or utc_iso()
-                edges = f'''(SELECT neighbor, sum(weight) AS support FROM (
-                    SELECT dst_id AS neighbor, weight FROM l1_edges
-                     WHERE src_id IN ({marks}) AND created_time<=?
-                    UNION ALL
-                    SELECT src_id AS neighbor, weight FROM l1_edges
-                     WHERE dst_id IN ({marks}) AND created_time<=?
-                ) GROUP BY neighbor) edges'''
-                neighbors = fetch(edges, f'r.id=edges.neighbor AND r.id NOT IN ({marks})',
-                                  [*seeds, cutoff, *seeds, cutoff, *seeds], 'edges.support DESC,r.id')
+                support = {}
+                for _, rows in graph.neighbors(store._conn, seeds, scope['valid_at'] or utc_iso(),
+                                               filters=(where, args), terms=terms, cue=cue):
+                    for row, weight in rows:
+                        uid = row['id']
+                        if uid not in seeds:
+                            support[uid] = support.get(uid, 0) + weight
+                neighbors = sorted(support, key=lambda uid: (-support[uid], uid))[:pool]
                 yield 'neighbor', .06 if hub else .22, neighbors
         if cue.explicit_dates:
             # ISO timestamps sharing a date prefix form a contiguous text interval.
             # Keep windows separate: an event in February must not match Jan OR Mar.
             windows, params = [], []
             for prefix in cue.explicit_dates:
-                windows.append("""(r.timestamp_end>=? AND r.timestamp_start<?
-                    AND (r.timestamp_start=r.timestamp_end OR EXISTS (
-                        SELECT 1 FROM json_each(r.timestamps_json) WHERE value LIKE ?)))""")
-                params.extend((prefix, prefix + '\uffff', prefix + '%'))
+                windows.append("""(r.event_start<? AND (COALESCE(r.event_end,r.event_start)>=?
+                    OR ? LIKE r.event_end || '%'))""")
+                params.extend((prefix + '\uffff', prefix, prefix))
             sql = f"""SELECT r.id FROM l1_records r WHERE ({" OR ".join(windows)}) AND {where}
                       ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""
             rows = store._conn.execute(sql, (*params, *args, pool))
@@ -340,13 +343,16 @@ class RetrievalEngine:
 
     def _sources(self, evidence, scope, pool):
         where, args = _filters(scope)
-        keys = ' OR '.join('(s.message_id=? AND r.session_id=?)' for _ in evidence)
-        ids = [v for hit in evidence for v in (hit.message_id, hit.session_id)]
+        ids = self.store.l0_db.unique_source_ids(
+            {hit.message_id for hit in evidence}, **{key: scope[key] for key in _FIELDS})
+        if not ids:
+            return []
+        keys = 's.message_id IN (' + ','.join('?' for _ in ids) + ')'
         sql = f"""SELECT DISTINCT r.id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
                   WHERE ({keys}) AND {where} ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""
         return [row[0] for row in self.store._conn.execute(sql, (*ids, *args, pool))]
 
-    def _expand(self, atoms, scope, limit):
+    def _expand(self, atoms, scope, limit, terms, cue, now):
         store = self.store
         tenants = {(a.teamId, a.userId, a.agentId, a.taskId) for a in atoms}
 
@@ -354,8 +360,7 @@ class RetrievalEngine:
             identity = tuple(row[k] for k in ('team_id', 'user_id', 'agent_id', 'task_id'))
             if identity not in tenants or (scope['types'] and row['type'] not in scope['types']):
                 return None
-            session = scope['session_id']
-            if session is not None and (session or scope['exact_scope']) and row['session_id'] != session:
+            if 'session_atoms' in scope and row['id'] not in scope['session_atoms']:
                 return None
             if scope['valid_at']:
                 start = row['valid_from'] or row['created_time']
@@ -370,7 +375,7 @@ class RetrievalEngine:
         at = scope['valid_at'] or utc_iso()
         point = datetime.fromisoformat(at)
         result = graph.expand(store._conn, {a.id: a.id for a in atoms}, allowed, at,
-                              size=64, lightweight=True)
+                              size=64, filters=_filters(scope), terms=terms, cue=cue, now=now)
         winners = dict(result[:limit])
         loaded = {a.id: a for a in store.get_many(list(winners)) if _allowed(a, scope)
                   and (a.teamId, a.userId, a.agentId, a.taskId) in tenants}
@@ -402,7 +407,7 @@ class RetrievalEngine:
         if not local:
             for channel in self.channels:
                 try:
-                    pairs = [(a, score) for a, score in channel.search(query, limit=pool, scope=scope.copy())
+                    pairs = [(a, score) for a, score in channel.search(query, limit=pool, scope={k: v for k, v in scope.items() if k != 'session_atoms'})
                              if score >= threshold and _allowed(a, scope)][:pool]
                     vote(channel.name, channel.weight, [a.id for a, _ in pairs])
                     for a, score in pairs:
@@ -425,7 +430,7 @@ class RetrievalEngine:
                         loaded[atom.id] = atom
             candidates = {uid: loaded.get(uid) if uid in local_ids else external.get(uid)
                           for uid in selected}
-            return self._rerank(candidates, scores, cue, size, multi, scope, now)
+            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms)
 
         hits = finish()
         if deferred and len(hits) < size:
@@ -475,7 +480,7 @@ class RetrievalEngine:
                     hits.append(proposal)
                     return
 
-    def _rerank(self, candidates, scores, cue, size, multi, scope, now):
+    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms):
         ranked = []
         for uid, atom in candidates.items():
             if atom is None:
@@ -501,7 +506,7 @@ class RetrievalEngine:
         if multi and hits and size > 1:
             with self.store._lock:
                 if not self.store._closed:
-                    extra = self._expand([a for a, _ in hits], scope, 1)
+                    extra = self._expand([a for a, _ in hits], scope, 1, terms, cue, now)
                     if extra and (len(hits) < size or extra[0][1] >= .20):
                         atom, score = extra[0]
                         hits = hits[:size-1] + [(atom, dict(graph_score=score, final_score=score))]

@@ -31,7 +31,10 @@ def test_switch_commits_old_session_before_changing_id_and_survives_restart(tmp_
         assert memory.status()['l1'] == 1
         assert 'old' in memory.agent._user_profile_committed_sessions
         assert '小王' in memory.context('称呼')['system']
-        assert memory.recall('小王')[0]['sessionId'] == 'old'
+        result = memory.recall('小王')[0]
+        assert not {'sessionId', 'sessionKey'} & result.keys()
+        atoms = memory.provider._pipeline.atoms
+        assert atoms.l0_db.read_user_evidence(atoms.get(result['id']))[0]['session_id'] == 'old'
         assert memory.session_db.get_messages('new') == []
     with MemorySystem(tmp_path, config=config(), session_id='restart', client=model) as memory:
         assert memory.recall('小王')

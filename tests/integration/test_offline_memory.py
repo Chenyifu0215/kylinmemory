@@ -10,7 +10,7 @@ from kylinmemory.runtime import MemorySystem
 from tests.helpers import Model, config
 
 
-def test_code_trace_bounded_and_not_user_evidence(tmp_path):
+def test_tool_trace_bounded_and_not_user_evidence(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
     blob = 'aBc123+/' * 24
     secret = 'sk-' + 'example0123456789' * 2
@@ -22,17 +22,13 @@ def test_code_trace_bounded_and_not_user_evidence(tmp_path):
     ]
     scope = dict(team_id='team', user_id='user', agent_id='agent', task_id='task')
     try:
-        chat = recorder.capture('chat', messages, session_id='chat', **scope)
-        assert [row['role'] for row in chat.messages] == ['user', 'assistant']
-        assert 'pytest' not in chat.messages[1]['content']
-        code = recorder.capture('code', messages, session_id='code', prompt_mode='code', **scope)
+        code = recorder.capture('code', messages, session_id='code', **scope)
         assert [row['role'] for row in code.messages] == ['user', 'assistant', 'tool']
         assert 'pytest' in code.messages[1]['content']
         tool = code.messages[-1]['content']
         assert tool.startswith('tool=runner exit_code=0 Passed')
         assert len(tool) <= 500 and '\n' not in tool and blob not in tool and secret not in tool
-        atom = Atom.from_mapping(dict(content='Build check', type='episodic', priority=70, sessionKey='code',
-            sessionId='code', teamId='team', userId='user', agentId='agent', taskId='task',
+        atom = Atom.from_mapping(dict(content='Build check', type='fact', priority=70, teamId='team', userId='user', agentId='agent', taskId='task',
             source_message_ids=[1, 3]))
         assert [row['id'] for row in recorder.database.read_user_evidence(atom)] == [1]
     finally:
@@ -44,7 +40,7 @@ def test_sleep_report_counts_only_current_scope_and_preserves_history(tmp_path):
     settings['user_profile']['enabled'] = False
     with MemorySystem(tmp_path, config=settings, task_id='audit', client=Model()) as memory:
         store = memory.provider._pipeline.atoms
-        fields = dict(type='episodic', priority=70, is_ephemeral=True, valid_until='2020-01-01T00:00:00Z',
+        fields = dict(type='fact', priority=70, is_ephemeral=True, valid_until='2020-01-01T00:00:00Z',
                       teamId=memory.team_id, userId=memory.provider.user_key, agentId=memory.agent_id)
         expired = Atom.from_mapping(dict(fields, content='Temporary status', taskId='audit'))
         unrelated = Atom.from_mapping(dict(fields, content='Another status', taskId='other'))
@@ -62,18 +58,18 @@ def test_sleep_report_counts_only_current_scope_and_preserves_history(tmp_path):
         assert store.get(expired.id).valid_until == expired.valid_until
 
 
-def test_sleep_report_ignores_empty_pending_sections(tmp_path):
+def test_sleep_report_ignores_empty_pending_sections(tmp_path, link_source, l0_db):
     settings = config()
     settings['user_profile']['enabled'] = False
     with MemorySystem(tmp_path, config=settings, client=Model(), agent_context='report_only') as memory:
         pipeline = memory.provider._pipeline
         scope = dict(team_id=memory.team_id, agent_id=memory.agent_id, user_id=memory.provider.user_key)
+        pipeline.atoms.l0_db = l0_db
         for name, body in [('empty', '## 待确认/矛盾点\n- 无。\n## 其他\n内容'),
                            ('pending', '## 待确认问题\n- 确认部署日期'),
                            ('other', '## 待确认后续安排\n- 确认会议日期')]:
-            pipeline.atoms.upsert(Atom.from_mapping(dict(content=name, scene_name=name, type='episodic',
-                priority=70, teamId=scope['team_id'], agentId=scope['agent_id'], userId=scope['user_id'],
-                sessionId=name)))
+            pipeline.atoms.upsert(link_source(Atom.from_mapping(dict(content=name, scene_name=name, type='fact',
+                priority=70, teamId=scope['team_id'], agentId=scope['agent_id'], userId=scope['user_id'])), name))
             assert pipeline.consolidate(session_id=name, scene_name=name, body=body, **scope)['success']
         assert memory.sleep_consolidate()['pending_user_confirmation'] == 1
 

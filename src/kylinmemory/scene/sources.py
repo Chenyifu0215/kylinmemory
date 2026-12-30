@@ -3,12 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from kylinmemory.atom.models import Atom
-from kylinmemory.common.files import atomic_write_text
 from kylinmemory.common.scope import normalize_scope
 from kylinmemory.common.timestamps import utc_iso
 
@@ -36,198 +34,33 @@ class SceneSourcesMixin:
     def _scene_source_ids(self, provenance, filename: str, content: str) -> set[str]:
         return provenance.get((Path(filename).name, self._scene_digest(content)), set())
 
-    def prepare_profile_sources(
-        self,
-        *,
-        team_id: str = "",
-        agent_id: str = "",
-        user_id: str = "",
-    ) -> dict[str, Any]:
-        """Build an incremental, evidence-safe L1/L2 batch for L3 extraction.
-
-        L3 remains a per-user encrypted profile while L2 is shared at
-        ``team+agent`` scope.  A scene is therefore included only when its full
-        durable provenance resolves to current L1 Atoms for this user.  L2 is
-        context; the returned L1 messages remain the only evidence surface.
-        """
-        scope = normalize_scope(team_id, agent_id, user_id)
-        profile_key = self._profile_key(user_id)
-        with self._locks[scope]:
-            store = self.scene_store(
-                team_id=team_id, agent_id=agent_id, user_id=user_id
-            )
-            checkpoint_path = self._checkpoint_path(scope)
-            try:
-                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            except Exception:
-                checkpoint = {}
-            state = (
-                checkpoint.get("l3_profiles", {}).get(profile_key, {})
-                if isinstance(checkpoint, Mapping)
-                else {}
-            )
-            if not isinstance(state, Mapping):
-                state = {}
-            atom_cursor = state.get("atom_cursor") or {}
-            if not isinstance(atom_cursor, Mapping):
-                atom_cursor = {}
-            incremental = self.atoms.list_after_cursor(
-                updated_after=str(atom_cursor.get("updated_at") or ""),
-                id_after=str(atom_cursor.get("id") or ""),
-                team_id=team_id,
-                user_id=user_id,
-                agent_id=agent_id,
-            )
-
-            now = utc_iso()
-            incremental = [atom for atom in incremental if not atom.is_ephemeral and atom.active_at(now)]
-            index = store.index()
-            previous_scenes = state.get("scenes") or {}
-            if not isinstance(previous_scenes, Mapping):
-                previous_scenes = {}
-            current_scenes = {entry.filename: entry.updated for entry in index}
-            candidate_scenes = {
-                entry.filename
-                for entry in index
-                if str(previous_scenes.get(entry.filename) or "") != entry.updated
-            }
-
-            provenance = self._scene_atom_provenance(scope)
-            incremental_ids = {atom.id for atom in incremental}
-            for (filename, _digest), atom_ids in provenance.items():
-                if atom_ids & incremental_ids:
-                    candidate_scenes.add(filename)
-
-            supporting_atoms: dict[str, Atom] = {}
-            scene_contents: list[tuple[str, str]] = []
-            indexed_names = {entry.filename for entry in index}
-            for filename in sorted(candidate_scenes & indexed_names):
-                try:
-                    content = store.read_listed(filename)
-                except (OSError, ValueError):
-                    continue
-                atom_ids = self._scene_source_ids(provenance, filename, content)
-                if not atom_ids:
-                    continue
-                atoms = self.atoms.get_many(sorted(atom_ids))
-                # Missing/deleted provenance or a mixed-user scene cannot be
-                # safely projected into this user's encrypted L3 profile.
-                if len(atoms) != len(atom_ids) or any(
-                    atom.is_ephemeral or not atom.active_at(now)
-                    or atom.teamId != team_id
-                    or atom.agentId != agent_id
-                    or atom.userId != user_id
-                    for atom in atoms
-                ):
-                    continue
-                scene_contents.append((filename, content))
-                supporting_atoms.update((atom.id, atom) for atom in atoms)
-
-            evidence_atoms = {
-                atom.id: atom for atom in (*incremental, *supporting_atoms.values())
-            }
-            ordered_atoms = sorted(
-                evidence_atoms.values(), key=lambda atom: (atom.updatedAt, atom.id)
-            )
-            messages = [
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "memory_layer": "l2",
-                    "source_ref": filename,
-                }
-                for filename, content in scene_contents
-            ]
-            messages.extend(
-                {
-                    "role": "user",
-                    "content": atom.content,
-                    "memory_layer": "l1",
-                    "source_ref": atom.id,
-                }
-                for atom in ordered_atoms
-            )
-
-            if incremental:
-                last_atom = incremental[-1]
-                next_atom_cursor = {
-                    "updated_at": last_atom.updatedAt,
-                    "id": last_atom.id,
-                }
-            else:
-                next_atom_cursor = {
-                    "updated_at": str(atom_cursor.get("updated_at") or ""),
-                    "id": str(atom_cursor.get("id") or ""),
-                }
-            fingerprint_payload = {
-                "l1": [
-                    [atom.id, atom.version, atom.updatedAt, atom.content]
-                    for atom in ordered_atoms
-                ],
-                "l2": [
-                    [filename, current_scenes.get(filename, ""), content]
-                    for filename, content in scene_contents
-                ],
-            }
-            fingerprint = hashlib.sha256(
-                json.dumps(
-                    fingerprint_payload,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-            input_refs = [f"l2:{filename}" for filename, _ in scene_contents]
-            input_refs.extend(f"l1:{atom.id}" for atom in ordered_atoms)
-            return {
-                "scope": scope,
-                "profile_key": profile_key,
-                "messages": messages,
-                "fingerprint": fingerprint,
-                "input_refs": input_refs,
-                "checkpoint": {
-                    "atom_cursor": next_atom_cursor,
-                    "scenes": current_scenes,
-                },
-            }
+    def prepare_profile_sources(self, *, team_id="", agent_id="", user_id="", task_id=""):
+        """Project only pending L1 evidence. Scene changes never trigger profile work."""
+        rows = self.atoms.pending_profile(team_id=team_id, agent_id=agent_id, user_id=user_id, task_id=task_id)
+        messages, snapshot, expired = [], [], []
+        for row in rows:
+            token = (row["id"], row["profile_group"], row["updated_time"])
+            if row["expired"]:
+                expired.append(token)
+                continue
+            snapshot.append(token)
+            messages.append(dict(role="user", content=row["content"], memory_layer="l1",
+                                 source_ref=row["id"], profile_group=row["profile_group"]))
+        self.atoms.acknowledge_profile(expired)
+        return {
+            "scope": normalize_scope(team_id, agent_id, user_id),
+            "profile_key": self._profile_key(user_id),
+            "messages": messages, "checkpoint": snapshot,
+            "input_refs": [f"l1:{mid}" for mid, _, _ in snapshot],
+            "fingerprint": hashlib.sha256(json.dumps(snapshot).encode()).hexdigest(),
+        }
 
     def acknowledge_profile_sources(
-        self,
-        batch: Mapping[str, Any],
-        *,
-        changed: bool = False,
-        output_refs: Sequence[str] = (),
+        self, batch: Mapping[str, Any], *, changed: bool = False, output_refs: Sequence[str] = (),
     ) -> None:
-        """Advance the L3 checkpoint after a successful or no-change run."""
-        scope = str(batch.get("scope") or "")
-        profile_key = str(batch.get("profile_key") or "")
-        next_state = batch.get("checkpoint")
-        if not scope or not profile_key or not isinstance(next_state, Mapping):
-            raise ValueError("invalid L3 source checkpoint")
-        with self._locks[scope]:
-            path = self._checkpoint_path(scope)
-            try:
-                data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            except Exception:
-                data = {}
-            data.setdefault("schema_version", 1)
-            data.setdefault("l3_profiles", {})
-            data["l3_profiles"][profile_key] = {
-                "atom_cursor": dict(next_state.get("atom_cursor") or {}),
-                "scenes": dict(next_state.get("scenes") or {}),
-                "last_profile_time": time.strftime(
-                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                ),
-                "last_fingerprint": str(batch.get("fingerprint") or ""),
-            }
-            atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+        self.atoms.acknowledge_profile(batch.get("checkpoint", ()))
         if changed and output_refs:
-            self._generation_log(
-                "l3",
-                [str(ref) for ref in batch.get("input_refs", ())],
-                output_refs,
-                scope=scope,
-            )
+            self._generation_log("l3", batch["input_refs"], output_refs, scope=batch["scope"])
 
     def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
                                user_id: str, task_id: str, **_scope: Any) -> list[str]:

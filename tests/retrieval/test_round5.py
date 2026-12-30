@@ -15,8 +15,8 @@ SCOPE = dict(team_id='t', agent_id='a', user_id='u', task_id='', exact_scope=Tru
 
 
 def fact(text, **changes):
-    values = dict(content=text, type='episodic', priority=72, teamId='t', userId='u',
-                  agentId='a', taskId='', sessionId='chat')
+    values = dict(content=text, type='fact', priority=72, teamId='t', userId='u',
+                  agentId='a', taskId='')
     return Atom.from_mapping({**values, **changes})
 
 
@@ -28,7 +28,7 @@ def test_preference_is_scoped_and_does_not_interfere_with_fact_search(tmp_path):
                         fact('喜欢咖啡', type='persona', valid_until='2001-01-01T00:00:00Z')])
         assert db.search('推荐周末去处', **SCOPE) == [db.get(target.id)]
         assert not db.search('周末去处', **SCOPE)
-        assert not db.search('推荐周末去处', types=['episodic'], **SCOPE)
+        assert not db.search('推荐周末去处', types=['fact'], **SCOPE)
         assert not db.search('推荐周末去处')
 
 
@@ -57,8 +57,12 @@ def test_l0_oversampling_never_gives_extra_source_votes(tmp_path):
         covered = fact('release', source_message_ids=[1])
         other = fact('different', source_message_ids=[2])
         db.upsert_many([covered, other])
-        rows = [L0Hit(str(i), i, session, 'user', 'release notes', 1, 1)
-                for i, session in [(1, 'chat'), (1, 'second'), (2, 'chat')]]
+        rows = [L0Hit(i, session, 'user', 'release notes', 1, 1)
+                for i, session in [(1, 'chat'), (3, 'second'), (2, 'chat')]]
+        for row in sorted(rows, key=lambda r: r.message_id):
+            raw.capture_l0_records(row.session_id, [dict(SCOPE, session_id=row.session_id,
+                id=row.message_id, timestamp=row.message_id,
+                role=row.role, content=row.content)])
         raw.search_l0_scoped = Mock(side_effect=lambda q, **kw: rows[:kw['limit']])
         options = dict(SCOPE, include_l0=True, l0_limit=1)
         hits, evidence = db.search_bundle('release', **options)

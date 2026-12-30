@@ -8,18 +8,6 @@ class TopicMixin:
     """Telegram topic bindings and opt-in migration."""
 
     def apply_telegram_topic_migration(self) -> None:
-        """Create Telegram DM topic-mode tables on explicit /topic opt-in.
-
-        This migration is deliberately not part of automatic SessionDB startup
-        reconciliation. Operators must be able to upgrade Hermes, keep the old
-        Telegram bot behavior running, and only mutate topic-mode state when the
-        user executes /topic to opt into the feature.
-
-        Schema versions:
-          v1 — initial shape (no ON DELETE CASCADE on session_id FK)
-          v2 — session_id FK gets ON DELETE CASCADE so session pruning
-               automatically clears bindings.
-        """
         def _do(conn):
             conn.executescript(
                 """
@@ -40,8 +28,7 @@ class TopicMixin:
                     chat_id TEXT NOT NULL,
                     thread_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
-                    session_key TEXT NOT NULL,
-                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    session_ref INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     managed_mode TEXT NOT NULL DEFAULT 'auto',
                     linked_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -49,62 +36,13 @@ class TopicMixin:
                 );
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_session
-                ON telegram_dm_topic_bindings(session_id);
+                ON telegram_dm_topic_bindings(session_ref);
 
                 CREATE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_user
                 ON telegram_dm_topic_bindings(user_id, chat_id);
                 """
             )
 
-            # v1 → v2: rebuild telegram_dm_topic_bindings if its session_id FK
-            # lacks ON DELETE CASCADE. SQLite can't ALTER a foreign key, so we
-            # rebuild the table. Only runs once per DB (version gate).
-            current = conn.execute(
-                "SELECT value FROM state_meta WHERE key = ?",
-                ("telegram_dm_topic_schema_version",),
-            ).fetchone()
-            current_version = int(current[0]) if current and str(current[0]).isdigit() else 0
-            if current_version < 2:
-                fk_rows = conn.execute(
-                    "PRAGMA foreign_key_list('telegram_dm_topic_bindings')"
-                ).fetchall()
-                needs_rebuild = any(
-                    row[2] == "sessions" and (row[6] or "") != "CASCADE"
-                    for row in fk_rows
-                )
-                if needs_rebuild:
-                    conn.executescript(
-                        """
-                        CREATE TABLE telegram_dm_topic_bindings_new (
-                            chat_id TEXT NOT NULL,
-                            thread_id TEXT NOT NULL,
-                            user_id TEXT NOT NULL,
-                            session_key TEXT NOT NULL,
-                            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                            managed_mode TEXT NOT NULL DEFAULT 'auto',
-                            linked_at REAL NOT NULL,
-                            updated_at REAL NOT NULL,
-                            PRIMARY KEY (chat_id, thread_id)
-                        );
-                        INSERT INTO telegram_dm_topic_bindings_new
-                            SELECT chat_id, thread_id, user_id, session_key,
-                                   session_id, managed_mode, linked_at, updated_at
-                            FROM telegram_dm_topic_bindings;
-                        DROP TABLE telegram_dm_topic_bindings;
-                        ALTER TABLE telegram_dm_topic_bindings_new
-                            RENAME TO telegram_dm_topic_bindings;
-                        CREATE UNIQUE INDEX idx_telegram_dm_topic_bindings_session
-                            ON telegram_dm_topic_bindings(session_id);
-                        CREATE INDEX idx_telegram_dm_topic_bindings_user
-                            ON telegram_dm_topic_bindings(user_id, chat_id);
-                        """
-                    )
-
-            conn.execute(
-                "INSERT INTO state_meta (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                ("telegram_dm_topic_schema_version", "2"),
-            )
         self._execute_write(_do)
 
     def enable_telegram_topic_mode(
@@ -218,7 +156,7 @@ class TopicMixin:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT * FROM telegram_dm_topic_bindings
+                    SELECT * FROM (SELECT b.*,s.id AS session_id FROM telegram_dm_topic_bindings b JOIN history_sessions s USING(session_ref))
                     WHERE chat_id = ? AND thread_id = ?
                     """,
                     (str(chat_id), str(thread_id)),
@@ -240,7 +178,7 @@ class TopicMixin:
         with self._lock:
             try:
                 rows = self._conn.execute(
-                    "SELECT * FROM telegram_dm_topic_bindings "
+                    "SELECT b.*,s.id AS session_id FROM telegram_dm_topic_bindings b JOIN history_sessions s USING(session_ref) "
                     "WHERE chat_id = ? ORDER BY updated_at DESC",
                     (str(chat_id),),
                 ).fetchall()
@@ -255,7 +193,7 @@ class TopicMixin:
     ) -> Optional[Dict[str, Any]]:
         """Return the Telegram DM topic binding for a given session_id, if present.
 
-        Uses the UNIQUE INDEX on telegram_dm_topic_bindings(session_id) for an
+        Uses the UNIQUE INDEX on telegram_dm_topic_bindings(session_ref) for an
         efficient reverse lookup. Returns None when the session has no binding or
         the table does not exist yet.
         """
@@ -263,7 +201,7 @@ class TopicMixin:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT * FROM telegram_dm_topic_bindings
+                    SELECT * FROM (SELECT b.*,s.id AS session_id FROM telegram_dm_topic_bindings b JOIN history_sessions s USING(session_ref))
                     WHERE session_id = ?
                     """,
                     (str(session_id),),
@@ -278,7 +216,6 @@ class TopicMixin:
         chat_id: str,
         thread_id: str,
         user_id: str,
-        session_key: str,
         session_id: str,
         managed_mode: str = "auto",
     ) -> None:
@@ -293,13 +230,13 @@ class TopicMixin:
         chat_id = str(chat_id)
         thread_id = str(thread_id)
         user_id = str(user_id)
-        session_key = str(session_key)
         session_id = str(session_id)
+        session_ref = self.session_ref(session_id)
 
         def _do(conn):
             existing_session = conn.execute(
                 """
-                SELECT chat_id, thread_id FROM telegram_dm_topic_bindings
+                SELECT chat_id, thread_id FROM (SELECT b.*,s.id AS session_id FROM telegram_dm_topic_bindings b JOIN history_sessions s USING(session_ref))
                 WHERE session_id = ?
                 """,
                 (session_id,),
@@ -313,13 +250,12 @@ class TopicMixin:
             conn.execute(
                 """
                 INSERT INTO telegram_dm_topic_bindings (
-                    chat_id, thread_id, user_id, session_key, session_id,
+                    chat_id, thread_id, user_id, session_ref,
                     managed_mode, linked_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id, thread_id) DO UPDATE SET
                     user_id = excluded.user_id,
-                    session_key = excluded.session_key,
-                    session_id = excluded.session_id,
+                    session_ref = excluded.session_ref,
                     managed_mode = excluded.managed_mode,
                     updated_at = excluded.updated_at
                 """,
@@ -327,8 +263,7 @@ class TopicMixin:
                     chat_id,
                     thread_id,
                     user_id,
-                    session_key,
-                    session_id,
+                    session_ref,
                     managed_mode,
                     now,
                     now,
@@ -348,7 +283,7 @@ class TopicMixin:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT 1 FROM telegram_dm_topic_bindings
+                    SELECT 1 FROM (SELECT b.*,s.id AS session_id FROM telegram_dm_topic_bindings b JOIN history_sessions s USING(session_ref))
                     WHERE session_id = ?
                     LIMIT 1
                     """,
@@ -379,21 +314,21 @@ class TopicMixin:
                     SELECT s.*,
                         COALESCE(
                             (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
-                             FROM messages m
+                             FROM history_messages m
                              WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
                              ORDER BY m.timestamp, m.id LIMIT 1),
                             ''
                         ) AS _preview_raw,
                         COALESCE(
-                            (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                            (SELECT MAX(m2.timestamp) FROM history_messages m2 WHERE m2.session_id = s.id),
                             s.started_at
                         ) AS last_active
-                    FROM sessions s
+                    FROM history_sessions s
                     WHERE s.source = 'telegram'
                       AND s.user_id = ?
                       AND NOT EXISTS (
                           SELECT 1 FROM telegram_dm_topic_bindings b
-                          WHERE b.session_id = s.id
+                          WHERE b.session_ref = s.session_ref
                       )
                     ORDER BY last_active DESC, s.started_at DESC
                     LIMIT ?
@@ -408,16 +343,16 @@ class TopicMixin:
                     SELECT s.*,
                         COALESCE(
                             (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
-                             FROM messages m
+                             FROM history_messages m
                              WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
                              ORDER BY m.timestamp, m.id LIMIT 1),
                             ''
                         ) AS _preview_raw,
                         COALESCE(
-                            (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                            (SELECT MAX(m2.timestamp) FROM history_messages m2 WHERE m2.session_id = s.id),
                             s.started_at
                         ) AS last_active
-                    FROM sessions s
+                    FROM history_sessions s
                     WHERE s.source = 'telegram'
                       AND s.user_id = ?
                     ORDER BY last_active DESC, s.started_at DESC

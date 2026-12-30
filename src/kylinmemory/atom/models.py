@@ -3,24 +3,54 @@ from __future__ import annotations
 
 import secrets
 import time
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from kylinmemory.atom.preprocessing import sanitize_l0_text
-from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
+from kylinmemory.common.timestamps import normalize_event_span, normalize_validity_time, utc_iso
 
-ATOM_TYPES = frozenset({"persona", "episodic", "instruction", "work_fact", "work_task", "work_method", "work_artifact"})
-CHAT_TYPES = frozenset({"persona", "episodic", "instruction"})
-CODE_TYPES = frozenset({"work_fact", "work_task", "work_method", "work_artifact"})
-TYPE_ALIASES = {"episode": "episodic", "instruct": "instruction", "preference": "persona"}
-PRIORITY_MIN = {"persona": 50, "episodic": 60, "instruction": 70, "work_fact": 70, "work_task": 70, "work_method": 70, "work_artifact": 70}
+PRIORITY_MIN = {"persona": 50, "fact": 60, "instruction": 70, "task": 70, "method": 70, "artifact": 70}
+ATOM_TYPES = frozenset(PRIORITY_MIN)
 ALLOWED_METADATA = {
-    "persona": set(), "episodic": {"activity_start_time", "activity_end_time"},
-    "instruction": set(), "work_fact": {"work_object", "status", "activity_start_time", "activity_end_time"},
-    "work_task": {"owner", "deadline", "status"}, "work_method": {"scope", "method_type"},
-    "work_artifact": {"artifact_type", "artifact_ref"},
+    "persona": set(), "instruction": set(),
+    "fact": set(),
+    "task": {"deadline", "status"},
+    "method": set(),
+    "artifact": {"artifact_ref"},
 }
+
+
+def keyword_key(text: str) -> str:
+    """Compare whole phrases without changing the spelling stored for display."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def distinct_keywords(terms: Iterable[str], entities: Iterable[str], *, limit: int = 24) -> list[str]:
+    seen = {keyword_key(entity) for entity in entities}
+    result = []
+    for term in terms:
+        key = keyword_key(term)
+        if key and key not in seen:
+            seen.add(key)
+            result.append(term.strip())
+            if len(result) >= limit:
+                break
+    return result
+
+
+def validate_classification(atom_type: str, priority: int, metadata: dict[str, Any]) -> None:
+    """Apply the same six type rules before candidate ranking and persistence."""
+    if atom_type not in ATOM_TYPES:
+        raise ValueError(f"unsupported atom type: {atom_type}")
+    if not (priority == -1 and atom_type == "instruction" or 0 <= priority <= 100):
+        raise ValueError("priority outside 0..100")
+    if priority != -1 and priority < PRIORITY_MIN[atom_type]:
+        raise ValueError("priority below type threshold")
+    if not isinstance(metadata, dict) or set(metadata) - ALLOWED_METADATA[atom_type]:
+        raise ValueError("unknown atom metadata")
 
 
 def _now_ms() -> int:
@@ -41,22 +71,23 @@ class Atom:
     source_message_ids: list[int] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
-    timestamps: list[str] = field(default_factory=list)
+    event_start: str | None = None
+    event_end: str | None = None
     createdAt: str = ""
     updatedAt: str = ""
-    version: int = 0
-    sessionKey: str = ""
-    sessionId: str = ""
     taskId: str = ""
     teamId: str = ""
     userId: str = ""
     agentId: str = ""
     valid_from: str | None = None
     valid_until: str | None = None
-    ingested_at: str | None = None
     superseded_by: str | None = None
     is_ephemeral: bool = False
     keywords: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.keywords:
+            self.keywords = distinct_keywords(self.keywords, self.entities)
 
     def active_at(self, at: str) -> bool:
         point = datetime.fromisoformat(at.replace("Z", "+00:00"))
@@ -67,15 +98,8 @@ class Atom:
         return start <= point and (end is None or point < end)
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any], *, mode: str = "chat", new_id: bool = True) -> "Atom":
-        mode = str(mode or "chat").strip().lower()
-        if mode not in {"chat", "code"}:
-            raise ValueError("mode must be chat or code")
-        raw_type = str(value.get("type", "")).strip().lower()
-        atom_type = TYPE_ALIASES.get(raw_type, raw_type)
-        allowed = CHAT_TYPES if mode == "chat" else CODE_TYPES
-        if atom_type not in allowed:
-            raise ValueError(f"unsupported atom type: {raw_type}")
+    def from_mapping(cls, value: Mapping[str, Any], *, new_id: bool = True) -> "Atom":
+        atom_type = str(value.get("type", "")).strip().lower()
         content = sanitize_l0_text(value.get("content"))
         if not content:
             raise ValueError("atom content is empty")
@@ -83,21 +107,9 @@ class Atom:
             priority = int(value.get("priority", 50))
         except (TypeError, ValueError) as exc:
             raise ValueError("priority must be an integer") from exc
-        if not (priority == -1 and atom_type == "instruction" or 0 <= priority <= 100):
-            raise ValueError("priority outside 0..100")
-        if priority != -1 and priority < PRIORITY_MIN[atom_type]:
-            raise ValueError("priority below type threshold")
         metadata = value.get("metadata") or {}
-        if not isinstance(metadata, dict) or set(metadata) - (ALLOWED_METADATA[atom_type] | {"merged_session_ids"}):
-            raise ValueError("unknown atom metadata")
-        # A newly stored Atom always has at least one related timestamp.  An
-        # empty LLM timestamp array means "not specified", so anchor it at
-        # persistence time rather than creating an untraceable empty record.
-        timestamps = value.get("timestamps")
-        if timestamps in (None, []):
-            timestamps = [utc_iso()]
-        if not isinstance(timestamps, list) or any(not isinstance(x, str) for x in timestamps):
-            raise ValueError("timestamps must be a string array")
+        validate_classification(atom_type, priority, metadata)
+        event_start, event_end = normalize_event_span(value.get("event_start"), value.get("event_end"))
         now = utc_iso()
         start = normalize_validity_time(value.get("valid_from"))
         end = normalize_validity_time(value.get("valid_until"))
@@ -111,28 +123,31 @@ class Atom:
             content=content, type=atom_type, priority=priority,
             scene_name=sanitize_l0_text(value.get("scene_name")),
             source_message_ids=[int(x) for x in (value.get("source_message_ids") or [])],
-            metadata=metadata, timestamps=sorted(set(timestamps)),
+            metadata=metadata, event_start=event_start, event_end=event_end,
             entities=list(dict.fromkeys(sanitize_l0_text(entity).casefold()[:100]
                           for entity in (value.get("entities") or [])[:5]
                           if isinstance(entity, str) and sanitize_l0_text(entity)))
             if isinstance(value.get("entities"), list) else [],
-            keywords=list(dict.fromkeys(
-                sanitize_l0_text(tag)[:80] for name in ("keywords", "tags", "aliases")
-                if isinstance(value.get(name), list) for tag in value[name][:24]
-                if isinstance(tag, str) and sanitize_l0_text(tag)))[:24],
+            keywords=[sanitize_l0_text(tag)[:80] for name in ("keywords", "tags", "aliases")
+                      if isinstance(value.get(name), list) for tag in value[name][:24]
+                      if isinstance(tag, str)],
             createdAt=str(value.get("createdAt") or now), updatedAt=now,
-            version=int(value.get("version", 0)),
-            sessionKey=str(value.get("sessionKey") or ""), sessionId=str(value.get("sessionId") or ""),
             taskId=str(value.get("taskId") or ""), teamId=str(value.get("teamId") or ""),
             userId=str(value.get("userId") or ""), agentId=str(value.get("agentId") or ""),
             valid_from=start, valid_until=end, is_ephemeral=ephemeral,
-            ingested_at=value.get("ingested_at"), superseded_by=value.get("superseded_by"),
+            superseded_by=value.get("superseded_by"),
         )
+
+    def event_fields(self) -> dict[str, str]:
+        return {k: v for k, v in (("event_start", self.event_start), ("event_end", self.event_end)) if v}
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "content": self.content, "type": self.type, "priority": self.priority, "scene_name": self.scene_name,
-                "source_message_ids": list(self.source_message_ids), "entities": list(self.entities), "keywords": list(self.keywords), "metadata": dict(self.metadata), "timestamps": list(self.timestamps),
-                "createdAt": self.createdAt, "updatedAt": self.updatedAt, "version": self.version, "sessionKey": self.sessionKey,
-                "sessionId": self.sessionId, "taskId": self.taskId, "teamId": self.teamId, "userId": self.userId, "agentId": self.agentId,
-                "valid_from": self.valid_from, "valid_until": self.valid_until, "ingested_at": self.ingested_at,
+                "source_message_ids": list(self.source_message_ids), "entities": list(self.entities),
+                **({"keywords": list(self.keywords)} if self.keywords else {}),
+                **({"metadata": dict(self.metadata)} if self.metadata else {}),
+                **self.event_fields(),
+                "createdAt": self.createdAt, "updatedAt": self.updatedAt,
+                "taskId": self.taskId, "teamId": self.teamId, "userId": self.userId, "agentId": self.agentId,
+                "valid_from": self.valid_from, "valid_until": self.valid_until,
                 "superseded_by": self.superseded_by, "is_ephemeral": self.is_ephemeral}

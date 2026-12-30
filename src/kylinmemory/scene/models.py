@@ -28,8 +28,7 @@ class SceneIndexEntry:
     filename: str
     summary: str
     heat: int
-    created: str
     updated: str
 
     def as_dict(self) -> dict[str, Any]:
-        return {"filename": self.filename, "summary": self.summary, "heat": self.heat, "created": self.created, "updated": self.updated}
+        return {"filename": self.filename, "summary": self.summary, "heat": self.heat, "updated": self.updated}

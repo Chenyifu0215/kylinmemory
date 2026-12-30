@@ -31,7 +31,7 @@ def test_task_write_and_promotion_through_real_pipeline(tmp_path):
 def test_readonly_parent_and_own_explanations(tmp_path):
     with MemorySystem(tmp_path, agent_context='capture_only') as primary:
         store = primary.provider._pipeline.atoms
-        store.upsert(Atom.from_mapping(dict(content='zircon', type='episodic', priority=80,
+        store.upsert(Atom.from_mapping(dict(content='zircon', type='fact', priority=80,
             teamId=primary.team_id, userId=primary.provider.user_key, agentId=primary.agent_id)))
         baseline = primary.recall('zircon')
         explained = primary.recall('zircon', explain=True)
@@ -51,7 +51,7 @@ def test_concurrent_promotion_is_atomic_and_respects_filters(tmp_path):
     with MemorySystem(tmp_path, agent_context='capture_only') as first, \
             MemorySystem(tmp_path, agent_context='capture_only', session_id='peer') as second:
         store = first.provider._pipeline.atoms
-        base = dict(type='episodic', priority=80, teamId=first.team_id, userId=first.provider.user_key,
+        base = dict(type='fact', priority=80, teamId=first.team_id, userId=first.provider.user_key,
                     agentId='worker', taskId='job')
         store.upsert_many([Atom.from_mapping(dict(base, content='lime')),
                            Atom.from_mapping(dict(base, content='peach', valid_until='2000-01-01T00:00:00Z'))])
@@ -65,7 +65,7 @@ def test_concurrent_promotion_is_atomic_and_respects_filters(tmp_path):
 def test_old_promotion_survives_large_parent_history_and_restart(tmp_path):
     with MemorySystem(tmp_path, agent_context='capture_only') as main:
         store = main.provider._pipeline.atoms
-        base = dict(type='episodic', priority=82, teamId=main.team_id, userId=main.provider.user_key)
+        base = dict(type='fact', priority=82, teamId=main.team_id, userId=main.provider.user_key)
         store.upsert(Atom.from_mapping(dict(base, content='cobalt', agentId='worker', taskId='job')))
         row, = main.promote_task_memories('job')
         store.upsert_many([Atom.from_mapping(dict(base, agentId=main.agent_id, content=f'draft {i}'))

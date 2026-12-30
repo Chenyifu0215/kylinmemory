@@ -18,7 +18,7 @@ DEFAULT_CONFIG = {
         "provider": "",
         "atom": {
             "enabled": True,
-            "every_n_conversations": 3,
+            "every_n_conversations": 5,
             "enable_warmup": True,
             "l1_idle_timeout_seconds": 600,
             "l1_batch_process": 10,
@@ -30,7 +30,6 @@ DEFAULT_CONFIG = {
             "max_attempts": 5,
             "empty_result_max_attempts": 2,
             "retry_base_delay_seconds": 30,
-            "prompt_mode": "chat",
             "retrieval": {
                 "mode": "hybrid",
                 "top_k": 2,
@@ -54,7 +53,8 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "prompt_max_chars": 4000,
         "min_confidence": 0.5,
-        "precheck_enabled": True,
+        "batch_size": 5,
+        "max_pending_turns": 20,
         "max_attempts": 3,
         "retry_base_delay_seconds": 1.0
     },

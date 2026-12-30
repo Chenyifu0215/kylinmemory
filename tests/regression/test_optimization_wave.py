@@ -52,19 +52,20 @@ def test_rendered_input_budget(length, count):
     messages = [dict(id=i+1, role="user", content="鲸"*length) for i in range(count)]
     with patch("kylinmemory.llm.client.call_llm", side_effect=model.create):
         extractor.extract(messages)
-    assert len(model.calls) == 4
+    # Long turns split only when a single rendered request cannot fit.
+    from kylinmemory.atom.prompts import format_extraction_prompt, get_extract_memories_system_prompt
+    overhead = len(get_extract_memories_system_prompt()) + len(format_extraction_prompt(
+        [{**messages[0], "content": ""}], [], "无"))
+    capacity = 12000 - overhead
+    assert len(model.calls) == count * ((length + capacity - 1) // capacity)
     assert all(sum(len(m["content"]) for m in call["messages"]) <= 12000 for call in model.calls)
     assert sum(call["messages"][-1]["content"].count("鲸") for call in model.calls) == length * count
 
 
-def test_checkpoint_migration_and_replay(tmp_path):
-    path = tmp_path / "old.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.executescript("""CREATE TABLE l0_capture_checkpoints(
-            session_key TEXT PRIMARY KEY, last_captured_timestamp INTEGER, last_recorded_at_ms INTEGER);
-            INSERT INTO l0_capture_checkpoints VALUES ('old', 200, 1);""")
+def test_checkpoint_restart_and_replay(tmp_path):
+    path = tmp_path / "memory.db"
     def row(n, ts):
-        return dict(id=n, record_id=str(n), timestamp=ts, role="user", content=f"note {n}")
+        return dict(id=n, timestamp=ts, role="user", content=f"note {n}")
 
     with closing(MemoryDB(path)) as db:
         assert db.capture_l0_records("old", [row(1, 200)])[0]
@@ -84,7 +85,7 @@ def test_backfill_failure_rolls_back_counts_and_rows(tmp_path):
             WHEN NEW.role='tool' BEGIN SELECT RAISE(ABORT, 'tool failed'); END""")
         batch = [dict(role="user", content="Remember the project"),
                  dict(role="tool", content="result", tool_calls=[{}, {}])]
-        counts = "SELECT message_count, tool_call_count FROM sessions"
+        counts = "SELECT message_count, tool_call_count FROM history_sessions"
         with pytest.raises(sqlite3.IntegrityError):
             system.ingest(batch, backfill=True)
         assert tuple(conn.execute(counts).fetchone()) == (0, 0)
@@ -98,30 +99,26 @@ def item(key, text="astronomy 天文观测"):
     return Atom(key, text, "persona", 80, createdAt="2025-01-01T00:00:00Z")
 
 
-def test_legacy_fts_collision_never_removes_another_record(tmp_path):
+def test_missing_fts_rebuild_never_removes_another_record(tmp_path):
     with closing(AtomStore(tmp_path)) as store:
         store.upsert_many([item("a"), item("b")])
         with store._conn as db:
             db.execute("DROP TABLE l1_fts")
-            db.execute("CREATE VIRTUAL TABLE l1_fts USING fts5(content, id UNINDEXED)")
-            db.execute("CREATE VIRTUAL TABLE l1_fts_trigram USING fts5(content, id UNINDEXED)")
-            db.execute("INSERT INTO l1_fts VALUES ('wrong', 'b'),('wrong','a')")
     with closing(AtomStore(tmp_path)) as store:
         store.upsert(item("c", "dawn 晨间日出"))
         store.upsert(item("a", "sunset 傍晚日落"))
         assert store.delete("c")
-        assert not store._table_exists("l1_fts_trigram")
         assert store._conn.execute("SELECT count(*) FROM l1_fts").fetchone()[0] == 2
         for query, expected in [("astronomy", "b"), ("傍晚日落", "a")]:
             assert [a.id for a in store.search(query, mode="fts")] == [expected]
 
 
 @pytest.mark.parametrize("operation", ["replace", "batch", "expire", "update"])
-def test_failed_commit_leaves_audit_unchanged(tmp_path, operation):
+def test_failed_commit_leaves_sqlite_unchanged(tmp_path, operation):
     with closing(AtomStore(tmp_path)) as store:
         store.upsert(item("a"))
-        audit, = store.records_dir.glob("*.jsonl")
-        original = audit.read_bytes()
+        original = store.get("a")
+
         def reject_commit(action, name, *_):
             if action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
                 return sqlite3.SQLITE_DENY
@@ -136,8 +133,9 @@ def test_failed_commit_leaves_audit_unchanged(tmp_path, operation):
                 store.atomic_update("a", {"content": "updated fact"})
             else:
                 store.expire("a")
-        assert audit.read_bytes() == original
-        assert store.get("a").valid_until is None and store.get("b") is None
+        assert store.get("a") == original
+        assert not store.get_many(["b", "c"])
+        assert not (tmp_path / "records").exists()
 
 
 def test_graph_expansion_uses_one_query_per_hop(tmp_path):
@@ -148,10 +146,10 @@ def test_graph_expansion_uses_one_query_per_hop(tmp_path):
         store.upsert_many(nodes)
         sql = []
         store._conn.set_trace_callback(sql.append)
-        hits = graph.expand(store._conn, {a.id: a for a in nodes[::6]},
-                            lambda r: store._row(r, entities=[]), "2030")
+        hits = graph.expand(store._conn, {a.id: a.id for a in nodes[::6]},
+                            lambda r: r["id"], "2030")
         assert len(sql) == 2
-        assert {int(a.id) for a, _ in hits} == {i for i in range(57) if i % 6 in (1, 2, 4, 5)}
+        assert {int(atom_id) for atom_id, _ in hits} == {i for i in range(57) if i % 6 in (1, 2, 4, 5)}
 
 
 def test_imports_stay_light():

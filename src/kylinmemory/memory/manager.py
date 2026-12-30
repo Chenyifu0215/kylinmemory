@@ -171,7 +171,7 @@ class MemoryManager:
                     logger.debug("builtin memory boundary commit failed", exc_info=True)
 
     def prepare_profile_sources(self) -> Optional[Dict[str, Any]]:
-        """Return the local layered provider's persisted L1/L2 batch for L3."""
+        """Return the local layered provider's queued L1 batch for L3."""
         for provider in self._providers:
             if not self._is_local_layered(provider):
                 continue

@@ -1,6 +1,7 @@
 """Coordinate durable L1 and L2 memory operations."""
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -13,6 +14,7 @@ from kylinmemory.atom.models import Atom
 from kylinmemory.atom.preprocessing import should_extract_l1
 from kylinmemory.atom.storage import AtomStore
 from kylinmemory.common.scope import normalize_scope
+from kylinmemory.conversation.messages import memory_message
 from kylinmemory.scene.provenance import ProvenanceCache
 from kylinmemory.scene.sources import SceneSourcesMixin
 from kylinmemory.scene.storage import ScenarioStore
@@ -57,18 +59,19 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         self.retrieval = retrieval if isinstance(retrieval, Mapping) else {}
         self.atoms = AtomStore(self.root, retrieval=self.retrieval, l0_db=l0_db,
                                main_runtime=main_runtime, extra_channels=extra_channels, assist_fn=assist_fn)
+        self.atoms.profile_queue_enabled = self.config.get("profile_queue_enabled", True)
+        self.profile_callback = None
         scenario = self.config.get("scenario") if isinstance(self.config.get("scenario"), Mapping) else {}
         self.max_scenes = int(scenario.get("max_scenes", 15))
         self.max_navigation_scenes = max(0, int(scenario.get("max_navigation_scenes", 20) or 0))
         self.candidate_fulltext_k = int(scenario.get("candidate_fulltext_k", 3))
-        self.prompt_mode = str(self.config.get("prompt_mode", "chat") or "chat").lower()
         self._scenes: dict[str, ScenarioStore] = {}
         self._cursors: dict[str, str] = {}
         self._locks: defaultdict[str, threading.RLock] = defaultdict(threading.RLock)
         # MemoryCore-compatible scheduler state.  The public ``notify_*``
         # methods are deliberately synchronous-safe; hosts may call them from
         # their own worker thread without requiring an event loop.
-        self._scheduler_state: dict[str, dict[str, Any]] = {}
+        self._scheduler_state: dict[int | str, dict[str, Any]] = {}
         self._scheduler_timers: dict[str, threading.Timer] = {}
         # Lock order: layer queue -> session/scope -> leaf state locks.
         # Never invoke model requests or timer callbacks under a leaf lock.
@@ -118,17 +121,25 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             if self._closed:
                 raise RuntimeError("Memory pipeline is closed")
             if scope not in self._scenes:
-                self._scenes[scope] = ScenarioStore(self.root, scope=scope, max_scenes=self.max_scenes, prompt_mode=self.prompt_mode,
+                self._scenes[scope] = ScenarioStore(self.root, scope=scope, max_scenes=self.max_scenes,
                                                     candidate_fulltext_k=self.candidate_fulltext_k)
             return self._scenes[scope]
 
-    def ingest(self, messages: Sequence[Mapping[str, Any]], *, session_key: str = "", session_id: str = "", task_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "", mode: str = "chat") -> dict[str, Any]:
+    def _notify_profile_queue(self):
+        if self.profile_callback:
+            try:
+                self.profile_callback()
+            except Exception:
+                # L1 is already durable. Never replay it on L3 failure.
+                logger.warning("Pending profile batch retained", exc_info=True)
+
+    def ingest(self, messages: Sequence[Mapping[str, Any]], *, session_id: str = "", task_id: str = "", team_id: str = "", user_id: str = "", agent_id: str = "") -> dict[str, Any]:
         """Extract and persist one bounded L1 batch.
 
         A supplied extractor may return ``{"memories": [...]}``, a list, or
         Atom instances.  Invalid/low-quality entries are rejected individually.
         """
-        clean = [dict(m) for m in messages if isinstance(m, Mapping) and should_extract_l1(m.get("content", ""))]
+        clean = [memory_message(m) for m in messages if isinstance(m, Mapping) and should_extract_l1(m.get("content", ""))]
         def _message_id(m: Mapping[str, Any]) -> int | None:
             try:
                 raw = m.get("id", m.get("message_id"))
@@ -138,7 +149,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         clean = [m for m in clean if _message_id(m) is not None]
         if not clean:
             return {"success": True, "written": [], "skipped": True}
-        raw = self.extractor(clean, mode=mode, session_id=session_id) if self.extractor else []
+        raw = self.extractor(clean, session_id=session_id) if self.extractor else []
         limit = int(self.config.get("max_memories_per_job", 20))
         if isinstance(raw, Mapping):
             # One durable cursor can cover several independent extraction jobs.
@@ -147,13 +158,14 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             raw = raw.get("memories", raw.get("atoms", []))
         written: list[str] = []
         accepted: list[Atom] = []
+        profile_groups = {}
         candidate_matches: list[tuple[Atom, Sequence[Atom]]] = []
         for item in list(raw or [])[:limit]:
             try:
                 value = item.as_dict() if isinstance(item, Atom) else dict(item)
-                value.update(sessionKey=session_key, sessionId=session_id, taskId=task_id, teamId=team_id, userId=user_id, agentId=agent_id)
+                value.update(taskId=task_id, teamId=team_id, userId=user_id, agentId=agent_id)
                 value.setdefault("source_message_ids", [_message_id(m) for m in clean if _message_id(m) is not None])
-                atom = Atom.from_mapping(value, mode=mode)
+                atom = Atom.from_mapping(value)
                 # Source ids must come from this batch; background/unknown ids
                 # are rejected rather than silently creating unverifiable L1.
                 allowed = {_message_id(m) for m in clean if _message_id(m) is not None}
@@ -169,20 +181,19 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     or not set(atom.source_message_ids) <= allowed
                 ):
                     continue
-                # Replaying a session boundary must be idempotent.  The
-                # current Atom row is the dedupe index; JSONL still retains
-                # every accepted version for audit/recovery.
+                profile_groups[atom.id] = value.get("profile_group")
                 accepted.append(atom)
-                candidates = self._conflict_candidates(atom)
+                candidates = self._conflict_candidates(atom, session_id=session_id)
                 candidate_matches.append((atom, candidates))
             except Exception as exc:
                 logger.debug("L1 atom rejected: %s", exc)
         if accepted:
             decisions = self._resolve_conflicts(
-                candidate_matches, mode=mode, session_id=session_id
+                candidate_matches, session_id=session_id
             )
-            stored = self._apply_decisions(candidate_matches, decisions, mode=mode)
+            stored = self._apply_decisions(candidate_matches, decisions, profile_groups)
             written.extend(atom.id for atom in stored)
+        self._notify_profile_queue()
         return {"success": True, "written": written, "skipped": not bool(written)}
 
     def persist_candidates(
@@ -190,16 +201,15 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         candidates: Sequence[Mapping[str, Any] | Atom],
         messages: Sequence[Mapping[str, Any]],
         *,
-        session_key: str = "", session_id: str = "", task_id: str = "",
+        session_id: str = "", task_id: str = "",
         team_id: str = "", user_id: str = "", agent_id: str = "",
-        mode: str = "chat",
     ) -> dict[str, Any]:
         """Persist pre-extracted candidates and resolve conflicts without running extraction.
 
-        Evidence is checked against the supplied L0 batch before any SQLite/JSONL
+        Evidence is checked against the supplied L0 batch before any SQLite
         write, and equivalent current records are skipped on retry.
         """
-        clean = [dict(m) for m in messages if isinstance(m, Mapping)]
+        clean = [memory_message(m) for m in messages if isinstance(m, Mapping)]
 
         def _message_id(m: Mapping[str, Any]) -> int | None:
             try:
@@ -217,14 +227,15 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         }
         written: list[str] = []
         accepted: list[Atom] = []
+        profile_groups = {}
         candidate_matches: list[tuple[Atom, Sequence[Atom]]] = []
         for item in candidates:
             try:
                 value = item.as_dict() if isinstance(item, Atom) else dict(item)
-                value.update(sessionKey=session_key, sessionId=session_id, taskId=task_id,
+                value.update(taskId=task_id,
                              teamId=team_id, userId=user_id, agentId=agent_id)
                 value.setdefault("source_message_ids", sorted(allowed))
-                atom = Atom.from_mapping(value, mode=mode)
+                atom = Atom.from_mapping(value)
                 if (
                     not atom.source_message_ids
                     or not set(atom.source_message_ids) <= allowed
@@ -235,17 +246,19 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                         session_id=session_id, team_id=team_id, user_id=user_id,
                         agent_id=agent_id, task_id=task_id):
                     continue
-                matches = self._conflict_candidates(atom)
+                matches = self._conflict_candidates(atom, session_id=session_id)
+                profile_groups[atom.id] = value.get("profile_group")
                 accepted.append(atom)
                 candidate_matches.append((atom, matches))
             except Exception as exc:
                 logger.debug("L1 pre-extracted candidate rejected: %s", exc)
         if accepted:
             decisions = self._resolve_conflicts(
-                candidate_matches, mode=mode, session_id=session_id
+                candidate_matches, session_id=session_id
             )
-            stored = self._apply_decisions(candidate_matches, decisions, mode=mode)
+            stored = self._apply_decisions(candidate_matches, decisions, profile_groups)
             written.extend(atom.id for atom in stored)
+        self._notify_profile_queue()
         return {"success": True, "written": written, "skipped": not bool(written)}
 
     def consolidate(self, *, team_id: str = "", agent_id: str = "", user_id: str = "", session_id: str = "", scene_name: str = "", summary: str = "", body: str | None = None) -> dict[str, Any]:
@@ -262,9 +275,13 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             )
             if not atoms:
                 return {"success": True, "skipped": True, "changed": [], "latestCursor": cursor}
+            if body is None and not callable(self.consolidator):
+                return {"success": True, "skipped": True, "deferred": True,
+                        "reason": "l2_consolidator_unavailable", "changed": [], "latestCursor": cursor}
             store = self.scene_store(team_id=team_id, agent_id=agent_id, user_id=user_id)
             snapshot = {path: path.read_bytes() for path in self._scene_files(store)}
-            if body is None and callable(self.consolidator):
+            transactions = []
+            if body is None:
                 try:
                     try:
                         generated = self.consolidator(
@@ -272,7 +289,6 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                             store=store,
                             scene_name=scene_name or atoms[0].scene_name or "general",
                             summary=summary,
-                            mode=self.prompt_mode,
                             session_id=session_id,
                         )
                     except TypeError as exc:
@@ -285,19 +301,14 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                             store=store,
                             scene_name=scene_name or atoms[0].scene_name or "general",
                             summary=summary,
-                            mode=self.prompt_mode,
                         )
                     # Handle both single transaction and multi-scene transactions
-                    transactions = []
-                    if isinstance(generated, list):
-                        transactions = generated
-                    elif isinstance(generated, Mapping):
-                        transactions = [generated]
-
-                    processed_transactions = []
-                    for gen in transactions:
-                        if not isinstance(gen, Mapping):
-                            continue
+                    proposals = generated if isinstance(generated, list) else [generated]
+                    if not proposals:
+                        raise ValueError("empty scene transaction list")
+                    for gen in proposals:
+                        if not isinstance(gen, Mapping) or not isinstance(gen.get("body"), str) or not gen["body"].strip():
+                            raise ValueError("missing scene transaction body")
                         explicit_action = any(
                             key in gen for key in ("action", "target_files", "targets", "delete_files")
                         )
@@ -325,7 +336,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                             delete_files = [delete_files]
                         if action == "merge":
                             delete_files = list(delete_files or ()) + target_files
-                        processed_transactions.append({
+                        transactions.append({
                             **dict(gen),
                             "_explicit_action": explicit_action,
                             "action": action,
@@ -335,14 +346,13 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                             "summary": txn_summary,
                             "body": txn_body,
                         })
-                    generated = processed_transactions
-                    grouped = [txn.get("_original_scene_name") for txn in generated]
+                    grouped = [txn.get("_original_scene_name") for txn in transactions]
                     if any(grouped):
                         fallback = scene_name or atoms[0].scene_name or "general"
                         expected = {atom.scene_name or fallback for atom in atoms}
                         if set(grouped) != expected or len(grouped) != len(expected):
                             raise ValueError("incomplete or ambiguous scene transactions")
-                    elif len(generated) > 1:
+                    elif len(transactions) > 1:
                         raise ValueError("multiple scene transactions require input group names")
                 except Exception as exc:
                     logger.warning("LLM L2 consolidation failed; cursor retained for retry (%s)", type(exc).__name__)
@@ -377,12 +387,14 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                             break
                         ids.update(prior_ids[parent])
                     digest = self._scene_digest(store.read(filename))
-                    provenance[(filename, digest)] = ids
+                    key = (filename, digest)
+                    if key in provenance and provenance[key] != ids:
+                        raise ValueError("conflicting sources for identical scene document")
+                    provenance[key] = ids
                     written_revisions.append((filename, digest, ids))
                 return outcome
 
             try:
-                transactions = locals().get("generated") or []
                 if transactions:
                     all_changed = []
                     for txn in transactions:
@@ -466,18 +478,11 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             tmp.replace(path)
 
     def clean(self, *, before: str | None = None, max_records: int = 20) -> dict[str, int]:
-        """Explicit conservative cleaner for old JSONL shards and SQLite rows."""
+        """Remove old L1 rows while keeping small stores intact."""
         cutoff = before or time.strftime("%Y-%m-%d", time.gmtime())
-        removed_files = 0
         with self.atoms._lock:
             if self.atoms._closed:
                 return {"removed_files": 0, "removed_rows": 0}
-            for path in self.atoms.records_dir.glob("*.jsonl"):
-                if path.stem < cutoff:
-                    try:
-                        path.unlink(); removed_files += 1
-                    except OSError:
-                        logger.warning("L1 cleaner could not remove %s", path, exc_info=True)
             # Keep small stores intact as required by the architecture.
             count = int(self.atoms._conn.execute("SELECT COUNT(*) FROM l1_records").fetchone()[0])
             removed_rows = 0
@@ -487,27 +492,25 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     if len(rows) <= count * 0.8:
                         for row in rows:
                             removed_rows += int(self.atoms._delete_record(row[0]))
-            return {"removed_files": removed_files, "removed_rows": removed_rows}
+            return {"removed_files": 0, "removed_rows": removed_rows}
 
     def delete_session(self, session_id: str, *, team_id: str = "", user_id: str = "", agent_id: str = "") -> int:
-        """Remove current L1 rows derived from one L0 session.
-
-        The append-only JSONL audit is intentionally left intact; deleting the
-        current SQLite/FTS projections makes the session unavailable to
-        recall while preserving an operator-recoverable audit trail.
-        """
+        """Remove L1 rows derived from one L0 session."""
         if not session_id:
             return 0
         with self.atoms._lock:
             if self.atoms._closed:
                 return 0
-            rows = self.atoms._conn.execute(
-                "SELECT id FROM l1_records WHERE session_id=?"
-                + (" AND team_id=?" if team_id else "")
-                + (" AND user_id=?" if user_id else "")
-                + (" AND agent_id=?" if agent_id else ""),
-                tuple(x for x in (session_id, team_id if team_id else None, user_id if user_id else None, agent_id if agent_id else None) if x is not None),
-            ).fetchall()
+            ids = self.atoms.session_atom_ids(session_id)
+            if not ids:
+                return 0
+            sql = "SELECT id FROM l1_scoped_records WHERE id IN (SELECT value FROM json_each(?))"
+            params = [json.dumps(list(ids))]
+            for key, value in (("team_id", team_id), ("user_id", user_id), ("agent_id", agent_id)):
+                if value:
+                    sql += f" AND {key}=?"
+                    params.append(value)
+            rows = self.atoms._conn.execute(sql, params).fetchall()
             removed = 0
             for row in rows:
                 removed += int(self.atoms.delete(str(row[0])))

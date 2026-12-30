@@ -33,16 +33,18 @@ class CheckpointMixin:
         except Exception:
             return ""
 
-    def _scheduler_file(self, key: str) -> Path:
-        digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+    def _scheduler_file(self, key: int | str) -> Path:
+        if isinstance(key, int):
+            return self._scheduler_dir / f"{key}.json"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return self._scheduler_dir / f"{digest}.json"
 
-    def _load_scheduler_state(self, key: str) -> None:
+    def _load_scheduler_state(self, key: int | str) -> None:
         try:
             payload = json.loads(self._scheduler_file(key).read_text(encoding="utf-8"))
             if not isinstance(payload, Mapping):
                 return
-            if str(payload.get("session_key") or "") != str(key):
+            if payload.get("session_ref") != key:
                 return
             raw = payload.get("state")
             if not isinstance(raw, Mapping):
@@ -58,13 +60,13 @@ class CheckpointMixin:
                 # restart.
                 state["warmup_threshold"] = 0
             state["buffer"] = [dict(item) for item in (raw.get("buffer") or []) if isinstance(item, Mapping)]
-            self._scheduler_state[str(key)] = state
+            self._scheduler_state[key] = state
         except (OSError, ValueError, TypeError):
             return
 
-    def _persist_scheduler_state(self, session_key: str | None = None) -> None:
+    def _persist_scheduler_state(self, session_ref: int | str | None = None) -> None:
         with self._scheduler_guard:
-            keys = self._scheduler_state if session_key is None else (session_key,)
+            keys = self._scheduler_state if session_ref is None else (session_ref,)
             for key in keys:
                 state = self._scheduler_state.get(key, {})
                 path = self._scheduler_file(key)
@@ -82,7 +84,7 @@ class CheckpointMixin:
                         continue
                     payload = {
                         "schema_version": 1,
-                        "session_key": key,
+                        "session_ref": key,
                         "state": {
                             **{k: v for k, v in state.items() if k != "context"},
                             "context": dict(state.get("context") or {}),

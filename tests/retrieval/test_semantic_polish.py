@@ -14,8 +14,8 @@ from kylinmemory.scene.storage import ScenarioStore
 
 
 def fact(text, **fields):
-    defaults = dict(content=text, scene_name="通勤", priority=70, type="episodic",
-                    teamId="team", userId="user", agentId="agent", sessionId="chat")
+    defaults = dict(content=text, scene_name="通勤", priority=70, type="fact",
+                    teamId="team", userId="user", agentId="agent")
     return Atom.from_mapping({**defaults, **fields})
 
 
@@ -70,28 +70,31 @@ def test_query_boundaries_leave_index_and_short_queries_intact():
     assert {"的士", "目的", "了解", "了不"} <= set(query_terms("的士目的地，了解了不起"))
 
 
-def test_recent_scene_filters_before_limit_and_deduplicates(tmp_path):
+def test_recent_scene_filters_before_limit_and_deduplicates(tmp_path, l0_db, link_source):
     config = {"cross_session_conflict_detection": False, "conflict_scene_recent_k": 1}
-    with closing(MemoryPipelineManager(tmp_path, config=config)) as pipeline:
-        old = fact("骑车")
+    with closing(MemoryPipelineManager(tmp_path, config=config, l0_db=l0_db)) as pipeline:
+        old = link_source(fact("骑车"), "chat")
         excluded = [fact("散步", **change) for change in [
             {"taskId": "other"}, {"userId": "other"}, {"teamId": "other"},
-            {"agentId": "other"}, {"sessionId": "other"}, {"scene_name": "运动"},
+            {"agentId": "other"}, {"scene_name": "运动"},
             {"valid_from": "2100-01-01T00:00:00Z"}, {"valid_until": "2001-01-01T00:00:00Z"},
         ]]
+        for item in excluded:
+            link_source(item, "chat")
+        excluded.append(link_source(fact("散步"), "other"))
         pipeline.atoms.upsert_many([old, *excluded])
         for query in ("步行", "骑车"):
-            assert [a.id for a in pipeline._conflict_candidates(fact(query))] == [old.id]
-        assert not pipeline._conflict_candidates(old)
+            assert [a.id for a in pipeline._conflict_candidates(fact(query), session_id="chat")] == [old.id]
+        assert not pipeline._conflict_candidates(old, session_id="chat")
         pipeline.conflict_scene_recent_k = 0
-        assert not pipeline._conflict_candidates(fact("步行"))
+        assert not pipeline._conflict_candidates(fact("步行"), session_id="chat")
 
 
 def test_navigation_cap_does_not_mutate_index(tmp_path):
     with closing(ScenarioStore(tmp_path, scope="global")) as store:
         for day, heat in enumerate([9, 1, 1], start=1):
             stamp = f"2026-01-0{day}T00:00:00+00:00"
-            doc = store._scene_document(created=stamp, updated=stamp, summary="摘要", heat=heat, body="正文")
+            doc = store._scene_document(updated=stamp, summary="摘要", heat=heat, body="正文")
             store.write(f"day{day}.md", doc)
         before = store.navigation()
         first, second, footer = store.navigation(max_entries=2).splitlines()

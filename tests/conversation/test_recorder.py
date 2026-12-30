@@ -14,7 +14,7 @@ from kylinmemory.conversation.storage import MemoryDB, SessionDB
 
 def test_l0_capture_is_incremental_sanitized_sqlite_with_local_fts(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
-    key = "team:t|agent:a|session:s1"
+    key = "s1"
     raw = [
         {
             "id": 1,
@@ -41,15 +41,16 @@ def test_l0_capture_is_incremental_sanitized_sqlite_with_local_fts(tmp_path):
         agent_id="a",
         task_id="task",
     )
-    replay = recorder.capture(key, raw, session_id="s1")
+    replay = recorder.capture(key, raw, session_id="s1", team_id="t", user_id="u", agent_id="a", task_id="task")
 
-    assert first.recorded_count == 2
+    assert first.recorded_count == 3
     assert replay.recorded_count == 0
     assert [message["content"] for message in first.messages] == [
         "Keep this fact",
-        "Explanation\n\nDone",
+        "Explanation ```python secret = 1 ``` Done",
+        "tool=unknown internal output",
     ]
-    with sqlite3.connect(tmp_path / "l0_memory.db") as connection:
+    with sqlite3.connect(tmp_path / "memory.db") as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             "SELECT * FROM l0_conversations ORDER BY timestamp"
@@ -60,8 +61,8 @@ def test_l0_capture_is_incremental_sanitized_sqlite_with_local_fts(tmp_path):
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
             )
         }
-    assert [row["message_id"] for row in rows] == [1, 2]
-    assert all(row["session_key"] == key for row in rows)
+    assert [row["message_id"] for row in rows] == [1, 2, 3]
+    assert all(row["session_ref"] == rows[0]["session_ref"] for row in rows)
     assert all(row["recorded_at_ms"] > 0 for row in rows)
     assert {"l0_conversations", "l0_capture_checkpoints", "l0_fts"} <= table_names
     assert not (tmp_path / "conversations").exists()
@@ -71,7 +72,7 @@ def test_l0_capture_is_incremental_sanitized_sqlite_with_local_fts(tmp_path):
 def test_l0_capture_uses_position_slice_and_clean_original_user_text(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
     result = recorder.capture(
-        "scope|session:s1",
+        "s1",
         [
             {"id": 1, "role": "user", "content": "old", "timestamp": 1.0},
             {"id": 2, "role": "assistant", "content": "old reply", "timestamp": 2.0},
@@ -96,7 +97,7 @@ def test_l0_capture_uses_position_slice_and_clean_original_user_text(tmp_path):
 
 def test_l0_query_limit_counts_user_turns_and_excludes_legacy_tools(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
-    key = "scope|session:s1"
+    key = "s1"
     messages = [
         {"id": 1, "role": "user", "content": "First", "timestamp": 1},
         {
@@ -118,29 +119,7 @@ def test_l0_query_limit_counts_user_turns_and_excludes_legacy_tools(tmp_path):
     recorder.capture(key, messages[:2], session_id="s1")
     recorder.capture(key, messages[:4], session_id="s1")
     recorder.capture(key, messages, session_id="s1")
-    with recorder.database._conn:
-        recorder.database._conn.execute(
-            """INSERT INTO l0_conversations (
-                   record_id, message_id, session_key, session_id,
-                   team_id, task_id, user_id, agent_id, role,
-                   message_text, recorded_at, recorded_at_ms, timestamp
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                "legacy-tool",
-                99,
-                key,
-                "s1",
-                "default",
-                "",
-                "default",
-                "default",
-                "tool",
-                "internal output",
-                "2026-01-01T00:00:00Z",
-                1,
-                99,
-            ),
-        )
+    recorder.capture(key, [dict(id=99, role="tool", content="internal output", timestamp=6)], session_id="s1")
 
     assert [
         message["id"] for message in recorder.read_after(key, limit=2)
@@ -151,27 +130,25 @@ def test_l0_message_batch_and_capture_cursor_are_one_transaction(tmp_path):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
     records = [
         {
-            "record_id": "valid",
             "id": 1,
             "role": "user",
             "content": "valid",
             "timestamp": 1,
         },
         {
-            "record_id": "invalid",
-            "id": "not-an-integer",
+            "id": 2,
             "role": "assistant",
             "content": "must roll back",
-            "timestamp": 2,
+            "timestamp": "invalid",
         },
     ]
 
     with pytest.raises(ValueError):
         recorder.database.capture_l0_records(
-            "scope|session:s1", records, initial_cursor=0
+            "s1", records, initial_cursor=0
         )
 
-    with sqlite3.connect(tmp_path / "l0_memory.db") as connection:
+    with sqlite3.connect(tmp_path / "memory.db") as connection:
         assert connection.execute("SELECT COUNT(*) FROM l0_conversations").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM l0_capture_checkpoints").fetchone()[0] == 0
 
@@ -202,19 +179,17 @@ def test_sqlite_l1_reads_oldest_batch_and_aligns_same_ms_boundary(tmp_path, monk
         return [
             {
                 "content": f"Runtime batch {len(batches)}",
-                "type": "work_fact",
+                "type": "fact",
                 "priority": 80,
                 "scene_name": "runtime",
                 "source_message_ids": [messages[0]["id"]],
                 "metadata": {},
-                "timestamps": [],
             }
         ]
 
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_dedup": False,
             "enable_warmup": False,
@@ -227,16 +202,16 @@ def test_sqlite_l1_reads_oldest_batch_and_aligns_same_ms_boundary(tmp_path, monk
         extractor=extract,
         l0_reader=read_after,
     )
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
     backlog_schedules = []
     monkeypatch.setattr(
         manager,
         "_schedule_idle_flush",
-        lambda session_key, **kwargs: backlog_schedules.append((session_key, kwargs.get("delay"))),
+        lambda session_ref, **kwargs: backlog_schedules.append((session_ref, kwargs.get("delay"))),
     )
     manager.notify_conversation(
-        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code"
+        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent"
     )
 
     first = manager.flush_conversation(key)
@@ -332,7 +307,7 @@ def test_sqlite_l1_batch_limits_count_user_turns_not_assistant_rows(
         extractor=extract,
         l0_reader=read_after,
     )
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     manager._scheduler_state[key] = manager._new_scheduler_state()
     manager._scheduler_state[key]["conversation_count"] = 1
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
@@ -363,7 +338,6 @@ def test_sqlite_l1_uses_memorycore_warmup_idle_and_boundary_timing(tmp_path, mon
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_warmup": True,
             "every_n_conversations": 5,
@@ -373,17 +347,17 @@ def test_sqlite_l1_uses_memorycore_warmup_idle_and_boundary_timing(tmp_path, mon
         extractor=extract,
         l0_reader=read_after,
     )
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
 
-    def schedule(session_key, **kwargs):
+    def schedule(session_ref, **kwargs):
         if kwargs.get("delay") == 0:
             manager.flush_conversation(
-                session_key,
+                session_ref,
                 **{name: value for name, value in kwargs.items() if name != "delay"},
             )
         else:
-            idle_resets.append((session_key, kwargs.get("delay")))
+            idle_resets.append((session_ref, kwargs.get("delay")))
 
     monkeypatch.setattr(manager, "_schedule_idle_flush", schedule)
 
@@ -403,7 +377,7 @@ def test_sqlite_l1_uses_memorycore_warmup_idle_and_boundary_timing(tmp_path, mon
             }
         )
         manager.notify_conversation(
-            key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code"
+            key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent"
         )
 
     # Warm-up threshold 1 runs immediately; threshold 2 resets idle after its
@@ -415,9 +389,9 @@ def test_sqlite_l1_uses_memorycore_warmup_idle_and_boundary_timing(tmp_path, mon
     # A real session boundary flushes residual rows even below threshold.
     rows.append({**rows[-1], "id": 4, "content": "Runtime fact 4", "recorded_at_ms": 40})
     manager.notify_conversation(
-        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code"
+        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent"
     )
-    result = manager.flush_session(key, session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code")
+    result = manager.flush_session(key, session_id="s1", team_id="team", user_id="user", agent_id="agent")
 
     assert result["scheduler_seen"] is True
     assert batches[-1] == [4]
@@ -459,7 +433,6 @@ def test_every_three_warmup_counts_only_users_and_reaches_steady_cadence(
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "chat",
             "embedding": {"mode": "disabled"},
             "enable_warmup": True,
             "every_n_conversations": 3,
@@ -469,13 +442,13 @@ def test_every_three_warmup_counts_only_users_and_reaches_steady_cadence(
         extractor=extract,
         l0_reader=read_after,
     )
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
 
-    def schedule(session_key, **kwargs):
+    def schedule(session_ref, **kwargs):
         if kwargs.get("delay") == 0:
             manager.flush_conversation(
-                session_key,
+                session_ref,
                 **{
                     name: value
                     for name, value in kwargs.items()
@@ -534,7 +507,6 @@ def test_every_three_warmup_counts_only_users_and_reaches_steady_cadence(
             team_id="team",
             user_id="user",
             agent_id="agent",
-            mode="chat",
         )
 
     assert [
@@ -555,7 +527,7 @@ def test_every_three_warmup_counts_only_users_and_reaches_steady_cadence(
 def test_resume_rebuilds_six_pending_user_turns_and_runs_threshold_now(
     tmp_path, monkeypatch
 ):
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     rows = [
         {
             "id": message_id,
@@ -594,8 +566,8 @@ def test_resume_rebuilds_six_pending_user_turns_and_runs_threshold_now(
     monkeypatch.setattr(
         manager,
         "_schedule_idle_flush",
-        lambda session_key, **kwargs: scheduled.append(
-            (session_key, kwargs.get("delay"), kwargs)
+        lambda session_ref, **kwargs: scheduled.append(
+            (session_ref, kwargs.get("delay"), kwargs)
         ),
     )
 
@@ -631,7 +603,6 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
     manager = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "chat",
             "embedding": {"mode": "disabled"},
             "enable_warmup": True,
             "every_n_conversations": 2,
@@ -641,14 +612,14 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
         extractor=extract,
         l0_reader=read_after,
     )
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     idle_resets = []
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
 
-    def schedule(session_key, **kwargs):
+    def schedule(session_ref, **kwargs):
         if kwargs.get("delay") == 0:
             manager.flush_conversation(
-                session_key,
+                session_ref,
                 **{
                     name: value
                     for name, value in kwargs.items()
@@ -656,7 +627,7 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
                 },
             )
         else:
-            idle_resets.append(session_key)
+            idle_resets.append(session_ref)
 
     monkeypatch.setattr(manager, "_schedule_idle_flush", schedule)
 
@@ -690,7 +661,6 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
             team_id="team",
             user_id="user",
             agent_id="agent",
-            mode="chat",
         )
 
     assert idle_resets == [key]
@@ -705,7 +675,7 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
 def test_every_two_conversations_ignores_stale_warmup_checkpoint(
     tmp_path, monkeypatch
 ):
-    key = "team:team|agent:agent|session:s1"
+    key = 1
     manager = MemoryPipelineManager(
         tmp_path,
         config={
@@ -722,7 +692,7 @@ def test_every_two_conversations_ignores_stale_warmup_checkpoint(
     checkpoint["last_l1_cursor"] = 10
     manager._scheduler_file(key).write_text(
         json.dumps(
-            {"schema_version": 1, "session_key": key, "state": checkpoint}
+            {"schema_version": 1, "session_ref": key, "state": checkpoint}
         ),
         encoding="utf-8",
     )
@@ -730,7 +700,7 @@ def test_every_two_conversations_ignores_stale_warmup_checkpoint(
     monkeypatch.setattr(
         manager,
         "_schedule_idle_flush",
-        lambda session_key, **kwargs: immediate.append(kwargs.get("delay")),
+        lambda session_ref, **kwargs: immediate.append(kwargs.get("delay")),
     )
 
     manager.resume_scheduled_work(key)
@@ -752,14 +722,13 @@ def test_every_two_conversations_ignores_stale_warmup_checkpoint(
 
 def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, monkeypatch):
     class Extractor:
-        def extract(self, messages, *, session_id="", mode="code"):
+        def extract(self, messages, *, session_id=""):
             return SimpleNamespace(memories=[])
 
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
     pipeline = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_warmup": False,
             "every_n_conversations": 5,
@@ -807,7 +776,7 @@ def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, m
     assert pipeline._scheduler_state[key]["buffer"] == []
     assert scheduled == [(key, None)]
     assert [message["id"] for message in recorder.read_after(key)] == [41, 42]
-    with sqlite3.connect(tmp_path / "l0_memory.db") as connection:
+    with sqlite3.connect(tmp_path / "memory.db") as connection:
         l0_tables = {
             row[0]
             for row in connection.execute(
@@ -816,12 +785,8 @@ def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, m
             )
         }
     assert {"l0_conversations", "l0_capture_checkpoints", "l0_fts"} <= l0_tables
-    with sqlite3.connect(tmp_path / "vectors.db") as connection:
-        table_names = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-    assert not any(name.startswith("l0") for name in table_names)
+    assert not (tmp_path / "vectors.db").exists()
+    assert pipeline.atoms.db_path == recorder.database.db_path
     pipeline._scheduler_state[key]["conversation_count"] = 0
     provider.shutdown()
 
@@ -868,7 +833,7 @@ def test_boundary_only_host_captures_l0_before_l1(tmp_path, monkeypatch):
     seen = []
 
     class Extractor:
-        def extract(self, messages, *, session_id="", mode="code"):
+        def extract(self, messages, *, session_id=""):
             seen.append([message["id"] for message in messages])
             return SimpleNamespace(memories=[])
 
@@ -876,7 +841,6 @@ def test_boundary_only_host_captures_l0_before_l1(tmp_path, monkeypatch):
     pipeline = MemoryPipelineManager(
         tmp_path,
         config={
-            "prompt_mode": "code",
             "embedding": {"mode": "disabled"},
             "enable_warmup": False,
             "every_n_conversations": 5,
@@ -928,7 +892,7 @@ def test_boundary_only_host_captures_l0_before_l1(tmp_path, monkeypatch):
 
 def test_l1_recorded_at_cursor_survives_pipeline_restart(tmp_path, monkeypatch):
     recorder = L0Recorder(tmp_path, plugin_start_ms=0)
-    key = "team:team|agent:agent|session:s1"
+    key = recorder.database.session_ref("s1", ("team", "user", "agent", ""))
     extracted = []
 
     def extractor(messages, **_kwargs):
@@ -936,7 +900,6 @@ def test_l1_recorded_at_cursor_survives_pipeline_restart(tmp_path, monkeypatch):
         return []
 
     config = {
-        "prompt_mode": "code",
         "embedding": {"mode": "disabled"},
         "enable_warmup": False,
         "every_n_conversations": 5,
@@ -957,7 +920,7 @@ def test_l1_recorded_at_cursor_survives_pipeline_restart(tmp_path, monkeypatch):
         agent_id="agent",
     )
     first.notify_conversation(
-        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code"
+        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent"
     )
     first.flush_conversation(key)
     first._scheduler_state[key]["l2_pending"] = 0
@@ -978,7 +941,7 @@ def test_l1_recorded_at_cursor_survives_pipeline_restart(tmp_path, monkeypatch):
     monkeypatch.setattr(second, "_schedule_l2_flush", lambda *args, **kwargs: None)
     second.resume_scheduled_work(key)
     second.notify_conversation(
-        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent", mode="code"
+        key, [], session_id="s1", team_id="team", user_id="user", agent_id="agent"
     )
     second.flush_conversation(key)
 

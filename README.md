@@ -13,6 +13,8 @@
 - **关联检索**　结合关键词、实体和日期查找记忆，还能沿事实之间的关联补充背景。默认在本地运行，无需向量服务。
 - **来源追溯**　为提取的事实保留来源消息编号，可回查原话和时间，核对记录是否准确。
 
+内置会话、L0 和 L1 共用 `memory.db`。新版请使用新数据目录，旧库不会自动迁移。详见[存储说明](docs/usage.md#记忆层与存储)。
+
 ## 快速上手
 
 运行环境需要 **Python 3.11+**。可选择 Hermes 插件或 MCP 客户端运行。
@@ -42,13 +44,12 @@ MCP 通过 `context` 读取相关记忆，通过 `observe` 保存对话。助手
 
 ## 快捷设置
 
-插件用户修改助手的 `config.yaml`，独立使用时默认修改 `~/.kylinmemory/config.yaml`。下面是默认值，只改需要的项即可。
+日常对话和项目工作可以在同一轮对话中提取，无需切换模式。插件用户修改助手的 `config.yaml`，独立使用时默认修改 `~/.kylinmemory/config.yaml`。下面是默认值，只改需要的项即可。
 
 ```yaml
 memory:
   atom:
-    prompt_mode: chat          # 日常对话用 chat，编程助手用 code
-    every_n_conversations: 3   # 每 3 轮触发一次记忆提取
+    every_n_conversations: 5   # 预热结束后每 5 轮触发一次记忆提取
     retrieval:
       top_k: 2                 # 回答前最多查找 2 条事实
       enable_l0_recall: true   # 改为 false，检索时不查对话原文
