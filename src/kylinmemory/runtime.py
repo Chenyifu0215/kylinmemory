@@ -350,7 +350,8 @@ class MemorySystem:
     def scenes(self):
         if not self.provider or self._is_child:
             return []
-        return [entry.as_dict() for entry in self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).index()]
+        return [entry.as_dict() for entry in self.provider._pipeline.current_scenes(
+            team_id=self.team_id, agent_id=self.agent_id, user_id=self.provider.user_key, task_id=self.task_id)]
 
     @scoped
     def read_scene(self, filename: str):
@@ -358,7 +359,8 @@ class MemorySystem:
             raise PermissionError('Shared scene files are unavailable in task handles')
         if not self.provider:
             raise RuntimeError('Local memory is disabled')
-        return self.provider._pipeline.scene_store(team_id=self.team_id, agent_id=self.agent_id).read(filename)
+        return self.provider._pipeline.read_scoped_scene(filename, team_id=self.team_id, agent_id=self.agent_id,
+                                                        user_id=self.provider.user_key, task_id=self.task_id)
 
     def _skill_scene(self, filename):
         if not self.provider:

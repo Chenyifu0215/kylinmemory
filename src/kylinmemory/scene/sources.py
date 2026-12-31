@@ -41,7 +41,7 @@ class SceneSourcesMixin:
         messages, snapshot, expired = [], [], []
         for row in rows:
             token = (row["id"], row["profile_group"], row["updated_time"])
-            if row["expired"] or row["profile_group"] not in PROFILE_GROUPS:
+            if row["expired"] or not set(row["profile_group"].split(",")) <= PROFILE_GROUPS:
                 expired.append(token)
                 continue
             snapshot.append(token)
@@ -67,36 +67,35 @@ class SceneSourcesMixin:
             inputs = [ref for ref in batch["input_refs"] if ref.removeprefix("l1:") not in failed]
             self._generation_log("l3", inputs, output_refs, scope=batch["scope"])
 
-    def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
-                               user_id: str, task_id: str, **_scope: Any) -> list[str]:
-        """Rank only scenes backed entirely by current, in-scope atoms."""
-        from kylinmemory.memory.tools import safe_text
-
+    def current_scenes(self, *, team_id, agent_id, user_id, task_id, query=None):
+        """Use the same revision checks for navigation, listings and ranked recall."""
         scope = normalize_scope(team_id, agent_id, user_id)
         with self._locks[scope]:
             provenance = self._scene_atom_provenance(scope)
             if not provenance:
                 return []
             store = self.scene_store(team_id=team_id, agent_id=agent_id, user_id=user_id)
-            expected = (team_id, agent_id, user_id, task_id)
-            now = utc_iso()
 
             def allowed(entry):
                 try:
-                    content = store.read_listed(entry.filename)
+                    content, _ = self.scoped_scene_sources(
+                        entry.filename, team_id=team_id, agent_id=agent_id, user_id=user_id, task_id=task_id,
+                        provenance=provenance)
+                    return store._parse_meta_text(entry.filename, content) == entry
                 except (OSError, ValueError):
                     return False
-                if store._parse_meta_text(entry.filename, content) != entry:
-                    return False
-                ids = self._scene_source_ids(provenance, entry.filename, content)
-                atoms = self.atoms.get_many(sorted(ids))
-                return (bool(ids) and len(atoms) == len(ids) and all(
-                    (a.teamId, a.agentId, a.userId, a.taskId) == expected and a.active_at(now)
-                    for a in atoms
-                ))
 
-            return [safe_text(f"{e.filename}: {e.summary}", 350)
-                    for e in store.search_summaries(query, limit=2, allowed=allowed)]
+            if query is None:
+                return [entry for entry in store.index() if allowed(entry)]
+            return store.search_summaries(query, limit=2, allowed=allowed)
+
+    def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
+                               user_id: str, task_id: str, **_scope: Any) -> list[str]:
+        from kylinmemory.memory.tools import safe_text
+
+        entries = self.current_scenes(query=query, team_id=team_id, agent_id=agent_id,
+                                      user_id=user_id, task_id=task_id)
+        return [safe_text(f"{e.filename}: {e.summary}", 350) for e in entries]
 
     def read_scoped_scene(self, filename: str, *, team_id: str, agent_id: str,
                           user_id: str, task_id: str, **_scope: Any) -> str:
@@ -106,7 +105,7 @@ class SceneSourcesMixin:
         return content
 
     def scoped_scene_sources(self, filename: str, *, team_id: str, agent_id: str,
-                             user_id: str, task_id: str) -> tuple[str, list[Atom]]:
+                             user_id: str, task_id: str, provenance=None) -> tuple[str, list[Atom]]:
         """Return the exact document used to resolve its source Atoms."""
         if not isinstance(filename, str):
             raise ValueError("invalid scene filename")
@@ -114,9 +113,13 @@ class SceneSourcesMixin:
         with self._locks[scope]:
             store = self.scene_store(team_id=team_id, agent_id=agent_id, user_id=user_id)
             content = store.read_listed(filename)
-            ids = self._scene_source_ids(self._scene_atom_provenance(scope), filename, content)
+            if provenance is None:
+                provenance = self._scene_atom_provenance(scope)
+            ids = self._scene_source_ids(provenance, filename, content)
+            now = utc_iso()
             atoms = self.atoms.get_many(sorted(ids))
-            if not ids or len(atoms) != len(ids) or any(
+            if not ids or len(atoms) != len(ids) or not self._matches_revision(scope, filename, content, atoms) or any(
+                a.superseded_by or not a.active_at(now) or
                 (a.teamId, a.agentId, a.userId, a.taskId) != (team_id, agent_id, user_id, task_id)
                 for a in atoms
             ):

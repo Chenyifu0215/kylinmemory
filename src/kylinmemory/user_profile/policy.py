@@ -116,6 +116,8 @@ def apply_updates(
                 result.deleted.append(update.path)
                 continue
 
+        quote = update.evidence_quote.strip()
+        source = Evidence(quote=quote, observed_at=timestamp, atom_id=update._atom_id)
         if existing:
             same = _same_value(existing.value, value)
             protected = existing.source in {"onboarding", "explicit"}
@@ -128,14 +130,15 @@ def apply_updates(
             if same and not stronger:
                 # Reconfirmation refreshes decay without weakening provenance.
                 existing.updated_at = timestamp
-                if not existing.evidence and (update.explicit or not protected):
-                    existing.evidence.append(Evidence(quote=update.evidence_quote.strip(), observed_at=timestamp))
+                new_link = source.atom_id and all(e.atom_id != source.atom_id for e in existing.evidence)
+                if (not existing.evidence or new_link) and (update.explicit or not protected):
+                    prior = [item for item in existing.evidence if item.quote != quote]
+                    existing.evidence = prior[-9:] + [source]
                 result.applied.append(update.path)
                 continue
 
-        quote = update.evidence_quote.strip()
         evidence = [item for item in existing.evidence if item.quote != quote] if existing else []
-        evidence = evidence[-9:] + [Evidence(quote=quote, observed_at=timestamp)]
+        evidence = evidence[-9:] + [source]
         profile.entries[update.path] = ProfileEntry(
             value=value,
             confidence=1.0 if update.explicit else update.confidence,

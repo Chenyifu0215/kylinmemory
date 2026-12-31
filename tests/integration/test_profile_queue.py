@@ -109,6 +109,72 @@ def flush_l1(mem):
     assert result["success"]
 
 
+def test_acknowledged_profile_follows_tool_and_automatic_replacements(tmp_path):
+    class NameModel(ProfileModel):
+        def create(self, **kwargs):
+            result = super().create(**kwargs)
+            fn = result.choices[0].message.tool_calls[0].function
+            if fn.name == PROFILE_EXTRACTION_TOOL_NAME:
+                row = json.loads(kwargs["messages"][1]["content"])["messages"][0]
+                assert row["profile_group"] == "basic"
+                data = json.loads(fn.arguments)
+                data["updates"][0].update(value=row["content"][-3:-1], evidence_quote=row["content"],
+                                          atom_id="untrusted")
+                fn.arguments = json.dumps(data)
+            return result
+
+    def entry(mem):
+        runtime = mem.agent._user_profile_runtime
+        return runtime.service.store.load(runtime.user_id).entries["basic.preferred_name"]
+
+    model = NameModel()
+    with system(tmp_path, model) as mem:
+        mem.observe("叫我小王")
+        mem.commit()
+        old = entry(mem).evidence[-1].atom_id
+        assert mem.provider._pipeline.atoms.get(old).type == "persona"
+        assert not mem.provider.prepare_profile_sources()["messages"]
+
+    with system(tmp_path, model) as mem:
+        support = mem.observe("请改为小李")["message_ids"][0]
+        args = dict(action="correct", atom_id=old, content="用户希望被称呼为小李。")
+        reply = json.loads(mem.provider.handle_tool_call(
+            "memory_manage", args, user_authorized=True, correction_message_id=support))
+        assert reply["ok"] and entry(mem).value == "小李"
+        assert entry(mem).evidence[-1].atom_id == reply["atom_id"]
+        assert not mem.provider.prepare_profile_sources()["messages"]
+        assert len(model.profiles) == 2 and old not in str(model.profiles)
+
+        pipeline = mem.provider._pipeline
+        prior = pipeline.atoms.get(reply["atom_id"])
+        incoming = Atom.from_mapping(dict(prior.as_dict(), id="new-name", content="用户希望被称呼为小陈。"))
+        pipeline._apply_decisions([(incoming, [prior])],
+                                  [dict(record_id=incoming.id, action="update", target_ids=[prior.id])])
+        rows = mem.provider.prepare_profile_sources()["messages"]
+        assert [(row["source_ref"], row["profile_group"]) for row in rows] == [(incoming.id, "basic")]
+        mem.provider._drain_if_due(force=True)
+        assert entry(mem).value == "小陈" and entry(mem).evidence[-1].atom_id == incoming.id
+
+
+def test_same_value_tracks_latest_source_only_for_its_owner(tmp_path):
+    with system(tmp_path, ProfileModel()) as mem:
+        runtime = mem.agent._user_profile_runtime
+        quote = "用户希望被称呼为小王。"
+        first = enqueue(mem, quote, "basic")
+        mem.provider._drain_if_due(force=True)
+        latest = enqueue(mem, quote, "basic")
+        mem.provider._drain_if_due(force=True)
+        profile = runtime.service.store.load(runtime.user_id)
+        evidence = profile.entries["basic.preferred_name"].evidence
+        assert [item.atom_id for item in evidence] == [latest.id]
+        assert runtime.groups_for_atoms(runtime.user_id, [latest.id]) == {"basic"}
+        assert runtime.groups_for_atoms(runtime.user_id, [first.id]) == set()
+        assert runtime.groups_for_atoms("other", [latest.id]) == set()
+        evidence[0].atom_id = ""
+        runtime.service.store.save(profile)
+        assert runtime.groups_for_atoms(runtime.user_id, [latest.id]) == set()
+
+
 def test_five_signals_are_processed_once(tmp_path):
     model = ProfileModel()
     with system(tmp_path, model) as mem:
@@ -324,3 +390,119 @@ def test_pending_upgrade_and_stale_failure_snapshot(tmp_path):
         assert manager.atoms.confirm(old, profile_group="life")
         manager.acknowledge_profile_sources(snapshot)
         assert batch(manager)["failures"] == {old.id: 0}
+
+
+def test_confirmation_and_verbatim_merge_only_relink(tmp_path):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        store = mem.provider._pipeline.atoms
+        first = enqueue(mem, "骑行")
+        mem.commit()
+        assert store.confirm(first, profile_group="interests")
+        replacement = Atom.from_mapping(dict(first.as_dict(), id="duplicate"))
+        store.upsert(replacement, replace_ids=[first.id], profile_group="interests")
+        assert not mem.provider.prepare_profile_sources()["messages"]
+        rt = mem.agent._user_profile_runtime
+        entry = rt.service.profile(rt.user_id).entries["interests.items"]
+        assert [e.atom_id for e in entry.evidence] == [replacement.id]
+        assert len(model.profiles) == 1
+        assert store.delete(replacement.id)
+        assert "骑行" not in rt.profile_prompt()
+        assert not mem.provider.prepare_profile_sources()["messages"]
+
+
+def test_withdrawal_rebuilds_only_from_survivors_and_recovers_after_restart(tmp_path):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        first, second = enqueue(mem, "篮球"), enqueue(mem, "网球")
+        mem.commit()
+        rt = mem.agent._user_profile_runtime
+        store = mem.provider._pipeline.atoms
+        assert store.expire(first.id)
+        assert "篮球" not in rt.profile_prompt()
+        assert mem.provider.prepare_profile_sources()["input_refs"] == ["l1:" + second.id]
+        mem.commit()
+        assert model.profiles[-1] == ["网球"]
+        assert "网球" in rt.profile_prompt()
+        # Simulate an L1-only writer while the profile owner is offline.
+        store.profile_owner = None
+        third = Atom.from_mapping(dict(second.as_dict(), id="third", content="排球"))
+        store.upsert(third, replace_ids=[second.id])
+    with system(tmp_path, model) as mem:
+        rt = mem.agent._user_profile_runtime
+        assert "排球" in rt.profile_prompt() and "网球" not in rt.profile_prompt()
+        assert mem.provider._pipeline.atoms.expire(third.id)
+        assert "interests.items" not in rt.service.profile(rt.user_id).entries
+        assert len(model.profiles) == 3
+
+
+def test_clock_expiry_and_in_place_edit(tmp_path, monkeypatch):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        rt = mem.agent._user_profile_runtime
+        store = mem.provider._pipeline.atoms
+        old = enqueue(mem, "笛子")
+        mem.commit()
+        store.atomic_update(old.id, dict(content="钢琴", source_message_ids=[1],
+                                         valid_until="2099-01-01T00:00:00Z"))
+        assert "笛子" not in rt.profile_prompt()
+        mem.commit()
+        assert "钢琴" in rt.profile_prompt()
+        monkeypatch.setattr("kylinmemory.user_profile.links.utc_iso", lambda: "2100-01-01T00:00:00Z")
+        assert "钢琴" not in rt.profile_prompt()
+        assert len(model.profiles) == 2
+
+
+def test_merge_rebuilds_multiple_groups_from_one_source(tmp_path):
+    class MultiModel(ProfileModel):
+        def create(self, **kwargs):
+            self.profiles.append(kwargs)
+            updates = []
+            for row in json.loads(kwargs["messages"][-1]["content"])["messages"]:
+                for group, path in [("interests", "interests.items"), ("basic", "basic.preferred_name")]:
+                    if group in row["profile_group"]:
+                        updates.append(dict(source_id=row["source_id"], path=path, action="upsert",
+                                            value=["滑雪"] if group == "interests" else "老王",
+                                            explicit=True, confidence=1, evidence_quote=row["content"]))
+            return response(PROFILE_EXTRACTION_TOOL_NAME, dict(updates=updates))
+
+    model = MultiModel()
+    with system(tmp_path, model) as mem:
+        first, second = enqueue(mem, "滑雪"), enqueue(mem, "老王", "basic")
+        mem.commit()
+        store = mem.provider._pipeline.atoms
+        merged = Atom.from_mapping(dict(first.as_dict(), id="merged", content="老王喜欢滑雪"))
+        store.upsert(merged, replace_ids=[first.id, second.id], profile_group="basic")
+        assert len(mem.provider.prepare_profile_sources()["messages"]) == 1
+        assert mem.commit()["profile"]["applied"] == 2
+        rt = mem.agent._user_profile_runtime
+        assert rt.groups_for_atoms(rt.user_id, [merged.id]) == {"interests", "basic"}
+        assert not rt.groups_for_atoms(rt.user_id, [first.id, second.id])
+        assert len(model.profiles) == 2
+
+
+def test_failed_rebuild_never_injects_withdrawn_fact(tmp_path):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        old = enqueue(mem, "足球")
+        mem.commit()
+        store = mem.provider._pipeline.atoms
+        new = Atom.from_mapping(dict(old.as_dict(), id="offline", content="断网"))
+        store.upsert(new, replace_ids=[old.id])
+        assert mem.commit()["profile"]["status"] == "failed"
+        assert "足球" not in mem.agent._user_profile_runtime.profile_prompt()
+        assert mem.provider.prepare_profile_sources()["failures"] == {new.id: 0}
+
+
+def test_pending_merge_keeps_all_groups_and_protects_boundaries(tmp_path):
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        store = manager.atoms
+        a = store.upsert(fact(1), profile_group="life")
+        b = store.upsert(fact(2), profile_group="boundaries")
+        merged = store.upsert(fact(3), replace_ids=[a.id, b.id], profile_group="basic")
+        for i in range(4):
+            snapshot = batch(manager)
+            assert snapshot["failures"] == {merged.id: i}
+            assert snapshot["messages"][0]["profile_group"] == "basic,boundaries,life"
+            snapshot["failed_refs"] = [merged.id]
+            manager.acknowledge_profile_sources(snapshot)

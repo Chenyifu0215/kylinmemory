@@ -483,6 +483,17 @@ class SchedulingMixin:
             written.extend(str(value) for value in result.get("written", ()))
         return {"success": True, "written": written, "skipped": not bool(written)}
 
+    def request_scene_refresh(self, session_ref, **context):
+        """Use the existing L2 timer and checkpoint for corrections outside L1 extraction."""
+        with self._scheduler_guard:
+            if self._closed or self._closing:
+                return
+            state = self._scheduler_state.setdefault(session_ref, self._new_scheduler_state())
+            state["l2_pending"] = 1
+            state["context"] = {**state["context"], **context}
+            self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
+            self._persist_scheduler_state(session_ref)
+
     def _schedule_l2_flush(self, session_ref: int | str, *, source: str, **kwargs: Any) -> None:
         with self._scheduler_guard:
             if self._closing or self._closed or (self.l2_max_interval_seconds <= 0 and source == "max-interval"):
@@ -532,9 +543,10 @@ class SchedulingMixin:
         result = self.consolidate(
             team_id=str(context.get("team_id") or ""), agent_id=str(context.get("agent_id") or ""),
             user_id=str(context.get("user_id") or ""), session_id=str(context.get("session_id") or session_ref),
+            task_id=context.get("task_id"),
         )
         with self._scheduler_guard:
-            if result.get("deferred"):
+            if result.get("deferred") or not result.get("success"):
                 # Keep the checkpoint for a later session with a consolidator.
                 state["l2_pending"] = 1
             elif result.get("success"):

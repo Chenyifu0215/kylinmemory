@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from .schema import ALLOWED_PATHS, Lifecycle, STORED_PATHS
 
@@ -27,6 +27,7 @@ class InteractionMessage(BaseModel):
 
 
 class Evidence(BaseModel):
+    atom_id: str = ""
     quote: Annotated[str, Field(min_length=1, max_length=2_000)]
     observed_at: datetime = Field(default_factory=utc_now)
 
@@ -66,6 +67,8 @@ class UserProfile(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
+    # Set only after matching the model's short source number to a trusted L1 row.
+    _atom_id: str = PrivateAttr(default="")
     action: Literal["upsert", "append", "remove", "delete"] = "upsert"
     path: str
     value: ProfileValue | None = None

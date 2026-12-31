@@ -141,7 +141,7 @@ CONSOLIDATION_INSTRUCTIONS = """只调用一次 submit_user_profile_updates，�
 {schema}"""
 
 
-LAYERED_MEMORY_SOURCE_INSTRUCTIONS = """本次输入：已持久化的分层记忆。source=l1 是唯一的事实来源。每条更新填写对应消息的 source_id，字段须属于该消息的 profile_group，逐字引用其 content。旧画像只供比对。
+LAYERED_MEMORY_SOURCE_INSTRUCTIONS = """本次输入：已持久化的分层记忆。source=l1 是唯一的事实来源。每条更新填写对应消息的 source_id，字段须属于该消息的 profile_group（多组时逐组判断），逐字引用其 content。旧画像只供比对。
 """
 
 
@@ -174,7 +174,7 @@ def _evidence_messages(
 ) -> list[InteractionMessage]:
     if _is_layered_memory(messages):
         return [message for message in messages
-                if message.source == "l1" and message.profile_group in PROFILE_GROUPS]
+                if message.source == "l1" and set(message.profile_group.split(",")) <= PROFILE_GROUPS]
     return [message for message in messages if message.role == "user"]
 
 
@@ -361,12 +361,13 @@ class OpenAICompatibleProfileExtractor:
         )
 
     def _routed_chunk(self, user_id, chunk, profile):
-        groups = {m.profile_group for m in chunk}
+        groups = {g for m in chunk for g in m.profile_group.split(",")}
         payload = {
             "_paths": _paths_for_groups(groups),
             "_sources": chunk,
             "current_profile": _profile_payload(profile, groups),
-            "messages": [dict(source_id=i, source="l1", content=m.content, profile_group=m.profile_group)
+            "messages": [dict(source_id=i, source="l1", content=m.content,
+                              profile_group=m.profile_group.split(",") if "," in m.profile_group else m.profile_group)
                          for i, m in enumerate(chunk, 1)],
         }
         try:
@@ -672,23 +673,25 @@ def _validate_routed_updates(items, sources):
             continue
         source = sources[number - 1]
         ref = source.source_ref
-        if raw.get("action") in ("delete", "remove") or source.profile_group == "boundaries":
+        if raw.get("action") in ("delete", "remove") or "boundaries" in source.profile_group.split(","):
             protected.add(ref)
         try:
             if not ProfileUpdate.model_fields.keys() <= raw.keys():
                 raise ValueError("incomplete update")
             update = ProfileUpdate.model_validate(raw, strict=True)
             if (not update.evidence_quote.strip() or update.evidence_quote.strip() not in source.content
-                    or update.path.split(".", 1)[0] != source.profile_group
+                    or update.path.split(".", 1)[0] not in source.profile_group.split(",")
                     or (update.action == "delete") != (update.value is None)
                     or (update.action in ("append", "remove") and
                         (not isinstance(update.value, list) or not update.value))
-                    or (not update.explicit and (update.action != "upsert" or source.profile_group == "boundaries"
+                    or (not update.explicit and (update.action != "upsert" or update.path.startswith("boundaries.")
                                                 or update.path == "interaction.preferences"))):
                 raise ValueError("invalid routed update")
         except (TypeError, ValueError):
             failed.add(ref)
             continue
+        if source.source == "l1":
+            update._atom_id = ref
         valid.append((number, ref, update))
     if failed:
         logger.warning("Invalid L3 updates for %d source(s); retaining affected evidence", len(failed))
@@ -808,12 +811,15 @@ def _validated_updates(
 def _deduplicate_updates(updates: Sequence[ProfileUpdate]) -> list[ProfileUpdate]:
     deduplicated: list[ProfileUpdate] = []
     # A -> B -> A is meaningful, especially for append/remove/append.
-    last: dict[str, str] = {}
+    last: dict[str, int] = {}
     for update in updates:
-        key = update.model_dump_json()
-        if last.get(update.path) != key:
-            deduplicated.append(update)
-            last[update.path] = key
+        previous = last.get(update.path)
+        if previous is not None and deduplicated[previous].model_dump() == update.model_dump():
+            # Preserve the latest trusted source when identical facts are collapsed.
+            deduplicated[previous] = update
+            continue
+        last[update.path] = len(deduplicated)
+        deduplicated.append(update)
     return deduplicated
 
 
@@ -896,8 +902,10 @@ def _validated_consolidated_updates(
         if not evidence_supporting:
             continue
         if update.action in {"append", "remove"}:
-            if update in evidence_supporting:
-                validated.append(update)
+            for candidate in reversed(evidence_supporting):
+                if candidate.model_dump() == update.model_dump():
+                    validated.append(candidate)
+                    break
             continue
         contributors = supporting
         if update.action == "upsert":
@@ -908,6 +916,7 @@ def _validated_consolidated_updates(
             continue
         if update.confidence > min(candidate.confidence for candidate in contributors):
             continue
+        update._atom_id = evidence_supporting[-1]._atom_id
         validated.append(update)
     return validated
 

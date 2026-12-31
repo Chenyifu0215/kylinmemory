@@ -22,6 +22,8 @@ def compact_document(profile: UserProfile) -> dict:
             del entry["evidence"]
         else:
             for item in entry["evidence"]:
+                if not item["atom_id"]:
+                    del item["atom_id"]
                 if item["observed_at"] == entry["updated_at"]:
                     del item["observed_at"]
     return document

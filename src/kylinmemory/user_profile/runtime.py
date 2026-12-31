@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import sqlite3
 import time
 from contextlib import nullcontext
 from threading import RLock
@@ -18,6 +19,10 @@ from kylinmemory.user_profile import (
     ProfileService,
 )
 from kylinmemory.user_profile.identity import pseudonymous_user_id
+from kylinmemory.user_profile.links import reconcile
+from kylinmemory.user_profile.policy import effective_profile
+from kylinmemory.user_profile.prompting import render_profile_prompt
+from kylinmemory.user_profile.storage import ProfileDependencyError, ProfileNotFoundError
 
 
 if TYPE_CHECKING:
@@ -44,6 +49,8 @@ class RuntimeUserProfile:
         extractor_factory: Callable[[], OpenAICompatibleProfileExtractor | None] | None = None,
     ) -> None:
         self.queue_lock = RLock()
+        self.atoms = None
+        self.writable = False
         self.urgent_pending = False
         self.failed_refs = set()
         self.protected_refs = set()
@@ -58,16 +65,41 @@ class RuntimeUserProfile:
         self.last_observation: dict[str, Any] | None = None
         self._extractor_factory = extractor_factory
 
+    def groups_for_atoms(self, user_id: str, atom_ids: list[str]) -> set[str]:
+        """Read-only check for redundant extraction on confirmation or exact merge."""
+        if user_id != self.user_id:
+            return set()
+        try:
+            profile = self.service.store.load(user_id)
+        except (ProfileNotFoundError, OSError, ValueError, ProfileDependencyError):
+            return set()
+        return {path.split(".", 1)[0] for path, entry in profile.entries.items()
+                if not entry.archived and any(e.atom_id in atom_ids for e in entry.evidence)}
+
+    def _sync(self, profile, **changes):
+        if self.atoms and reconcile(profile, self.atoms, writable=self.writable, **changes) and self.writable:
+            self.service.store.save(profile)
+
+    def sync_links(self, **changes):
+        if self.atoms is None:
+            return
+        with self.queue_lock:
+            try:
+                self._sync(self.service.store.load(self.user_id), **changes)
+            except ProfileNotFoundError:
+                pass
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                logger.warning("Profile evidence reconciliation deferred", exc_info=True)
+
     def profile_prompt(self) -> str:
-        """Decrypt, filter, and render the profile as sanitized Markdown text."""
-        if self.urgent_pending:
-            return ""
-        self.service.get_or_create(self.user_id)
-        return self.service.profile_prompt(
-            self.user_id,
-            max_chars=self.prompt_max_chars,
-            min_confidence=self.min_confidence,
-        )
+        """Filter expired facts even if no new user turn has been committed."""
+        with self.queue_lock:
+            if self.urgent_pending:
+                return ""
+            profile = self.service.get_or_create(self.user_id)
+            self._sync(profile)
+            return render_profile_prompt(effective_profile(profile), max_chars=self.prompt_max_chars,
+                                         min_confidence=self.min_confidence)
 
     def observe(
         self,
@@ -202,7 +234,8 @@ def initialize_user_profile(agent: Any, config: dict[str, Any]) -> RuntimeUserPr
     for provider in getattr(manager, "providers", ()) or ():
         bind = getattr(provider, "bind_profile_queue", None)
         if callable(bind):
-            bind(lambda: process_profile_queue(agent, runtime), config, user_id)
+            bind(lambda: process_profile_queue(agent, runtime), config, user_id,
+                 profile_owner=runtime)
     return runtime
 
 
@@ -240,6 +273,8 @@ def process_profile_queue(agent, runtime):
     """Process pending evidence without committing L1 again from its own worker."""
     lock = runtime.queue_lock if isinstance(runtime, RuntimeUserProfile) else nullcontext()
     with lock:
+        if isinstance(runtime, RuntimeUserProfile):
+            runtime.sync_links()
         result = _process_profile_queue(agent, runtime)
         if isinstance(runtime, RuntimeUserProfile) and result.get("status") == "success":
             runtime.urgent_pending = False
@@ -335,7 +370,7 @@ def _observe_batch(agent, runtime, source_batch):
         if source_batch.get("profile_key") != expected_key:
             return {"status": "skipped", "reason": "profile_scope_mismatch", "attempts": 0}
     if isinstance(runtime, RuntimeUserProfile) and (
-        source_batch.get("urgent") or any(msg.get("profile_group") == "boundaries" for msg in source_messages)
+        source_batch.get("urgent") or any("boundaries" in msg.get("profile_group", "").split(",") for msg in source_messages)
     ):
         runtime.urgent_pending = True
     fingerprint = str(source_batch.get("fingerprint") or "")

@@ -100,8 +100,8 @@ class ScenarioStore:
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 return self.rebuild_index()
 
-    def navigation(self, *, absolute: bool = False, max_entries: int | None = None) -> str:
-        rows = self.index()
+    def navigation(self, *, absolute: bool = False, max_entries: int | None = None, entries=None) -> str:
+        rows = self.index() if entries is None else entries
         total = len(rows)
         if max_entries and 0 < max_entries < total:
             rows = sorted(rows, key=lambda row: (row.heat, row.updated), reverse=True)[:max_entries]
