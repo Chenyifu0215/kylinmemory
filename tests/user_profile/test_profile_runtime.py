@@ -433,18 +433,17 @@ def test_layered_extractor_rejects_l2_only_evidence_quote():
             role="user",
             content="该用户提供了稳定的称呼偏好。",
             source="l1",
+            profile_group="basic",
             source_ref="atom-1",
         ),
     ]
 
     result = extractor.extract("user", messages, UserProfile(user_id="user"))
-
-    assert result.updates == []
+    assert not result.updates and result.failed_refs == {"atom-1"}
     instructions = create.call_args.kwargs["messages"][0]["content"]
     assert "source=l1" in instructions
     assert "source=l2" not in instructions
-    # L1 is the only evidence; L2 may inform judgement but cannot support a
-    # field or a quote on its own.
+    # An invalid routed quote must not acknowledge the pending batch.
     assert "唯一的事实来源" in instructions
     # The conversation-shaped contract must not leak into a layered batch.
     assert "本次输入：已持久化的分层记忆" in instructions
@@ -524,6 +523,7 @@ def test_layered_extractor_accepts_l1_evidence_quote(caplog):
                     role="user",
                     content="请叫我小王",
                     source="l1",
+                    profile_group="basic",
                     source_ref="atom-1",
                 ),
             ],

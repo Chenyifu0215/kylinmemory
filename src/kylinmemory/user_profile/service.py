@@ -54,6 +54,8 @@ class ProfileService:
         profile = self.get_or_create(user_id)
         batch = self.extractor.extract(user_id, messages, effective_profile(profile))
         result = apply_updates(profile, batch.updates)
+        result.failed_refs = batch.failed_refs
+        result.protected_refs = batch.protected_refs
         if result.applied or result.deleted:
             self.store.save(profile)
         return result

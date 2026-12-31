@@ -19,7 +19,7 @@ def message(n=1):
 
 
 def candidate(scene="astronomy"):
-    return AtomCandidate(content="The user studies astronomy.", type="persona", priority=80,
+    return AtomCandidate(content="The user studies astronomy.", type="persona", priority=80, profile_group="background",
                          scene_name=scene, source_message_ids=[1], metadata={})
 
 

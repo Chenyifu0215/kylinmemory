@@ -140,12 +140,14 @@ class RetrievalEngine:
             return dict(scene_hints=popular('r.scene_name'),
                         entity_hints=popular('e.entity', 'JOIN l1_entities e ON e.atom_id=r.id'))
 
-    def search_bundle(self, query, *, team_id='', user_id='', agent_id='', task_id='', session_id='',
+    def search_bundle(self, query, *, team_id='', user_id='', agent_id='', task_id='', session_id=None,
                       types=None, exact_scope=False, limit=None, mode=None, multi_hop=False, as_of=None,
                       include_superseded=False, score_threshold=None, allow_assist=True, include_l0=None,
                       l0_limit=3, allow_learning=True):
         if self.store._closed or not query or not query.strip():
             return [], []
+        if session_id == '':
+            session_id = None
         cfg = self.store.retrieval
         now = datetime.now(timezone.utc)
         at = normalize_validity_time(as_of) if as_of else None
@@ -167,7 +169,7 @@ class RetrievalEngine:
                size, local, multi_hop, at, include_superseded, threshold, raw, include_l0, l0_limit,
                now.date(), repr(cfg))
         cacheable = not (self.channels or use_assist) and len(query) <= 4096
-        session_filter = session_id is not None and (exact_scope or bool(session_id))
+        session_filter = session_id is not None
         if cacheable:
             tenant = (team_id, user_id, agent_id, task_id)
             bucket = tenant if exact_scope and None not in tenant else None

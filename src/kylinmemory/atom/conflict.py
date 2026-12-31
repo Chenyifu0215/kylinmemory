@@ -373,7 +373,7 @@ class ConflictResolutionMixin:
         decisions: Sequence[Mapping[str, Any]],
         profile_groups=None,
     ) -> list[Atom]:
-        from kylinmemory.atom.extraction import PROFILE_GROUPS
+        from kylinmemory.user_profile.schema import PROFILE_GROUPS
         by_id = {atom.id: atom for atom, _ in matches}
         candidates_by_new = {
             atom.id: {candidate.id: candidate for candidate in candidates}
@@ -385,7 +385,7 @@ class ConflictResolutionMixin:
             if atom is None:
                 continue
             group = (profile_groups or {}).get(atom.id)
-            group = group if group in PROFILE_GROUPS else ""
+            group = group if isinstance(group, str) and group in PROFILE_GROUPS else ""
             action = str(decision.get("action") or "store")
             targets = [
                 str(x) for x in (decision.get("target_ids") or [])
