@@ -168,16 +168,14 @@ function fullModel(calls, pause) {
             await pause?.()
             const id = Number(input.match(/^\[(\d+)\] \[user\]/m)[1])
             args = { scenes: [{ scene_name: '星桥', message_ids: [id], memories: [{
-              type: 'persona', content, priority: 85, source_message_ids: [id],
+              type: 'persona', profile_group: 'basic', content, priority: 85, source_message_ids: [id],
               keywords: ['数据库选型', '持久化方案'], entities: ['星桥'], metadata: {},
             }] }] }
           } else if (name === 'l2_scene_transaction') {
             args = { action: 'create', target_files: [], scene_name: '星桥',
-              summary: '星桥架构方案', body: '## 星桥\n- ' + content, delete_files: [] }
-          } else if (name === 'submit_profile_precheck') {
-            args = { has_profile_update: true }
+              summary: '星桥架构方案', body: '## 星桥\n- ' + content }
           } else if (name === 'submit_user_profile_updates') {
-            args = { updates: [{ path: 'basic.preferred_name', value: '小王', action: 'upsert',
+            args = { updates: [{ source_id: 1, path: 'basic.preferred_name', value: '小王', action: 'upsert',
               confidence: 1, explicit: true, evidence_quote: content }] }
           } else if (name === 'l1_conflict_decisions') {
             args = { decisions: [] }
@@ -240,7 +238,7 @@ test('full DSH pipeline uses session route and recalls encrypted profiles and sc
     assert.equal(status.l2, 1)
     assert.equal(status.profile_enabled, true)
     for (const name of ['l1_memory_extraction', 'l2_scene_transaction',
-      'submit_profile_precheck', 'submit_user_profile_updates']) {
+      'submit_user_profile_updates']) {
       assert.ok(calls.some(c => c.name === name), name)
     }
     for (const { route, sessionId } of calls) {
@@ -309,18 +307,17 @@ test('cross-session correction replaces the old fact and refreshes the scene', {
         case 'l1_memory_extraction': {
           const id = Number(input.match(/^\[(\d+)\] \[user\]/m)[1])
           return { scenes: [{ scene_name: '星桥', message_ids: [id], memories: [{
-            type: 'episodic', content: user, priority: 80, source_message_ids: [id], metadata: {},
+            type: 'fact', content: user, priority: 80, source_message_ids: [id], metadata: {},
           }] }] }
         }
         case 'l1_conflict_decisions': {
           conflicts++
-          const [old, current] = [...input.matchAll(/"record_id":\s*"([^"]+)"/g)].map(m => m[1])
+          const [{ record_id: current, candidate_ids: [old] }] = JSON.parse(input).new
           return { decisions: [{ record_id: current, action: 'update', target_ids: [old] }] }
         }
         case 'l2_scene_transaction':
           return { action: n ? 'update' : 'create', target_files: n ? ['星桥.md'] : [],
-            scene_name: '星桥', summary: user, body: '## 星桥\n- ' + user, delete_files: [] }
-        case 'submit_profile_precheck': return { has_profile_update: false }
+            scene_name: '星桥', summary: user, body: '## 星桥\n- ' + user }
         default: throw new Error('unexpected task')
       }
     })

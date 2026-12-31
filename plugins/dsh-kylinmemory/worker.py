@@ -61,7 +61,8 @@ def local_context(system, query, *, full=False):
         )
         evidence = pipeline.atoms.engine._current_evidence(rows, dict(scope, valid_at=utc_iso()))
         hits = []
-    facts = [cleaned(atom.content)[:400] for atom, _ in hits if atom.sessionId != system.session_id]
+    current = pipeline.atoms.session_atom_ids(system.session_id) if hits else set()
+    facts = [cleaned(atom.content)[:400] for atom, _ in hits if atom.id not in current]
     messages = [cleaned(row.content)[:420] for row in evidence
                 if row.role == "user" and row.session_id != system.session_id]
     result = {}
