@@ -65,16 +65,17 @@ class RuntimeUserProfile:
         self.last_observation: dict[str, Any] | None = None
         self._extractor_factory = extractor_factory
 
-    def groups_for_atoms(self, user_id: str, atom_ids: list[str]) -> set[str]:
-        """Read-only check for redundant extraction on confirmation or exact merge."""
+    def group_snapshot(self, user_id: str):
         if user_id != self.user_id:
-            return set()
+            return None
         try:
-            profile = self.service.store.load(user_id)
+            return self.service.store.group_snapshot(user_id)
         except (ProfileNotFoundError, OSError, ValueError, ProfileDependencyError):
-            return set()
-        return {path.split(".", 1)[0] for path, entry in profile.entries.items()
-                if not entry.archived and any(e.atom_id in atom_ids for e in entry.evidence)}
+            return None
+
+    def groups_for_atoms(self, user_id: str, atom_ids: list[str]) -> set[str]:
+        snapshot = self.group_snapshot(user_id)
+        return {g for mid in atom_ids for g in snapshot.groups.get(mid, ())} if snapshot else set()
 
     def _sync(self, profile, **changes):
         if self.atoms and reconcile(profile, self.atoms, writable=self.writable, **changes) and self.writable:

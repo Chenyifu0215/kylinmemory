@@ -28,6 +28,8 @@ def reconcile(profile, atoms, *, writable, forgotten=(), changed=(), confirmed=N
         rows.update((a.id, a) for a in found)
         ids = {a.superseded_by for a in found if a.superseded_by} - rows.keys()
 
+    forgotten = set(forgotten)
+    terminal_ids = {}
     now = utc_iso()
 
     def resolve(mid):
@@ -38,6 +40,8 @@ def reconcile(profile, atoms, *, writable, forgotten=(), changed=(), confirmed=N
             row = rows.get(row.superseded_by)
             if row and _scope(row) != _scope(original):
                 return None
+        if row and row.userId == profile.user_id and not row.superseded_by:
+            terminal_ids[mid] = row.id
         if (row and row.userId == profile.user_id and not row.superseded_by
                 and not row.is_ephemeral and row.source_message_ids and row.active_at(now)):
             return row
@@ -80,8 +84,12 @@ def reconcile(profile, atoms, *, writable, forgotten=(), changed=(), confirmed=N
             for mid in active:
                 pending[mid].add(group)
         # Ordinary expiry cannot revoke privacy rules. Explicit forgetting can.
-        boundary = entry.lifecycle == "boundary" and not any(
-            e.atom_id in forgotten for e in entry.evidence)
+        boundary = entry.lifecycle == "boundary"
+        if boundary:
+            # Resolve only invalid boundaries. An offline edit may have replaced
+            # the original evidence before the user withdrew its successor.
+            refs = {terminal_ids.get(e.atom_id, e.atom_id) for e in entry.evidence if e.atom_id}
+            boundary = not (refs & forgotten or atoms.explicitly_forgotten(profile.user_id, refs))
         if boundary or (kept and not entry.evidence[-1].atom_id):
             entry.evidence = kept
         else:

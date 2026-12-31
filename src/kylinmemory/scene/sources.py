@@ -3,13 +3,42 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
+import time
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from kylinmemory.atom.models import Atom
 from kylinmemory.common.scope import normalize_scope
 from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.user_profile.schema import PROFILE_GROUPS
+
+
+@dataclass(frozen=True)
+class _VerifiedScene:
+    stamp: tuple
+    expires: datetime | None
+
+
+@dataclass(frozen=True)
+class _SceneSnapshot:
+    version: tuple
+    checked: datetime
+    entries: Mapping[str, _VerifiedScene]
+
+
+def _scene_stamp(store, entry):
+    name = entry.filename
+    if not name.endswith(".md") or Path(name).name != name or "\\" in name:
+        raise ValueError("invalid scene name")
+    info = (store.scene_dir / name).stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("invalid scene file")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            entry.summary, entry.updated, entry.heat)
 
 
 class SceneSourcesMixin:
@@ -71,23 +100,60 @@ class SceneSourcesMixin:
         """Use the same revision checks for navigation, listings and ranked recall."""
         scope = normalize_scope(team_id, agent_id, user_id)
         with self._locks[scope]:
-            provenance = self._scene_atom_provenance(scope)
+            with self._provenance_lock:
+                provenance = self._provenance.lookup(scope)
+                generation = self._provenance.version
             if not provenance:
                 return []
             store = self.scene_store(team_id=team_id, agent_id=agent_id, user_id=user_id)
+            if any(path.is_symlink() for path in (store.scene_dir, *store.scene_dir.parents)):
+                return []
+            owner = (team_id, user_id, agent_id, task_id)
+            version = (owner, self.atoms.cache_version(owner), generation)
+            now = datetime.fromisoformat(utc_iso().replace("Z", "+00:00"))
+            watched = store.check_scene_watch()
+            previous = store.verified_scenes
+            cached = (previous.entries if previous and previous.version == version
+                      and previous.checked <= now else {})
+            verified = {}
 
             def allowed(entry):
                 try:
-                    content, _ = self.scoped_scene_sources(
+                    # Archive searches remain individually verified. Only the
+                    # bounded active set participates in the navigation cache.
+                    active = not entry.filename.startswith("archive/")
+                    if active:
+                        stamp = _scene_stamp(store, entry)
+                        hit = cached.get(entry.filename)
+                        if hit and hit.stamp == stamp and (hit.expires is None or now < hit.expires):
+                            verified[entry.filename] = hit
+                            return True
+                    content, atoms = self.scoped_scene_sources(
                         entry.filename, team_id=team_id, agent_id=agent_id, user_id=user_id, task_id=task_id,
                         provenance=provenance)
-                    return store._parse_meta_text(entry.filename, content) == entry
+                    if store._parse_meta_text(entry.filename, content) != entry:
+                        return False
+                    if active:
+                        if stamp != _scene_stamp(store, entry):
+                            return False
+                        expires = min((datetime.fromisoformat(a.valid_until.replace("Z", "+00:00"))
+                                       for a in atoms if a.valid_until), default=None)
+                        # Without a watch, do not cache a file within the filesystem timestamp tick.
+                        if watched or time.time_ns() - max(stamp[3:5]) >= 2_000_000_000:
+                            verified[entry.filename] = _VerifiedScene(stamp, expires)
+                    return True
                 except (OSError, ValueError):
                     return False
 
             if query is None:
-                return [entry for entry in store.index() if allowed(entry)]
-            return store.search_summaries(query, limit=2, allowed=allowed)
+                result = [entry for entry in store.index() if allowed(entry)]
+            else:
+                result = store.search_summaries(query, limit=2, allowed=allowed)
+            if version != (owner, self.atoms.cache_version(owner), self._provenance.version):
+                return []
+            if query is None:
+                store.verified_scenes = _SceneSnapshot(version, now, MappingProxyType(verified))
+            return result
 
     def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
                                user_id: str, task_id: str, **_scope: Any) -> list[str]:

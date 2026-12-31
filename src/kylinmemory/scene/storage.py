@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -14,7 +15,7 @@ from kylinmemory.atom.preprocessing import sanitize_l0_text
 from kylinmemory.retrieval.tokenizer import query_terms, build_fts_match
 from kylinmemory.common.clock import now as _hermes_now
 from kylinmemory.common.config import get_hermes_home
-from kylinmemory.common.files import atomic_write_text
+from kylinmemory.common.files import FileWatch, atomic_write_text
 from kylinmemory.common.scope import safe_scope
 from kylinmemory.scene.models import SceneIndexEntry, normalize_scene_filename
 
@@ -43,6 +44,9 @@ class ScenarioStore:
         self._summary_index = None
         self._listing = threading.local()
         self._archive_cache = {}
+        self.verified_scenes = None
+        self._watch = None
+        self._watched_dir = None
         self._closed = False
 
     def _parse_meta(self, path: Path) -> SceneIndexEntry | None:
@@ -175,9 +179,35 @@ class ScenarioStore:
         finally:
             self._listing.names = previous
 
+    def check_scene_watch(self) -> bool:
+        """Invalidate the active snapshot even on equal-size writes within one clock tick."""
+        if sys.platform != "linux":
+            return False
+        with self._lock:
+            try:
+                info = self.scene_dir.stat()
+                identity = info.st_dev, info.st_ino
+                if self._watch is None or self._watched_dir != identity:
+                    self.verified_scenes = None
+                    if self._watch:
+                        self._watch.close()
+                    self._watch = FileWatch(self.scene_dir)
+                    self._watched_dir = identity
+                if self._watch.changed():
+                    self.verified_scenes = None
+                return True
+            except (OSError, AttributeError):
+                if self._watch:
+                    self._watch.close()
+                self._watch = None
+                return False
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            if self._watch:
+                self._watch.close()
+            self.verified_scenes = None
             if self._summary_index is not None:
                 self._summary_index.close()
                 self._summary_index = None
