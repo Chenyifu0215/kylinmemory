@@ -16,6 +16,7 @@ class _Revision:
     filename: str
     digest: str
     inputs: frozenset[str]
+    source_digest: str
 
 
 def _parse(payload: object) -> _Revision | None:
@@ -29,7 +30,7 @@ def _parse(payload: object) -> _Revision | None:
             or not isinstance(inputs, list) or not all(isinstance(x, str) and x for x in inputs)
             or not isinstance(outputs, list) or len(outputs) != 1 or not isinstance(outputs[0], str)):
         return None
-    return _Revision(scope, outputs[0], digest, frozenset(inputs))
+    return _Revision(scope, outputs[0], digest, frozenset(inputs), str(payload.get("source_digest") or ""))
 
 
 def _signature(stat: os.stat_result) -> tuple[int, ...]:
@@ -147,6 +148,13 @@ class ProvenanceCache:
             self._remove(path)
         for directory in self._dirs.keys() - visited:
             del self._dirs[directory]
+
+    def source_digest(self, scope, filename, digest):
+        """Read from the same index as lookup. Old logs have no content fingerprint."""
+        logs = self._index.get(scope, {}).get((filename, digest), {})
+        signatures = {self._files[path].revision.source_digest for path in logs}
+        signatures.discard("")
+        return next(iter(signatures), "") if len(signatures) <= 1 else "ambiguous"
 
     def lookup(self, scope: str) -> dict[tuple[str, str], set[str]]:
         self._sync()

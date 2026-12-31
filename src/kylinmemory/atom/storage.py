@@ -83,6 +83,8 @@ class AtomStore:
         self._scope_versions = {}
         self._revision = 0
         self.profile_queue_enabled = True
+        self.profile_owner = None
+        self.scene_callback = None
         self.l0_db = l0_db
         self.engine = RetrievalEngine(self, extra_channels, assist_fn, main_runtime)
 
@@ -204,23 +206,52 @@ class AtomStore:
             if self._closed:
                 return False
             with self._conn:
-                return self._expire(record_id, utc_iso(), None)
+                expired = self._expire(record_id, utc_iso(), None)
+        if expired:
+            self._notify_change(forgotten=[record_id])
+        return expired
 
-    def _pending_group(self, atom, ids):
+    def _notify_change(self, *, replaced=(), **changes):
+        # Always run after committing and releasing the SQLite writer lock.
+        if self.scene_callback:
+            try:
+                self.scene_callback(replaced=replaced, **changes)
+            except Exception:
+                logging.getLogger(__name__).warning("L2 scheduling deferred", exc_info=True)
+        if self.profile_owner and self.profile_queue_enabled:
+            self.profile_owner.sync_links(**changes)
+
+    def _pending_groups(self, atom, ids):
+        groups = set()
         for mid in ids:
             row = self._conn.execute("""
-                SELECT profile_group FROM l3_pending q JOIN l1_scoped_records r ON r.id=q.atom_id
+                SELECT q.profile_group FROM l1_scoped_records r JOIN l3_pending q ON r.id=q.atom_id
                 WHERE r.id=? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?
             """, (mid, atom.teamId, atom.userId, atom.agentId, atom.taskId)).fetchone()
             if row:
-                return row[0]
-        return ""
+                groups.update(row[0].split(","))
+        return groups
 
-    def _enqueue_profile(self, atom, group):
+    def _enqueue_profile(self, atom, groups):
         if not self.profile_queue_enabled or atom.is_ephemeral or atom.superseded_by:
             return
-        if isinstance(group, str) and group in PROFILE_GROUPS and atom.source_message_ids:
-            self._conn.execute("INSERT OR REPLACE INTO l3_pending(atom_id,profile_group) VALUES (?,?)", (atom.id, group))
+        route = ",".join(sorted(PROFILE_GROUPS.intersection(groups)))
+        if route and atom.source_message_ids:
+            self._conn.execute("INSERT OR REPLACE INTO l3_pending(atom_id,profile_group) VALUES (?,?)",
+                               (atom.id, route))
+
+    def queue_profile_rebuild(self, rows):
+        """One queue row per source, even for merges involving multiple groups."""
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for atom, groups in rows:
+                if self.get(atom.id) != atom:
+                    raise RuntimeError("L1 changed while reconciling profile")
+                pending = self._pending_groups(atom, [atom.id])
+                if not groups <= pending:
+                    self._enqueue_profile(atom, groups | pending)
 
     def pending_profile(self, *, team_id, user_id, agent_id, task_id=""):
         """Read a scoped snapshot. Its L1 timestamps protect new confirmations during ACK."""
@@ -250,7 +281,7 @@ class AtomStore:
                     AND (? IS NULL OR failures=?)"""
                 args = (mid, group, updated, prior, prior)
                 if mid in failed:
-                    if group == "boundaries" or mid in protected or prior is None or prior < 2:
+                    if "boundaries" in group.split(",") or mid in protected or prior is None or prior < 2:
                         self._conn.execute("UPDATE l3_pending SET failures=failures+1 " + where, args)
                         continue
                 removed = self._conn.execute("DELETE FROM l3_pending " + where, args)
@@ -262,25 +293,34 @@ class AtomStore:
             self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                if replace_ids and not profile_group:
-                    profile_group = self._pending_group(atom, replace_ids)
-                for old_id in replace_ids:
-                    if old_id != atom.id:
-                        self._expire(old_id, utc_iso(), atom.id)
-                self._index_atom(atom, relations, profile_group)
+                groups = self._pending_groups(atom, replace_ids)
+                targets = [mid for mid in replace_ids if mid != atom.id]
+                if isinstance(profile_group, str) and profile_group in PROFILE_GROUPS:
+                    equivalent = [old.id for old in self.get_many(targets) if old.content == atom.content and
+                                  (old.teamId, old.userId, old.agentId, old.taskId) ==
+                                  (atom.teamId, atom.userId, atom.agentId, atom.taskId)]
+                    if not (equivalent and self.profile_owner and
+                            profile_group in self.profile_owner.groups_for_atoms(atom.userId, equivalent)):
+                        groups.add(profile_group)
+                for mid in targets:
+                    self._expire(mid, utc_iso(), atom.id)
+                edited = self._index_atom(atom, relations, groups)
+        if targets or edited:
+            self._notify_change(replaced=targets, changed=[atom.id] if edited else ())
         return atom
 
-    def _index_atom(self, atom: Atom, relations=(), profile_group=""):
+    def _index_atom(self, atom: Atom, relations=(), groups=()):
         # Callers can change entities after constructing the Atom.
         if atom.keywords:
             atom.keywords = distinct_keywords(atom.keywords, atom.entities)
         previous = self._remove_fts_and_sources(atom.id)
+        prior = self.get(atom.id) if previous is not None else None
         scope_id = self._scope_for_write(atom)
         # INSERT OR REPLACE cascades to the queue, so retain pending routing on same-scope edits.
-        if previous == scope_id and not profile_group:
-            profile_group = self._pending_group(atom, [atom.id])
+        if previous == scope_id:
+            groups = set(groups) | self._pending_groups(atom, [atom.id])
         rowid = self._write_record(atom, scope_id)
-        self._enqueue_profile(atom, profile_group)
+        self._enqueue_profile(atom, groups)
         moved = previous is not None and previous != scope_id
         if moved:
             self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (atom.id, atom.id))
@@ -288,6 +328,7 @@ class AtomStore:
         if moved:
             self._prune_scope(previous)
         self._project(rowid, atom)
+        return prior is not None and (moved or prior.content != atom.content)
 
     def upsert_many(self, atoms: Sequence[Atom]) -> list[Atom]:
         """Store and index a batch, within one transaction."""
@@ -298,8 +339,9 @@ class AtomStore:
             self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                for atom in values:
-                    self._index_atom(atom)
+                edited = [atom.id for atom in values if self._index_atom(atom)]
+        if edited:
+            self._notify_change(changed=edited)
         return values
 
     def count_atoms(self, *, team_id: str, agent_id: str, user_id: str, task_id: str | None = None) -> int:
@@ -340,12 +382,14 @@ class AtomStore:
             row = self._conn.execute("SELECT * FROM l1_scoped_records WHERE id=?", (record_id,)).fetchone()
             return self._row(row) if row else None
 
-    def get_many(self, record_ids: Sequence[str]) -> list[Atom]:
+    def get_many(self, record_ids: Sequence[str], *, require_open=False) -> list[Atom]:
         """Return current Atom rows for the requested IDs in stable ID order."""
         ids = sorted({str(record_id) for record_id in record_ids if record_id})
         if not ids:
             return []
         with self._lock:
+            if require_open:
+                self._require_open()
             if self._closed:
                 return []
             result: list[Atom] = []
@@ -575,7 +619,10 @@ class AtomStore:
                 return False
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                return self._delete_record(record_id)
+                deleted = self._delete_record(record_id)
+        if deleted:
+            self._notify_change(forgotten=[record_id])
+        return deleted
 
     def _delete_record(self, record_id):
         """Called inside the writer transaction by delete and bulk maintenance."""
@@ -651,8 +698,13 @@ class AtomStore:
                 return False
             self._conn.execute("UPDATE l1_records SET updated_time=? WHERE id=?", (now, current.id))
             self._changed((current.teamId, current.userId, current.agentId, current.taskId))
-            self._enqueue_profile(current, profile_group or self._pending_group(current, [current.id]))
-            return True
+            groups = self._pending_groups(current, [current.id])
+            if profile_group and not (self.profile_owner and
+                                      profile_group in self.profile_owner.groups_for_atoms(current.userId, [current.id])):
+                groups.add(profile_group)
+            self._enqueue_profile(current, groups)
+        self._notify_change(confirmed=current.id)
+        return True
 
     def atomic_update(self, record_id: str, patch: Mapping[str, Any]) -> Atom:
         """Update a current record while retaining its id and createdAt."""
@@ -677,6 +729,7 @@ class AtomStore:
                 if self.get(record_id) != current:
                     raise RuntimeError("Atom changed during atomic_update")
                 self._index_atom(atom)
+        self._notify_change(changed=[atom.id])
         return atom
 
     def find_equivalent(self, atom: Atom) -> Atom | None:

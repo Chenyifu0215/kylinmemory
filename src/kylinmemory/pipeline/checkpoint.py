@@ -106,7 +106,7 @@ class CheckpointMixin:
         data["scopes"].setdefault(key, {})["last_extraction_updated_time"] = cursor
         atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
-    def _generation_log(self, layer: str, input_refs: Sequence[str], output_refs: Sequence[str], *, scope: str, scene_digest: str = "") -> None:
+    def _generation_log(self, layer: str, input_refs: Sequence[str], output_refs: Sequence[str], *, scope: str, scene_digest: str = "", source_digest: str = "") -> None:
         try:
             now = time.time()
             stamp = time.strftime("%Y-%m-%d/hour=%H", time.gmtime(now))
@@ -117,6 +117,8 @@ class CheckpointMixin:
             payload = {"generation_id": log_id, "layer": layer, "scope": scope,
                        "input_refs": list(input_refs), "output_refs": list(output_refs),
                        "scene_digest": scene_digest, "created_at": now}
+            if source_digest:
+                payload["source_digest"] = source_digest
             text = json.dumps(payload, ensure_ascii=False, indent=2)
             if layer == "l2":
                 with self._provenance_lock:
@@ -125,4 +127,6 @@ class CheckpointMixin:
             else:
                 atomic_write_text(path, text)
         except Exception:
+            if layer == "l2" and source_digest:
+                raise
             logger.warning("memory generation log write failed", exc_info=True)

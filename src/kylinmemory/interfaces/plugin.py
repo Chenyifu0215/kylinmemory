@@ -122,10 +122,11 @@ class LayeredMemoryProvider(MemoryProvider):
             with runtime_context(self.system.home, self.system.config):
                 return self.system.provider.commit_session(messages, **kwargs)
 
-    def bind_profile_queue(self, callback, config, user_id):
+    def bind_profile_queue(self, callback, config, user_id, *, profile_owner=None):
         if self.system and self.system.provider:
             with runtime_context(self.system.home, self.system.config):
-                self.system.provider.bind_profile_queue(callback, config, user_id)
+                self.system.provider.bind_profile_queue(callback, config, user_id,
+                                                        profile_owner=profile_owner)
 
     def prepare_profile_sources(self):
         if self.system:

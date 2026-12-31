@@ -16,6 +16,7 @@ from kylinmemory.atom.storage import AtomStore
 from kylinmemory.common.scope import normalize_scope
 from kylinmemory.conversation.messages import memory_message
 from kylinmemory.scene.provenance import ProvenanceCache
+from kylinmemory.scene.propagation import ScenePropagationMixin
 from kylinmemory.scene.sources import SceneSourcesMixin
 from kylinmemory.scene.storage import ScenarioStore
 
@@ -25,7 +26,7 @@ from .scheduler import SchedulingMixin
 logger = logging.getLogger(__name__)
 
 
-class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolutionMixin, SceneSourcesMixin):
+class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolutionMixin, SceneSourcesMixin, ScenePropagationMixin):
     def __init__(self, root: str | Path | None = None, *, config: Mapping[str, Any] | None = None,
                  extractor: Callable[..., Any] | None = None,
                  consolidator: Callable[..., Any] | None = None,
@@ -261,7 +262,16 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         self._notify_profile_queue()
         return {"success": True, "written": written, "skipped": not bool(written)}
 
-    def consolidate(self, *, team_id: str = "", agent_id: str = "", user_id: str = "", session_id: str = "", scene_name: str = "", summary: str = "", body: str | None = None) -> dict[str, Any]:
+    def _generate_scene(self, atoms, store, name, summary, session_id):
+        options = dict(store=store, scene_name=name, summary=summary)
+        try:
+            return self.consolidator(atoms, session_id=session_id, **options)
+        except TypeError as exc:
+            if "unexpected keyword argument 'session_id'" not in str(exc):
+                raise
+            return self.consolidator(atoms, **options)
+
+    def consolidate(self, *, team_id: str = "", agent_id: str = "", user_id: str = "", session_id: str = "", task_id: str | None = None, scene_name: str = "", summary: str = "", body: str | None = None) -> dict[str, Any]:
         scope = normalize_scope(team_id, agent_id, user_id)
         with self._locks[scope]:
             cursor_key = f"{scope}|session:{session_id}"
@@ -273,35 +283,31 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                 user_id=user_id,
                 agent_id=agent_id,
             )
-            if not atoms:
-                return {"success": True, "skipped": True, "changed": [], "latestCursor": cursor}
-            if body is None and not callable(self.consolidator):
-                return {"success": True, "skipped": True, "deferred": True,
-                        "reason": "l2_consolidator_unavailable", "changed": [], "latestCursor": cursor}
             store = self.scene_store(team_id=team_id, agent_id=agent_id, user_id=user_id)
+            if task_id is not None:
+                atoms = [a for a in atoms if a.taskId == task_id]
+            try:
+                covered, refreshed, deferred = self._refresh_scenes(
+                    store, session_id, user_id, task_id, scene_name, body, summary)
+            except Exception:
+                logger.warning("L2 source refresh failed; keeping previous revision", exc_info=True)
+                return dict(success=False, failed=True, reason="l2_refresh_failed", changed=[], latestCursor=cursor)
+            latest_input = atoms[-1].updatedAt if atoms else cursor
+            atoms = [atom for atom in atoms if atom.id not in covered]
+            if deferred or (atoms and body is None and not callable(self.consolidator)):
+                return dict(success=True, skipped=not refreshed, deferred=True,
+                            reason="l2_consolidator_unavailable", changed=refreshed, latestCursor=cursor)
+            if not atoms:
+                if latest_input != cursor:
+                    self._save_cursor(cursor_key, latest_input)
+                    self._cursors[cursor_key] = latest_input
+                return dict(success=True, skipped=not refreshed, changed=refreshed, latestCursor=latest_input)
             snapshot = {path: path.read_bytes() for path in self._scene_files(store)}
             transactions = []
             if body is None:
                 try:
-                    try:
-                        generated = self.consolidator(
-                            atoms,
-                            store=store,
-                            scene_name=scene_name or atoms[0].scene_name or "general",
-                            summary=summary,
-                            session_id=session_id,
-                        )
-                    except TypeError as exc:
-                        # Keep third-party/legacy consolidators compatible with
-                        # the pre-session_id callable contract.
-                        if "unexpected keyword argument 'session_id'" not in str(exc):
-                            raise
-                        generated = self.consolidator(
-                            atoms,
-                            store=store,
-                            scene_name=scene_name or atoms[0].scene_name or "general",
-                            summary=summary,
-                        )
+                    generated = self._generate_scene(atoms, store, scene_name or atoms[0].scene_name or "general",
+                                                     summary, session_id)
                     # Handle both single transaction and multi-scene transactions
                     proposals = generated if isinstance(generated, list) else [generated]
                     if not proposals:
@@ -448,11 +454,22 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     "changed": [],
                     "latestCursor": cursor,
                 }
-            latest = result.get("latestCursor", atoms[-1].updatedAt)
+            try:
+                self._check_inputs(atoms)
+                for filename, digest, ids in written_revisions:
+                    sources = self.atoms.get_many(ids, require_open=True)
+                    if len(sources) != len(ids):
+                        raise ValueError("scene sources changed during consolidation")
+                    self._record_scene(scope, filename, digest, sources)
+            except Exception:
+                logger.warning("L2 provenance write failed; restoring snapshot", exc_info=True)
+                self._restore_scenes(store, snapshot)
+                return dict(success=False, failed=True, reason="l2_write_failed", changed=refreshed, latestCursor=cursor)
+            latest = max(result.get("latestCursor", atoms[-1].updatedAt), latest_input)
+            result["latestCursor"] = latest
+            result["changed"] = list(dict.fromkeys([*refreshed, *result.get("changed", [])]))
             self._save_cursor(cursor_key, latest)
             self._cursors[cursor_key] = latest
-            for filename, digest, ids in written_revisions:
-                self._generation_log("l2", sorted(ids), [filename], scope=scope, scene_digest=digest)
             return {"success": True, **result}
 
     @staticmethod
@@ -492,7 +509,9 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     if len(rows) <= count * 0.8:
                         for row in rows:
                             removed_rows += int(self.atoms._delete_record(row[0]))
-            return {"removed_files": 0, "removed_rows": removed_rows}
+        if removed_rows:
+            self.atoms._notify_change(forgotten=[row[0] for row in rows])
+        return {"removed_files": 0, "removed_rows": removed_rows}
 
     def delete_session(self, session_id: str, *, team_id: str = "", user_id: str = "", agent_id: str = "") -> int:
         """Remove L1 rows derived from one L0 session."""
@@ -511,10 +530,12 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     sql += f" AND {key}=?"
                     params.append(value)
             rows = self.atoms._conn.execute(sql, params).fetchall()
-            removed = 0
-            for row in rows:
-                removed += int(self.atoms.delete(str(row[0])))
-            return removed
+            with self.atoms._conn:
+                self.atoms._conn.execute("BEGIN IMMEDIATE")
+                deleted = [row[0] for row in rows if self.atoms._delete_record(row[0])]
+        if deleted:
+            self.atoms._notify_change(forgotten=deleted)
+        return len(deleted)
 
     def recall(self, query: str, *, team_id: str = "", user_id: str = "", agent_id: str = "", session_id: str = "", task_id: str = "", limit: int | None = None, **options: Any) -> list[Atom]:
         return self.atoms.search(query, limit=limit, team_id=team_id, user_id=user_id, agent_id=agent_id, session_id=session_id, task_id=task_id, **options)

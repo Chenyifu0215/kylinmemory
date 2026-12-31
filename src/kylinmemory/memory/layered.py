@@ -209,8 +209,30 @@ class AtomMemoryProvider(MemoryProvider):
                 self._pipeline.resume_scheduled_work(
                     self._scheduler_key(self._session_id)
                 )
+                if self._pipeline.config.get("scenario", {}).get("enabled", True):
+                    self._pipeline.atoms.scene_callback = self._schedule_scene_refresh
+                    self._schedule_scene_refresh(startup=True)
         except Exception:
             logger.debug("memory pipeline scheduler recovery failed", exc_info=True)
+
+    def _schedule_scene_refresh(self, *, replaced=(), forgotten=(), changed=(), confirmed=None, startup=False):
+        if confirmed or not self.writes_allowed or not self._session_id:
+            return
+        pipe = self._pipeline
+        context = dict(team_id=self._team_id, agent_id=self._agent_id, user_id=self.user_key)
+        store = pipe.scene_store(**context)
+        if startup:
+            if not any(not equal or ids != {a.id for a in live}
+                       for _, _, ids, live, equal in pipe._scene_changes(
+                           store, user_id=self.user_key, task_id=self._task_id)):
+                return
+        else:
+            touched = set(replaced) | set(forgotten) | set(changed)
+            if not any(touched.intersection(ids) for ids in pipe._scene_atom_provenance(store.scope).values()):
+                return
+            self._invalidate_prefetch()
+        pipe.request_scene_refresh(self._scheduler_key(self._session_id), session_id=self._session_id,
+                                   task_id=self._task_id, **context)
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         return None
@@ -430,7 +452,9 @@ class AtomMemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         try:
             store = self._pipeline.scene_store(team_id=self._team_id, agent_id=self._agent_id)
-            nav = store.navigation(absolute=False, max_entries=self._pipeline.max_navigation_scenes)
+            entries = self._pipeline.current_scenes(team_id=self._team_id, agent_id=self._agent_id,
+                                                    user_id=self.user_key, task_id=self._task_id)
+            nav = store.navigation(absolute=False, max_entries=self._pipeline.max_navigation_scenes, entries=entries)
             if not nav:
                 return ""
             return (
@@ -487,6 +511,7 @@ class AtomMemoryProvider(MemoryProvider):
             reason = safe_text(str(args.get("reason") or ""), 500)
             if managing and action == "forget":
                 changed = store.expire(atom.id, reason=reason)
+                self._drain_if_due(force=True)
                 self._invalidate_prefetch()
                 return response(ok=changed, atom_id=atom.id)
             evidence = self._l0_recorder.database.read_user_evidence(atom) if self._l0_recorder else []
@@ -662,10 +687,18 @@ class AtomMemoryProvider(MemoryProvider):
             except Exception:
                 logger.debug("memory pipeline scheduler recovery failed", exc_info=True)
 
-    def bind_profile_queue(self, callback, config, user_id):
-        if not self.writes_allowed or self.user_key != user_id:
+    def bind_profile_queue(self, callback, config, user_id, *, profile_owner=None):
+        if self.user_key != user_id:
+            return
+        if profile_owner:
+            profile_owner.atoms = self._pipeline.atoms
+            profile_owner.writable = self.writes_allowed
+        if not self.writes_allowed:
             return
         self._profile_drain = callback
+        self._pipeline.atoms.profile_owner = profile_owner
+        if profile_owner:
+            profile_owner.sync_links()
         self._profile_size = max(1, int(config.get("batch_size", 5)))
         self._profile_interval = max(1, int(config.get("max_pending_turns", 20)))
         self._pipeline.profile_callback = self._drain_if_due
@@ -679,7 +712,7 @@ class AtomMemoryProvider(MemoryProvider):
         if not rows:
             self._profile_urgent = False
             return
-        urgent = self._profile_urgent or any(row["profile_group"] == "boundaries" or
+        urgent = self._profile_urgent or any("boundaries" in row["profile_group"].split(",") or
                                             _URGENT_PROFILE.search(row["content"]) for row in rows)
         if force or urgent or len(rows) >= self._profile_size or self._profile_turns >= self._profile_interval:
             self._profile_drain()
@@ -696,7 +729,7 @@ class AtomMemoryProvider(MemoryProvider):
 
         batch["protected_refs"] = [
             m["source_ref"] for m in batch["messages"]
-            if m["profile_group"] == "boundaries" or _REMOVE_PROFILE.search(m["content"])
+            if "boundaries" in m["profile_group"].split(",") or _REMOVE_PROFILE.search(m["content"])
         ]
         batch["urgent"] = bool(batch["protected_refs"]) or self._profile_urgent or any(
             _URGENT_PROFILE.search(m["content"]) for m in batch["messages"]
