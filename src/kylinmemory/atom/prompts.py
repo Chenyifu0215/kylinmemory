@@ -35,7 +35,9 @@ EXTRACT_MEMORIES_SYSTEM_PROMPT = '''只调用一次 l1_memory_extraction。对�
 - method 可复用步骤、判断标准或禁忌，注明对象和条件。
 - artifact 需再次定位的资源，写明名称、类型和用途。仅描述事件用 fact。
 
-用户本人的画像信息填写 profile_group，persona 必填。明确确认、纠正、删除、移除成员和隐私限制须单独保留操作意图，按所涉大类标记，隐私限制用 boundaries。普通项目事实和一次性任务省略，不由技术问题推断个人属性。
+profile_group 可选，persona 也可省略。仅标记跨会话有用的用户本人信息，每条一个类别，无法匹配则省略。项目事实、一次性任务、临时状态不打标，不从技术问题推断技能或兴趣。
+basic 基本信息；occupation 职业；ecosystem 常用设备和软件；life 家人、朋友、宠物、常住地、饮食和日常习惯；background 知识和技能；interaction 学习方式及明确的长期沟通协作要求（含 instruction）；goals 长期目标；interests 长期兴趣；boundaries 隐私与行为限制。
+明确确认、更正、忘记和列表增删须保留操作、对象和范围，按原类别打标。隐私限制单独标 boundaries。
 按对应消息时间解析相对日期和期限，保留年、月、日精度，未知省略，不用消息日期替代事件日期。不同日期的独立事件分开记录。事件结束不代表事实失效。仅有明确期限的临时状态标记 is_ephemeral 并填写 valid_until。'''
 
 

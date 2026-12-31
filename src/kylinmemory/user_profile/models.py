@@ -83,9 +83,13 @@ class ProfileUpdate(BaseModel):
 
 class ExtractionBatch(BaseModel):
     updates: list[ProfileUpdate] = Field(default_factory=list, max_length=50)
+    failed_refs: set[str] = Field(default_factory=set, exclude=True)
+    protected_refs: set[str] = Field(default_factory=set, exclude=True)
 
 
 class ApplyResult(BaseModel):
+    failed_refs: set[str] = Field(default_factory=set, exclude=True)
+    protected_refs: set[str] = Field(default_factory=set, exclude=True)
     applied: list[str] = Field(default_factory=list)
     deleted: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)

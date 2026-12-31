@@ -100,6 +100,10 @@ _URGENT_PROFILE = re.compile(
     r"\b(?:forget|delete|remove|correct|change) (?:my|that I)|do(?:n't| not) (?:store|remember|mention|infer)\b",
     re.I,
 )
+_REMOVE_PROFILE = re.compile(
+    r"忘记|忘掉|删除|删掉|清除|移除|不再保存|别再记|不要(?:再)?(?:记住|记录|保存)|"
+    r"\b(?:forget|delete|erase|remove|stop storing)\b", re.I,
+)
 
 
 class AtomMemoryProvider(MemoryProvider):
@@ -511,8 +515,7 @@ class AtomMemoryProvider(MemoryProvider):
                                              team_id=atom.teamId, user_id=atom.userId,
                                              agent_id=atom.agentId, task_id=atom.taskId):
                 return response(error="correction_evidence_required")
-            store.upsert(corrected, replace_ids=[atom.id], reason=reason,
-                         profile_group="persona" if atom.type == "persona" else "")
+            store.upsert(corrected, replace_ids=[atom.id], reason=reason)
             self._drain_if_due(force=True)
             self._invalidate_prefetch()
             return response(ok=True, atom_id=corrected.id, superseded=atom.id)
@@ -691,7 +694,11 @@ class AtomMemoryProvider(MemoryProvider):
             user_id=self.user_key, task_id=self._task_id,
         )
 
-        batch["urgent"] = self._profile_urgent or any(
+        batch["protected_refs"] = [
+            m["source_ref"] for m in batch["messages"]
+            if m["profile_group"] == "boundaries" or _REMOVE_PROFILE.search(m["content"])
+        ]
+        batch["urgent"] = bool(batch["protected_refs"]) or self._profile_urgent or any(
             _URGENT_PROFILE.search(m["content"]) for m in batch["messages"]
         )
         return batch

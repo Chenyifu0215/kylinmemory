@@ -17,9 +17,7 @@ from kylinmemory.common.files import atomic_write_text
 from kylinmemory.common.timestamps import normalize_event_span
 from kylinmemory.atom.models import ATOM_TYPES, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
-from kylinmemory.user_profile.schema import ALLOWED_PATHS
-
-PROFILE_GROUPS = sorted({path.split(".", 1)[0] for path in ALLOWED_PATHS})
+from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 try:
     from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -97,8 +95,7 @@ _PRIORITY_RULE = (
 )
 _L1_MEMORY_PROPERTIES = {
     "profile_group": {
-        "type": "string", "enum": PROFILE_GROUPS,
-        "description": "Only for user profile changes, including confirmations, corrections and privacy requests.",
+        "type": "string", "enum": sorted(PROFILE_GROUPS),
     },
     "content": {
         "type": "string",
@@ -332,7 +329,8 @@ def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
                     metadata=metadata,
                     event_start=start, event_end=end,
                     valid_from=raw.get("valid_from"), valid_until=raw.get("valid_until"),
-                    profile_group=raw.get("profile_group") if raw.get("profile_group") in PROFILE_GROUPS else "",
+                    profile_group=raw.get("profile_group") if isinstance(raw.get("profile_group"), str)
+                    and raw["profile_group"] in PROFILE_GROUPS else "",
                     is_ephemeral=raw.get("is_ephemeral", False),
                     keywords=raw.get("keywords") or [],
                     entities=raw.get("entities") or [],

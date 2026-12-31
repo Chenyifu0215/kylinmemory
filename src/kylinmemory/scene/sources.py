@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 from kylinmemory.atom.models import Atom
 from kylinmemory.common.scope import normalize_scope
 from kylinmemory.common.timestamps import utc_iso
+from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 
 class SceneSourcesMixin:
@@ -40,7 +41,7 @@ class SceneSourcesMixin:
         messages, snapshot, expired = [], [], []
         for row in rows:
             token = (row["id"], row["profile_group"], row["updated_time"])
-            if row["expired"]:
+            if row["expired"] or row["profile_group"] not in PROFILE_GROUPS:
                 expired.append(token)
                 continue
             snapshot.append(token)
@@ -51,6 +52,7 @@ class SceneSourcesMixin:
             "scope": normalize_scope(team_id, agent_id, user_id),
             "profile_key": self._profile_key(user_id),
             "messages": messages, "checkpoint": snapshot,
+            "failures": {row["id"]: row["failures"] for row in rows},
             "input_refs": [f"l1:{mid}" for mid, _, _ in snapshot],
             "fingerprint": hashlib.sha256(json.dumps(snapshot).encode()).hexdigest(),
         }
@@ -58,9 +60,12 @@ class SceneSourcesMixin:
     def acknowledge_profile_sources(
         self, batch: Mapping[str, Any], *, changed: bool = False, output_refs: Sequence[str] = (),
     ) -> None:
-        self.atoms.acknowledge_profile(batch.get("checkpoint", ()))
+        failed = set(batch.get("failed_refs", ()))
+        self.atoms.acknowledge_profile(batch.get("checkpoint", ()), failed=failed,
+                                       protected=set(batch.get("protected_refs", ())), attempts=batch.get("failures"))
         if changed and output_refs:
-            self._generation_log("l3", batch["input_refs"], output_refs, scope=batch["scope"])
+            inputs = [ref for ref in batch["input_refs"] if ref.removeprefix("l1:") not in failed]
+            self._generation_log("l3", inputs, output_refs, scope=batch["scope"])
 
     def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
                                user_id: str, task_id: str, **_scope: Any) -> list[str]:

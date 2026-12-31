@@ -33,7 +33,7 @@ def test_reconfirmation_keeps_original_evidence_and_protection():
 
 def test_strengthening_same_fact_preserves_best_source_and_distinct_quotes():
     profile = UserProfile(user_id="demo")
-    path = "interests.long_term.topics"
+    path = "interests.items"
     guess = ProfileUpdate(path=path, value=["足球"], confidence=0.9, evidence_quote="看球")
     apply_updates(profile, [guess])
     apply_updates(profile, [guess.model_copy(update={"confidence": 0.75})])

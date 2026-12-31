@@ -68,7 +68,7 @@ def apply_updates(
     ordered = sorted(updates, key=lambda item: not item.path.startswith("boundaries."))
     for update in ordered:
         field = FIELD_BY_PATH[update.path]
-        if field.lifecycle == "boundary" and not update.explicit:
+        if (field.lifecycle == "boundary" or update.path == "interaction.preferences") and not update.explicit:
             result.rejected.append(update.path)
             continue
         if update.action == "delete":
@@ -96,6 +96,16 @@ def apply_updates(
                 continue
         existing = profile.entries.get(update.path)
         value = update.value
+        if update.path in {
+            "ecosystem.software", "life.lifestyle.routines", "background.skills",
+            "interaction.preferences", "interests.items", "boundaries.content_policies",
+        }:
+            items = value if isinstance(value, list) else [value]
+            if not items or not all(isinstance(item, str) and item.strip() for item in items):
+                result.rejected.append(update.path)
+                continue
+            if update.action == "upsert":
+                value = list(dict.fromkeys(item.strip() for item in items))
         if update.action in {"append", "remove"}:
             value = _edit_list(existing, update)
             if value is None:

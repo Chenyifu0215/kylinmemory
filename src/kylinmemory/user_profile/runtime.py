@@ -45,6 +45,8 @@ class RuntimeUserProfile:
     ) -> None:
         self.queue_lock = RLock()
         self.urgent_pending = False
+        self.failed_refs = set()
+        self.protected_refs = set()
         self.service = service
         self.user_id = user_id
         self.prompt_max_chars = prompt_max_chars
@@ -73,6 +75,8 @@ class RuntimeUserProfile:
         *,
         status_callback: ProfileStatusCallback | None = None,
     ) -> bool:
+        self.failed_refs = set()
+        self.protected_refs = set()
         interactions = _interaction_messages(messages)
         if not interactions:
             logger.info("User-profile extraction skipped: no conversation text")
@@ -143,8 +147,11 @@ class RuntimeUserProfile:
                     time.sleep(delay)
                 continue
 
+            self.failed_refs = set(getattr(result, "failed_refs", ()))
+            self.protected_refs = set(getattr(result, "protected_refs", ()))
             self.last_observation = {
-                "status": "success",
+                "status": "partial" if self.failed_refs else "success",
+                **({"invalid_sources": len(self.failed_refs)} if self.failed_refs else {}),
                 "attempts": attempt,
                 "applied": len(result.applied),
                 "deleted": len(result.deleted),
@@ -240,7 +247,6 @@ def process_profile_queue(agent, runtime):
 
 
 def _process_profile_queue(agent, runtime):
-    session_id = str(getattr(agent, "session_id", "") or "")
     manager = getattr(agent, "_memory_manager", None)
     prepare_sources = getattr(manager, "prepare_profile_sources", None)
     if not callable(prepare_sources):
@@ -260,6 +266,66 @@ def _process_profile_queue(agent, runtime):
             "reason": "layered_memory_unavailable",
             "attempts": 0,
         }
+    if isinstance(source_batch.get("checkpoint"), list) and isinstance(runtime, RuntimeUserProfile):
+        return _drain_snapshot(agent, runtime, source_batch)
+    return _observe_batch(agent, runtime, source_batch)
+
+
+def _drain_snapshot(agent, runtime, batch):
+    """Retry previously rejected atoms separately, preserving evidence order."""
+    failures = batch.get("failures", {})
+    parts = []
+    fresh = []
+    for msg in batch["messages"]:
+        if failures.get(msg["source_ref"], 0):
+            if fresh:
+                parts.append(fresh)
+                fresh = []
+            parts.append([msg])
+        else:
+            fresh.append(msg)
+            if len(fresh) == 50:
+                parts.append(fresh)
+                fresh = []
+    if fresh:
+        parts.append(fresh)
+    if not parts:
+        return _observe_batch(agent, runtime, batch)
+    outcomes = []
+    protected_pending = False
+    for messages in parts:
+        refs = {m["source_ref"] for m in messages}
+        subset = batch if len(parts) == 1 else dict(
+            batch, messages=messages,
+            checkpoint=[token for token in batch["checkpoint"] if token[0] in refs],
+            input_refs=[f"l1:{m['source_ref']}" for m in messages],
+            protected_refs=list(refs.intersection(batch.get("protected_refs", ()))),
+        )
+        result = _observe_batch(agent, runtime, subset)
+        outcomes.append(result)
+        if result["status"] == "partial":
+            protected_pending |= bool(runtime.failed_refs.intersection(
+                runtime.protected_refs.union(subset.get("protected_refs", ()))
+            ))
+        if result["status"] == "unavailable":
+            break
+    if all(item["status"] in ("success", "partial") for item in outcomes):
+        runtime.urgent_pending = protected_pending
+    if len(outcomes) == 1:
+        return outcomes[0]
+    summary = dict(outcomes[-1])
+    for key in ("attempts", "applied", "deleted", "conflicts", "rejected", "invalid_sources"):
+        summary[key] = sum(item.get(key, 0) for item in outcomes)
+    if any(item["status"] == "failed" for item in outcomes):
+        summary["status"] = "failed"
+    elif summary["status"] == "success" and summary["invalid_sources"]:
+        summary["status"] = "partial"
+    return summary
+
+
+def _observe_batch(agent, runtime, source_batch):
+    session_id = str(getattr(agent, "session_id", "") or "")
+    manager = getattr(agent, "_memory_manager", None)
     source_messages = list(source_batch.get("messages") or [])
     queued = isinstance(source_batch.get("checkpoint"), list)
     if queued and not source_messages:
@@ -319,6 +385,11 @@ def _process_profile_queue(agent, runtime):
                     profile_user_id.encode("utf-8")
                 ).hexdigest()[:32]
                 output_refs = [f"profile:v1:{profile_id}"]
+            if queued and isinstance(runtime, RuntimeUserProfile):
+                source_batch = dict(source_batch, failed_refs=list(runtime.failed_refs),
+                                    protected_refs=list(runtime.protected_refs.union(source_batch.get("protected_refs", ()))))
+                if runtime.failed_refs.intersection(source_batch["protected_refs"]):
+                    runtime.urgent_pending = True
             acknowledged = _acknowledge_profile_sources(
                 manager,
                 source_batch,
@@ -396,6 +467,9 @@ def _format_status(event: dict[str, Any]) -> str | None:
         )
     if status == "unavailable":
         return f"User profile was not updated: {event.get('error', 'extractor unavailable')}"
+    if status == "partial":
+        return (f"User profile processed with {event['invalid_sources']} invalid source(s), "
+                f"{event['applied']} changed, {event['deleted']} deleted.")
     if status == "success":
         applied = int(event.get("applied", 0) or 0)
         deleted = int(event.get("deleted", 0) or 0)

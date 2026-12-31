@@ -56,7 +56,7 @@ def test_legacy_file_compacts_on_save_and_remains_updatable(tmp_path):
 def test_inference_priority_and_decay_survive_round_trip():
     profile = UserProfile(user_id="demo")
     submit_answer(profile, "小王")
-    path = "interests.long_term.topics"
+    path = "interests.items"
     update = ProfileUpdate(path=path, value=["足球"], confidence=0.8, evidence_quote="看足球")
     apply_updates(profile, [update], START)
     restored = decode_profile(encode_profile(profile))

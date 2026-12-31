@@ -1,5 +1,6 @@
 """Exercise delayed profile processing against real SQLite and encrypted profiles."""
 import json
+import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -207,3 +208,119 @@ def test_explicit_deletion_is_immediate_and_survives_restart(tmp_path):
         assert "小王" not in mem.context("称呼")["system"]
     with system(tmp_path, model) as mem:
         assert "小王" not in mem.context("称呼")["system"]
+
+
+class MixedProfileModel(ProfileModel):
+    def create(self, **kwargs):
+        if kwargs["tools"][0]["function"]["name"] != PROFILE_EXTRACTION_TOOL_NAME:
+            return super().create(**kwargs)
+        rows = json.loads(kwargs["messages"][1]["content"])["messages"]
+        self.profiles.append([row["content"] for row in rows])
+        updates = []
+        for row in rows:
+            text = row["content"]
+            item = dict(source_id=row["source_id"], path="interests.items", action="append",
+                        value=[text], explicit=True, confidence=1.0, evidence_quote=text)
+            if text.startswith("错误"):
+                item["path"] = "unknown.field"
+            if text == "错引":
+                item["evidence_quote"] = "未出现"
+            if text == "未知来源":
+                item["source_id"] = 999
+            if text == "断网":
+                raise TimeoutError("offline")
+            updates.append(item)
+        return response(PROFILE_EXTRACTION_TOOL_NAME, {"updates": updates})
+
+
+def enqueue(mem, text, group="interests"):
+    p = mem.provider
+    atom = Atom.from_mapping(dict(content=text, type="persona", priority=80,
+                                  source_message_ids=[1], userId=p.user_key, teamId=p._team_id,
+                                  taskId=p._task_id, agentId=p._agent_id))
+    return p._pipeline.atoms.upsert(atom, profile_group=group)
+
+
+def test_partial_success_retries_only_bad_rows_and_keeps_l1(tmp_path):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        for text in ["足球", "音乐", "摄影", "游泳"]:
+            enqueue(mem, text)
+        bad = enqueue(mem, "错误字段")
+        result = mem.commit()["profile"]
+        assert result["status"] == "partial" and result["applied"] == 4
+        snapshot = mem.provider.prepare_profile_sources()
+        assert snapshot["failures"] == {bad.id: 1}
+        enqueue(mem, "骑行")
+        mem.commit()
+        assert model.profiles[1:] == [["错误字段"], ["骑行"]]
+        assert mem.provider.prepare_profile_sources()["failures"] == {bad.id: 2}
+        mem.commit()
+        assert not mem.provider.prepare_profile_sources()["messages"]
+        assert mem.provider._pipeline.atoms.get(bad.id)
+        runtime = mem.agent._user_profile_runtime
+        interests = runtime.service.profile(runtime.user_id).entries["interests.items"]
+        assert interests.value == ["足球", "音乐", "摄影", "游泳", "骑行"]
+
+
+def test_isolation_and_protected_failures_survive_restart(tmp_path):
+    model = MixedProfileModel()
+    with system(tmp_path, model) as mem:
+        enqueue(mem, "足球")
+        bad = enqueue(mem, "未知来源")
+        assert mem.commit()["profile"]["applied"] == 1
+        assert model.profiles == [["足球", "未知来源"], ["足球"], ["未知来源"]]
+        assert mem.provider.prepare_profile_sources()["failures"] == {bad.id: 1}
+        boundary = enqueue(mem, "错误隐私", "boundaries")
+        deletion = enqueue(mem, "错误删除请求", "life")
+        for _ in range(3):
+            mem.commit()
+        assert set(mem.provider.prepare_profile_sources()["failures"]) == {boundary.id, deletion.id}
+    with system(tmp_path, model) as mem:
+        assert all(n > 3 for n in mem.provider.prepare_profile_sources()["failures"].values())
+        assert mem.agent._user_profile_runtime.urgent_pending
+
+
+def test_network_error_does_not_count_as_bad_source(tmp_path):
+    with system(tmp_path, MixedProfileModel()) as mem:
+        bad = enqueue(mem, "断网")
+        assert mem.commit()["profile"]["status"] == "failed"
+        assert mem.provider.prepare_profile_sources()["failures"] == {bad.id: 0}
+
+
+def test_valid_boundary_and_bad_quote_do_not_keep_prompt_hidden(tmp_path):
+    class PrivacyModel(MixedProfileModel):
+        def create(self, **kwargs):
+            result = super().create(**kwargs)
+            fn = result.choices[0].message.tool_calls[0].function
+            payload = json.loads(fn.arguments)
+            for update in payload["updates"]:
+                if update["evidence_quote"] == "不要透露住址":
+                    update["path"] = "boundaries.content_policies"
+            return response(fn.name, payload)
+
+    with system(tmp_path, PrivacyModel()) as mem:
+        enqueue(mem, "不要透露住址", "boundaries")
+        bad = enqueue(mem, "错引")
+        result = mem.commit()["profile"]
+        assert result["status"] == "partial" and result["applied"] == 1
+        assert mem.provider.prepare_profile_sources()["failures"] == {bad.id: 1}
+        assert "不要透露住址" in mem.agent._user_profile_runtime.profile_prompt()
+
+
+def test_pending_upgrade_and_stale_failure_snapshot(tmp_path):
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        old = manager.atoms.upsert(fact(1), profile_group="life")
+        db = manager.atoms.db_path
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("ALTER TABLE l3_pending DROP COLUMN failures")
+    with closing(MemoryPipelineManager(tmp_path)) as manager:
+        snapshot = batch(manager)
+        assert snapshot["failures"] == {old.id: 0}
+        snapshot["failed_refs"] = [old.id]
+        manager.acknowledge_profile_sources(snapshot)
+        manager.acknowledge_profile_sources(snapshot)
+        assert batch(manager)["failures"] == {old.id: 1}
+        assert manager.atoms.confirm(old, profile_group="life")
+        manager.acknowledge_profile_sources(snapshot)
+        assert batch(manager)["failures"] == {old.id: 0}

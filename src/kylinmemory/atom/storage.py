@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from pathlib import Path
@@ -15,6 +16,7 @@ from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.retrieval import graph as memory_graph
 from kylinmemory.retrieval.engine import RetrievalEngine
 from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, needs_reindex
+from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 
 _SQLITE_IN_CHUNK = 500
@@ -57,7 +59,7 @@ class AtomStore:
           FROM l1_records r JOIN l1_scopes s USING(scope_id);
         CREATE TABLE IF NOT EXISTS l3_pending (
           atom_id TEXT PRIMARY KEY REFERENCES l1_records(id) ON DELETE CASCADE,
-          profile_group TEXT NOT NULL
+          profile_group TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS l1_sources (
           atom_id TEXT, message_id INTEGER, PRIMARY KEY(atom_id,message_id)
@@ -74,6 +76,8 @@ class AtomStore:
         self._conn.commit()
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "failures" for row in self._conn.execute("PRAGMA table_info(l3_pending)")):
+                self._conn.execute("ALTER TABLE l3_pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
             memory_graph.backfill_entity_stats(self._conn)
             self._migrate_search()
         self._scope_versions = {}
@@ -215,11 +219,8 @@ class AtomStore:
     def _enqueue_profile(self, atom, group):
         if not self.profile_queue_enabled or atom.is_ephemeral or atom.superseded_by:
             return
-        if not group and atom.type == "persona":
-            # Untagged persona from a custom extractor can still be classified by L3.
-            group = "persona"
-        if group and atom.source_message_ids:
-            self._conn.execute("INSERT OR REPLACE INTO l3_pending VALUES (?,?)", (atom.id, group))
+        if isinstance(group, str) and group in PROFILE_GROUPS and atom.source_message_ids:
+            self._conn.execute("INSERT OR REPLACE INTO l3_pending(atom_id,profile_group) VALUES (?,?)", (atom.id, group))
 
     def pending_profile(self, *, team_id, user_id, agent_id, task_id=""):
         """Read a scoped snapshot. Its L1 timestamps protect new confirmations during ACK."""
@@ -228,7 +229,7 @@ class AtomStore:
         with self._lock:
             self._require_open()
             return [dict(row) for row in self._conn.execute(f"""
-                SELECT r.id, r.content, r.updated_time, q.profile_group,
+                SELECT r.id, r.content, r.updated_time, q.profile_group, q.failures,
                        r.superseded_by IS NOT NULL OR r.is_ephemeral OR
                        julianday(r.valid_until)<=julianday(?) AS expired
                 FROM l3_pending q JOIN l1_scoped_records r ON r.id=q.atom_id
@@ -237,14 +238,24 @@ class AtomStore:
                 ORDER BY r.updated_time, r.record_rowid
             """, (now, team_id, user_id, agent_id, task_id, *bounds, now))]
 
-    def acknowledge_profile(self, snapshot):
+    def acknowledge_profile(self, snapshot, *, failed=(), protected=(), attempts=None):
         if not snapshot:
             return
         with self._lock, self._conn:
-            self._conn.executemany("""
-                DELETE FROM l3_pending WHERE atom_id=? AND profile_group=?
-                AND EXISTS (SELECT 1 FROM l1_records WHERE id=atom_id AND updated_time=?)
-            """, snapshot)
+            self._conn.execute("BEGIN IMMEDIATE")
+            for mid, group, updated in snapshot:
+                prior = (attempts or {}).get(mid)
+                where = """WHERE atom_id=? AND profile_group=?
+                    AND EXISTS (SELECT 1 FROM l1_records WHERE id=atom_id AND updated_time=?)
+                    AND (? IS NULL OR failures=?)"""
+                args = (mid, group, updated, prior, prior)
+                if mid in failed:
+                    if group == "boundaries" or mid in protected or prior is None or prior < 2:
+                        self._conn.execute("UPDATE l3_pending SET failures=failures+1 " + where, args)
+                        continue
+                removed = self._conn.execute("DELETE FROM l3_pending " + where, args)
+                if mid in failed and removed.rowcount:
+                    logging.getLogger(__name__).warning("L3 retry limit reached for atom %s; L1 retained", mid)
 
     def upsert(self, atom: Atom, *, profile_group: str = "", replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
         with self._lock:

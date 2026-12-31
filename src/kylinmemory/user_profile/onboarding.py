@@ -18,7 +18,7 @@ class Question:
 QUESTIONS = (
     Question("basic.preferred_name", "怎么称呼您？"),
     Question("basic.age", "您今年多大？"),
-    Question("occupation.category", "您从事什么职业？"),
+    Question("occupation.title", "您从事什么职业？"),
 )
 
 

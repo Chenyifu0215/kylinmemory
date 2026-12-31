@@ -32,6 +32,19 @@ def capture(store, *texts):
     ])
 
 
+def test_exact_scope_without_session_does_not_filter_l1_or_l0(store):
+    capture(store, "星桥发布")
+    atom = store.upsert(fact("星桥发布", source_message_ids=[1]))
+    store.upsert(fact("星桥发布记录", taskId="other"))
+    scope = {key: value for key, value in SCOPE.items() if key != "session_id"}
+    for opts in ({}, {"session_id": ""}, {"session_id": None}, {"session_id": "chat"}):
+        assert [hit.id for hit in store.search("星桥", **scope, **opts)] == [atom.id]
+        hits, raw = store.search_bundle("星桥", include_l0=True, **scope, **opts)
+        assert [hit.id for hit, _ in hits] == [atom.id]
+        assert [hit.session_id for hit in raw] == ["chat"]
+    assert store.search_bundle("星桥", session_id="missing", **scope) == ([], [])
+
+
 def test_unique_exact_evidence_does_not_run_partial_match(store):
     capture(store, 'failure ERR_CODE_10_42', 'failure ERR_CODE_11_43')
     sql = []
