@@ -10,9 +10,13 @@ import sys
 import tempfile
 import threading
 import time
-import weakref
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from types import MappingProxyType
+from typing import Mapping, Protocol
+
+from kylinmemory.common.files import FileWatch
 
 from .codec import decode_profile, encode_profile
 from .models import UserProfile
@@ -62,32 +66,6 @@ class EnvironmentKeyProvider:
         return key
 
 
-class _KeyWatch:
-    """Detect Linux writes sharing the same filesystem timestamp tick."""
-
-    def __init__(self, path: Path):
-        import ctypes
-
-        libc = ctypes.CDLL(None)
-        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-        if self.fd < 0:
-            raise OSError("cannot allocate key watch")
-        self.close = weakref.finalize(self, os.close, self.fd)
-        # IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF
-        if libc.inotify_add_watch(self.fd, os.fsencode(path), 0x002 | 0x004 | 0x400 | 0x800) < 0:
-            self.close()
-            raise OSError("cannot watch key file")
-
-    def changed(self) -> bool:
-        # Drain pending changes before re-reading the key. A subsequent
-        # concurrent write stays queued for the next get_key() call.
-        try:
-            os.read(self.fd, 4096)
-        except BlockingIOError:
-            return False
-        return True
-
-
 class FileKeyProvider:
     """Local-development key provider; production deployments should use a KMS."""
 
@@ -95,7 +73,7 @@ class FileKeyProvider:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._cached: tuple[tuple[int, ...], bytes] | None = None
-        self._watch: _KeyWatch | None = None
+        self._watch: FileWatch | None = None
 
     def _invalidate(self) -> None:
         self._cached = None
@@ -127,7 +105,7 @@ class FileKeyProvider:
             cacheable = True
             if recent and sys.platform == "linux" and self._watch is None:
                 try:
-                    self._watch = _KeyWatch(self.path)
+                    self._watch = FileWatch(self.path)
                 except (AttributeError, ImportError, OSError):
                     # Unsupported filesystem or watch limit: prefer a fresh key.
                     cacheable = False
@@ -155,12 +133,42 @@ class FileKeyProvider:
             return key
 
 
+def _file_version(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@dataclass(frozen=True)
+class GroupSnapshot:
+    path: Path
+    version: tuple[int, ...]
+    groups: Mapping[str, frozenset[str]]
+
+    @classmethod
+    def build(cls, path, version, profile):
+        links = defaultdict(set)
+        for field, entry in profile.entries.items():
+            if not entry.archived:
+                for evidence in entry.evidence:
+                    if evidence.atom_id:
+                        links[evidence.atom_id].add(field.split(".", 1)[0])
+        return cls(path, version, MappingProxyType(
+            {mid: frozenset(groups) for mid, groups in links.items()}))
+
+    def current(self):
+        try:
+            return self.version == _file_version(self.path)
+        except OSError:
+            return False
+
+
 class EncryptedFileProfileStore:
     """Stores one Fernet-authenticated ciphertext file per pseudonymous user key."""
 
     def __init__(self, directory: str | Path, key_provider: KeyProvider) -> None:
         self.directory = Path(directory)
         self.key_provider = key_provider
+        self._groups: GroupSnapshot | None = None
         self._lock = threading.RLock()
 
     def _key(self) -> bytes:
@@ -173,6 +181,24 @@ class EncryptedFileProfileStore:
         raw_key = base64.urlsafe_b64decode(key)
         digest = hmac.new(raw_key, user_id.encode("utf-8"), hashlib.sha256).hexdigest()
         return self.directory / f"{digest}.profile.enc"
+
+    def group_snapshot(self, user_id: str) -> GroupSnapshot | None:
+        """Publish one immutable index. Never retain the decrypted profile."""
+        path = self._profile_path(user_id)
+        cached = self._groups
+        if cached and cached.path == path and cached.current():
+            return cached
+        with self._lock:
+            cached = self._groups
+            if cached and cached.path == path and cached.current():
+                return cached
+            version = _file_version(path)
+            profile = self.load(user_id)
+            snapshot = GroupSnapshot.build(path, version, profile)
+            if not snapshot.current() or path != self._profile_path(user_id):
+                return None
+            self._groups = snapshot
+            return snapshot
 
     def exists(self, user_id: str) -> bool:
         with self._lock:
@@ -208,7 +234,16 @@ class EncryptedFileProfileStore:
                     stream.write(ciphertext)
                     stream.flush()
                     os.fsync(stream.fileno())
+                written = os.stat(temporary_name)
                 os.replace(temporary_name, target)
+                self._groups = None
+                # A concurrent writer may already have replaced our file.
+                try:
+                    version = _file_version(target)
+                except OSError:
+                    return
+                if written.st_ino and version[:2] == (written.st_dev, written.st_ino):
+                    self._groups = GroupSnapshot.build(target, version, profile)
             finally:
                 Path(temporary_name).unlink(missing_ok=True)
 
@@ -218,4 +253,5 @@ class EncryptedFileProfileStore:
             if not path.exists():
                 return False
             path.unlink()
+            self._groups = None
             return True

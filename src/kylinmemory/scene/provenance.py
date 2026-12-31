@@ -53,6 +53,7 @@ class _CachedFile:
 class ProvenanceCache:
     def __init__(self, root: Path):
         self.root = root
+        self.version = 0
         self._dirs: dict[Path, tuple[tuple[int, ...], list[Path], list[Path]]] = {}
         self._files: dict[Path, _CachedFile] = {}
         # Keep all logs so conflicting source sets cannot shadow one another.
@@ -62,6 +63,7 @@ class ProvenanceCache:
         prior = self._files.pop(path, None)
         if not prior or not prior.revision:
             return
+        self.version += 1
         entry = prior.revision
         revisions = self._index[entry.scope]
         key = (entry.filename, entry.digest)
@@ -76,6 +78,7 @@ class ProvenanceCache:
         entry = _parse(payload)
         self._files[path] = _CachedFile(signature, entry, checksum)
         if entry:
+            self.version += 1
             revisions = self._index.setdefault(entry.scope, {})
             revisions.setdefault((entry.filename, entry.digest), {})[path] = entry.inputs
 

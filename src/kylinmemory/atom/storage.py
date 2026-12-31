@@ -52,7 +52,7 @@ class AtomStore:
           created_time TEXT NOT NULL, updated_time TEXT NOT NULL,
           metadata_json TEXT, keywords_json TEXT,
           event_start TEXT, event_end TEXT, valid_from TEXT, valid_until TEXT,
-          superseded_by TEXT, is_ephemeral INTEGER NOT NULL DEFAULT 0
+          superseded_by TEXT, is_ephemeral INTEGER NOT NULL DEFAULT 0, forgotten INTEGER
         );
         CREATE VIEW IF NOT EXISTS l1_scoped_records AS
           SELECT r.rowid AS record_rowid,r.*,s.team_id,s.user_id,s.agent_id,s.task_id
@@ -78,6 +78,8 @@ class AtomStore:
             self._conn.execute("BEGIN IMMEDIATE")
             if not any(row["name"] == "failures" for row in self._conn.execute("PRAGMA table_info(l3_pending)")):
                 self._conn.execute("ALTER TABLE l3_pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+            if not any(row["name"] == "forgotten" for row in self._conn.execute("PRAGMA table_info(l1_records)")):
+                self._conn.execute("ALTER TABLE l1_records ADD COLUMN forgotten INTEGER")
             memory_graph.backfill_entity_stats(self._conn)
             self._migrate_search()
         self._scope_versions = {}
@@ -189,9 +191,9 @@ class AtomStore:
 
     def _expire(self, record_id: str, at: str, replacement: str | None) -> bool:
         changed = self._conn.execute(
-            """UPDATE l1_records SET valid_until=?,superseded_by=? WHERE id=?
+            """UPDATE l1_records SET valid_until=?,superseded_by=?,forgotten=? WHERE id=?
                AND (valid_until IS NULL OR julianday(valid_until)>julianday(?))""",
-            (at, replacement, record_id, at),
+            (at, replacement, 1 if replacement is None else None, record_id, at),
         ).rowcount
         if changed:
             self._conn.execute("DELETE FROM l3_pending WHERE atom_id=?", (record_id,))
@@ -210,6 +212,16 @@ class AtomStore:
         if expired:
             self._notify_change(forgotten=[record_id])
         return expired
+
+    def explicitly_forgotten(self, user_id, ids):
+        if not ids:
+            return set()
+        with self._lock:
+            self._require_open()
+            return {row[0] for row in self._conn.execute("""
+                SELECT id FROM l1_scoped_records WHERE forgotten=1 AND user_id=?
+                AND id IN (SELECT value FROM json_each(?))
+            """, (user_id, json.dumps(list(ids))))}
 
     def _notify_change(self, *, replaced=(), **changes):
         # Always run after committing and releasing the SQLite writer lock.
@@ -289,18 +301,24 @@ class AtomStore:
                     logging.getLogger(__name__).warning("L3 retry limit reached for atom %s; L1 retained", mid)
 
     def upsert(self, atom: Atom, *, profile_group: str = "", replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
+        targets = [mid for mid in replace_ids if mid != atom.id]
+        routed = isinstance(profile_group, str) and profile_group in PROFILE_GROUPS
+        snapshot = (self.profile_owner.group_snapshot(atom.userId)
+                    if targets and routed and self.profile_owner else None)
         with self._lock:
             self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
                 groups = self._pending_groups(atom, replace_ids)
-                targets = [mid for mid in replace_ids if mid != atom.id]
-                if isinstance(profile_group, str) and profile_group in PROFILE_GROUPS:
-                    equivalent = [old.id for old in self.get_many(targets) if old.content == atom.content and
-                                  (old.teamId, old.userId, old.agentId, old.taskId) ==
-                                  (atom.teamId, atom.userId, atom.agentId, atom.taskId)]
-                    if not (equivalent and self.profile_owner and
-                            profile_group in self.profile_owner.groups_for_atoms(atom.userId, equivalent)):
+                if routed:
+                    # Only a metadata check under the writer lock. Stale snapshots
+                    # cannot suppress a queue entry, even after waiting on another writer.
+                    redundant = snapshot and snapshot.current() and any(
+                        profile_group in snapshot.groups.get(old.id, ()) and old.content == atom.content and
+                        (old.teamId, old.userId, old.agentId, old.taskId) ==
+                        (atom.teamId, atom.userId, atom.agentId, atom.taskId)
+                        for old in self.get_many(targets))
+                    if not redundant:
                         groups.add(profile_group)
                 for mid in targets:
                     self._expire(mid, utc_iso(), atom.id)
@@ -689,6 +707,8 @@ class AtomStore:
 
     def confirm(self, expected: Atom, *, profile_group: str = "") -> bool:
         """Refresh one unchanged, active candidate without creating another version."""
+        snapshot = (self.profile_owner.group_snapshot(expected.userId)
+                    if profile_group and self.profile_owner else None)
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             current = self.get(expected.id)
@@ -699,8 +719,8 @@ class AtomStore:
             self._conn.execute("UPDATE l1_records SET updated_time=? WHERE id=?", (now, current.id))
             self._changed((current.teamId, current.userId, current.agentId, current.taskId))
             groups = self._pending_groups(current, [current.id])
-            if profile_group and not (self.profile_owner and
-                                      profile_group in self.profile_owner.groups_for_atoms(current.userId, [current.id])):
+            if profile_group and not (snapshot and snapshot.current() and
+                                      profile_group in snapshot.groups.get(current.id, ())):
                 groups.add(profile_group)
             self._enqueue_profile(current, groups)
         self._notify_change(confirmed=current.id)
