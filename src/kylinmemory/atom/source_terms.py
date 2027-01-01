@@ -45,8 +45,13 @@ _ZH_BREAK = re.compile(
     r"现在住在|现在住|现在用|曾经去过|首选(?=..)|去吃|泡着喝|"
     r"习惯|常用|使用|(?:我们|我|用户)(?:在|是)?"
 )
-_ZH_PREFIX = re.compile(r"^(?:正在|一般|偶尔|有时|家里|那家|收藏|选择|[去在用吃喝看读煎买点选])(?=.{2})")
-_ZH_FILLER = frozenset("今天 昨天 明天 现在 之前 以后 时间 时候 一下 觉得 可以 需要 比较 非常 真的 主要 还是 已经".split())
+_ZH_PREFIX = re.compile(
+    r"^(?:正在|常吃|常去|想去|计划去|复习|一般|偶尔|有时|家里|那家|收藏|选择|[去在用吃喝看读煎买点选])(?=.{2})"
+)
+_ZH_FILLER = frozenset(
+    "一般 偶尔 有时 家里 这次 那个 这个 感觉 确实 可能 其实 好像 大概 平常 "
+    "今天 昨天 明天 现在 之前 以后 时间 时候 一下 觉得 可以 需要 比较 非常 真的 主要 还是 已经".split()
+)
 
 
 def _short_assertion(sentence):
@@ -67,7 +72,7 @@ def _chinese_fragments(sentence):
             word = _ZH_PREFIX.sub("", part.removesuffix("是"))
             if (prefix := _ZH_CONTEXT.match(word)) and len(word) - prefix.end() >= 2:
                 word = word[prefix.end():]
-            if 2 <= len(word) <= 8 and word not in _ZH_FILLER:
+            if 2 <= len(word) <= 8 and word not in _ZH_FILLER and not _ZH_CONTEXT.fullmatch(word):
                 yield word
 
 
@@ -80,15 +85,29 @@ _FILLER = frozenset(
 )
 
 
+# Keep title case in names such as Great Britain.
+_CASUAL = frozenset(
+    "great awesome amazing things stuff other others around during after before while being myself yourself "
+    "ourselves definitely probably certainly makes seems totally quite pretty literally think guess thought "
+    "gotta kinda sorta gonna wanna".split()
+)
+
+
+# Between ordinary English words and names/numbers. Also marks the capped group.
+_FRAGMENT_RANK = 2
+
+
 def _priority(word):
+    if word in _CASUAL:
+        return 0
     if word.isdigit():
-        return 2 if 2 <= len(word) <= 4 else 0
+        return 3 if 2 <= len(word) <= 4 else 0
     if not word.isascii() or any(ch.isdigit() for ch in word):
-        return 4
+        return 5
     if word.isupper() or any(ch.isupper() for ch in word[1:]):
-        return 3
+        return 4
     if word.istitle() and len(word) >= 4:
-        return 2
+        return 3
     return int(len(word) >= 5)
 
 
@@ -141,7 +160,6 @@ def preserve_source_terms(items, batch):
     user_ids = {m['message_id'] for m in batch if m['role'] == 'user'}
     blocked, withdrawals, withdrawn_pairs = _forgotten_terms(batch)
     additions = defaultdict(dict)
-    frequency = Counter()
     for message in batch:
         refs = owners.get(message['message_id'])
         text = message['content']
@@ -171,8 +189,7 @@ def preserve_source_terms(items, batch):
                     key = keyword_key(word)
                     if any(key[j:j+2] in withdrawn_pairs for j in range(len(key)-1)):
                         continue
-                    frequency[key] += 1
-                    additions[i].setdefault(key, (0, word))
+                    additions[i].setdefault(key, (_FRAGMENT_RANK, word))
             for match in _TERM.finditer(sentence):
                 word = match[1] or match[0]
                 if not 2 <= len(word) <= 32 or word.casefold() in _FILLER:
@@ -184,9 +201,11 @@ def preserve_source_terms(items, batch):
                     # Chinese names can be quoted in one sentence but bare in another.
                     if key in blocked or (match[1] and any(key in text for text in withdrawals)):
                         continue
-                    frequency[key] += 1
-                    additions[i][key] = (rank, word)
+                    if key not in additions[i] or rank > additions[i][key][0]:
+                        additions[i][key] = (rank, word)
 
+    # Count owners, so repeated mentions within one atom do not dilute a name.
+    frequency = Counter(key for candidates in additions.values() for key in candidates)
     for i, candidates in additions.items():
         item = items[i]
         known = ' '.join([item.content, *item.entities, *item.keywords])
@@ -197,13 +216,13 @@ def preserve_source_terms(items, batch):
         fragments = 0
         for k in ordered:
             rank, word = candidates[k]
-            if k in normalized or (not rank and fragments >= 6):
+            if k in normalized or (rank == _FRAGMENT_RANK and fragments >= 6):
                 continue
             tokens = set(index_text(k).split())
             if tokens <= indexed:
                 continue
             extra.append(word)
-            if not rank:
+            if rank == _FRAGMENT_RANK:
                 fragments += 1
             if not word.isascii():
                 indexed.update(tokens)
