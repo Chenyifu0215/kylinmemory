@@ -11,8 +11,8 @@ from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph
 from .assist import expand_query_with_llm, is_low_confidence
 from .packer import RAW_CUE, deduplicate_atoms
-from .temporal import parse_temporal_cue, temporal_match_bonus
-from .tokenizer import build_fts_match, query_terms
+from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
+from .tokenizer import build_fts_match, query_terms, search_terms, span_coverage, span_terms
 
 logger = logging.getLogger(__name__)
 _PREF_INTENT = re.compile(
@@ -199,7 +199,8 @@ class RetrievalEngine:
                 load_evidence()
             else:
                 deferred = load_evidence
-        hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, now,
+        reference = datetime.fromisoformat(at) if at else now
+        hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, reference,
                           deferred=deferred)
         if use_assist:
             try:
@@ -210,7 +211,7 @@ class RetrievalEngine:
                 )
                 terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
                                               main_runtime=self.runtime, **self.hints(scope)) if low else []
-                more = self._rank(' '.join(terms), scope, [], size, pool, True, False, threshold, now) if terms else []
+                more = self._rank(' '.join(terms), scope, [], size, pool, True, False, threshold, reference) if terms else []
                 if more:
                     for _, info in more:
                         info['assist_triggered'] = True
@@ -255,7 +256,7 @@ class RetrievalEngine:
         except Exception:
             logger.debug("Skipping optional retrieval keyword update")
 
-    def _candidates(self, query, terms, scope, cue, pool, size, multi):
+    def _candidates(self, query, terms, scope, cue, pool, size, multi, now):
         store = self.store
         where, args = _filters(scope)
 
@@ -277,7 +278,7 @@ class RetrievalEngine:
                 fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
             yield 'fts', 1, fts
             if _PREF_INTENT.search(query) and not scope['types']:
-                topic = [term for term in query_terms(_PREF_INTENT.sub(' ', query), stem=False)
+                topic = [term for term in search_terms(_PREF_INTENT.sub(' ', query))
                          if term not in _PREF_FRAME]
                 if topic and topic != terms:
                     yield 'pref_topic', .65, lexical(False, topic)
@@ -294,9 +295,11 @@ class RetrievalEngine:
                 if profiles:
                     yield 'persona', .28, profiles
             names = list(dict.fromkeys([query.strip().casefold(), *terms]))
-            conditions = ' OR '.join('(entity>=? AND entity<?)' for _ in names)
+            prefix = 'SELECT atom_id FROM l1_entities WHERE entity>=? AND entity<?'
+            ranges = (' UNION '.join([prefix] * len(names)) if len(names) > 1
+                      else 'SELECT DISTINCT atom_id FROM l1_entities WHERE entity>=? AND entity<?')
             params = [bound for name in names for bound in (name, name + chr(0x10ffff))]
-            entities = fetch(f'(SELECT DISTINCT atom_id FROM l1_entities WHERE {conditions}) e',
+            entities = fetch(f'({ranges}) e',
                              'r.id=e.atom_id', params)
             hub = False
             if entities:
@@ -324,25 +327,29 @@ class RetrievalEngine:
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
                 support = {}
                 for _, rows in graph.neighbors(store._conn, seeds, scope['valid_at'] or utc_iso(),
-                                               filters=(where, args), terms=terms, cue=cue):
+                                               filters=(where, args), terms=terms, cue=cue, now=now):
                     for row, weight in rows:
                         uid = row['id']
                         if uid not in seeds:
                             support[uid] = support.get(uid, 0) + weight
                 neighbors = sorted(support, key=lambda uid: (-support[uid], uid))[:pool]
                 yield 'neighbor', .06 if hub else .22, neighbors
-        if cue.explicit_dates:
+        intervals = [(prefix, prefix) for prefix in cue.explicit_dates]
+        if not multi and open_time_query(query, cue):
+            intervals.append(relative_window(cue.relative, now.date()))
+        if intervals:
             # ISO timestamps sharing a date prefix form a contiguous text interval.
             # Keep windows separate: an event in February must not match Jan OR Mar.
             windows, params = [], []
-            for prefix in cue.explicit_dates:
+            for low, high in intervals:
                 windows.append("""(r.event_start<? AND (COALESCE(r.event_end,r.event_start)>=?
                     OR ? LIKE r.event_end || '%'))""")
-                params.extend((prefix + '\uffff', prefix, prefix))
+                params.extend((high + '\uffff', low, low))
             sql = f"""SELECT r.id FROM l1_records r WHERE ({" OR ".join(windows)}) AND {where}
                       ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""
             rows = store._conn.execute(sql, (*params, *args, pool))
-            yield 'date', .85, [r[0] for r in rows]
+            channel = 'date' if cue.explicit_dates else 'rel_date'
+            yield channel, .85, [r[0] for r in rows]
 
     def _sources(self, evidence, scope, pool):
         where, args = _filters(scope)
@@ -386,7 +393,7 @@ class RetrievalEngine:
 
     def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now, *, deferred=None):
         cue = parse_temporal_cue(query)
-        terms = query_terms(query, stem=False)
+        terms = search_terms(query)
         scores, external = {}, {}
 
         def vote(name, weight, ids):
@@ -402,7 +409,7 @@ class RetrievalEngine:
         with self.store._lock:
             if self.store._closed:
                 return []
-            for channel in self._candidates(query, terms, scope, cue, pool, size, multi):
+            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now):
                 vote(*channel)
             if evidence:
                 vote('source', .8, self._sources(evidence, scope, pool))
@@ -485,7 +492,8 @@ class RetrievalEngine:
 
     def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms):
         ranked = []
-        for uid, atom in candidates.items():
+        roots = span_terms(terms)
+        for pos, (uid, atom) in enumerate(candidates.items()):
             if atom is None:
                 continue
             info = scores[uid].copy()
@@ -498,6 +506,9 @@ class RetrievalEngine:
             info['temporal_bonus'] = temporal_match_bonus(atom, cue, now)
             priority = 100 if atom.priority == -1 else atom.priority
             info['final_score'] *= 1 + .06*2**(-age/half) + .0006*priority + info['temporal_bonus']
+            if pos < 24 and len(roots) >= 2:
+                info['span_coverage'] = span_coverage(atom, roots)
+                info['final_score'] *= 1 + .25 * info['span_coverage']
             ranked.append((atom, info))
         ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))
         threshold = float(self.store.retrieval.get('dedup_threshold', .9))

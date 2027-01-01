@@ -38,13 +38,16 @@ def _stem_en(word):
 
 
 def _tokens(text, *, stem=True):
-    for match in _WORD.finditer(unicodedata.normalize("NFKC", text)):
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text)
+    for match in _WORD.finditer(text):
         word = match.group()
         if '\u3400' <= word[0] <= '\u9fff':
             for i in range(len(word)-1):
                 yield word[i:i+2]
         else:
-            parts = _BOUNDARY.split(word)
+            simple = word.isascii() and word.isalnum() and (word.islower() or word.isdigit())
+            parts = (word,) if simple else _BOUNDARY.split(word)
             if len(parts) > 1:
                 yield ''.join(parts).casefold()
             for part in parts:
@@ -74,6 +77,48 @@ def query_terms(text, limit=24, *, stem=True):
     if not distinct and segmented != raw:
         distinct = collect(raw)
     return list(distinct)[:limit]
+
+
+_QUESTION_WORDS = frozenset(
+    "when where who whom whose why which her his she he they him them their we our many much "
+    "go get tell mention remember".split()
+)
+_JOINED = str.maketrans("", "", "._/#-")
+_SENTENCE = re.compile(r"[\n.!?。！？]+")
+
+
+def search_terms(text):
+    """Remove conversational filler only for L1. Preserve names such as Go and HTTP GET."""
+    words = query_terms(text, stem=False, limit=4096)
+    protected = {w.casefold() for w in re.findall(r"\b(?:[A-Z]{2,}|Go)\b", text[:4096])}
+    focused = [w for w in words if w not in _QUESTION_WORDS or w in protected]
+    return (focused or words)[:24]
+
+
+def span_terms(terms):
+    return {_stem_en(term) for term in terms}
+
+
+def span_coverage(atom, roots):
+    """Count each root once per sentence. Metadata applies to the whole atom."""
+    metadata = ' '.join([*atom.entities, *atom.keywords])
+    shared = roots.intersection(_tokens(metadata))
+    remaining = roots - shared
+    best = 0
+    if remaining:
+        # On long records, skip sentences that cannot improve the best
+        # score. Account for studies -> study and joined identifier parts.
+        probes = [w[:-1] if w.endswith("y") else w for w in remaining]
+        for sentence in _SENTENCE.split(atom.content):
+            if len(atom.content) > 512:
+                text = unicodedata.normalize("NFKC", sentence).casefold()
+                text = text.translate(_JOINED)
+                if sum(w in text for w in probes) <= best:
+                    continue
+            best = max(best, len(remaining.intersection(_tokens(sentence))))
+            if best == len(remaining):
+                break
+    return (len(shared) + best) / len(roots)
 
 
 def index_text(text, *, stem=True):

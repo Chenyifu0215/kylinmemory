@@ -96,35 +96,53 @@ def neighbors(conn, frontier, valid_at, *, filters=('1', ()), terms=(), cue=None
         for date in cue.explicit_dates[:2]:
             matches.append("(coalesce(r.event_start,'') LIKE ?)")
             hints.append(date + '%')
-    match = ' + '.join(matches) or '0'
-
+    match = ' + '.join(matches)
     values = ','.join(f'({i},?)' for i in range(len(frontier)))
+
+    def batch(source, limit, tie=''):
+        return f"""
+            SELECT r.id,r.team_id,r.user_id,r.agent_id,r.task_id,r.type,r.content,r.priority,
+                   r.created_time,r.valid_from,r.valid_until,r.event_start,r.event_end,
+                   a.positions,a.degree,a.explicit_weight
+            FROM {source} a JOIN l1_scoped_records r ON r.id=a.neighbor
+            WHERE {where}
+            ORDER BY a.degree,{tie}(r.priority=-1) DESC,r.priority DESC,r.id
+            LIMIT {limit}
+        """
+
+    # A zero LIMIT skips the entire next stage. Count filtered rows, not
+    # mentions, and keep all equal-degree ties in one sort within this snapshot.
+    budget = str(_HOP_CANDIDATES)
+    after_links = budget + ' - (SELECT count(*) FROM links)'
+    remaining = after_links + ' - (SELECT count(*) FROM small)'
     rows = conn.execute(f"""
         WITH anchors(pos,node) AS (VALUES {values}),
-        shared AS (
-            SELECT e.entity,e.scope_id,group_concat(a.pos) AS positions
-            FROM anchors a JOIN l1_entities e ON e.atom_id=a.node
-            GROUP BY e.entity,e.scope_id
-        ), adjacent(positions,neighbor,degree,explicit_weight) AS (
+        direct(positions,neighbor,degree,explicit_weight) AS (
             SELECT pos,dst_id,0,weight FROM l1_edges JOIN anchors ON src_id=node WHERE created_time<=?
             UNION ALL
             SELECT pos,src_id,0,weight FROM l1_edges JOIN anchors ON dst_id=node WHERE created_time<=?
-            UNION ALL
-            SELECT g.positions,m.atom_id,c.mention_count,0 FROM shared g
+        ),
+        links AS ({batch('direct', budget)}),
+        shared AS (
+            SELECT e.entity,e.scope_id,group_concat(a.pos) AS positions,c.mention_count AS degree
+            FROM anchors a JOIN l1_entities e ON e.atom_id=a.node
             JOIN l1_entity_counts c USING(entity,scope_id)
-            JOIN l1_entities m USING(entity,scope_id)
-            WHERE c.mention_count>1
-        )
-        SELECT r.id,r.team_id,r.user_id,r.agent_id,r.task_id,r.type,r.content,r.priority,
-               r.created_time,r.valid_from,r.valid_until,r.event_start,r.event_end,
-               a.positions,a.degree,a.explicit_weight
-        FROM adjacent a JOIN l1_scoped_records r ON r.id=a.neighbor
-        WHERE {where}
-        ORDER BY a.degree,
-                 CASE WHEN a.degree>? THEN {match} ELSE 0 END DESC,
-                 (r.priority=-1) DESC,r.priority DESC,r.id
-        LIMIT ?
-    """, (*frontier, valid_at, valid_at, *args, _HOP_CANDIDATES, *hints, _HOP_CANDIDATES))
+            WHERE c.mention_count>1 GROUP BY e.entity,e.scope_id
+        ),
+        mentions AS (
+            SELECT g.positions,m.atom_id AS neighbor,g.degree,0 AS explicit_weight
+            FROM shared g CROSS JOIN l1_entities m USING(entity,scope_id)
+            WHERE g.degree<={budget}
+        ),
+        small AS ({batch('mentions', after_links)}),
+        hubs AS (
+            SELECT g.positions,m.atom_id AS neighbor,g.degree,0 AS explicit_weight
+            FROM shared g CROSS JOIN l1_entities m USING(entity,scope_id)
+            WHERE g.degree>{budget}
+        ),
+        busy AS ({batch('hubs', remaining, match + ' DESC,' if match else '')})
+        SELECT * FROM links UNION ALL SELECT * FROM small UNION ALL SELECT * FROM busy
+    """, (*frontier, valid_at, valid_at, *args, *args, *args, *hints))
     # Aggregate distinct shared terms. A direct model link always takes precedence.
     scores = defaultdict(dict)
     records = {}
