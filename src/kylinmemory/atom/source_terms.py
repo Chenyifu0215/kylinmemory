@@ -22,20 +22,40 @@ _NEGATIVE = re.compile(
     r"\b(?:not|never)\b|n['’]t\b|不(?:要|是|再|喝|吃|爱|用|碰|想|喜欢|太|能|去|看|买|选|接受|适合|推荐|考虑|了)|"
     r"受不了|太吵|讨厌|排斥|拒绝|没(?:有|用|吃|喝|去|买)|别用", re.I,
 )
+# A previous state can be superseded without invalidating the rest of the sentence.
+_ZH_OLD_STATE = re.compile(r"以前我?(?:住|使用|用|在|是)|曾经我?(?:住|使用|用|是)")
 _CLAUSE = re.compile(r"[,，]|\b(?:but|though|although|however)\b|但是|不过|但(?!是)|而是|却", re.I)
 _SENTENCE = re.compile(r"[。！？!?;；\n]+|\.(?=\s|$)")
 _TERM = re.compile(r"[《「『“【]([\u3400-\u9fff]{2,12})[》」』”】]|[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _ZH_PREDICATE = r"最喜欢|喜欢|最爱|偏爱|必点|[只爱][吃喝看用买]|[买喝吃去看]了"
-_ZH_ASSERTION = re.compile(_ZH_PREDICATE + r"|经常去|自己[做煎煮]")
+_ZH_ASSERTION = re.compile(_ZH_PREDICATE + r"|经常去|曾经去过|自己[做煎煮]|现在[住用]|换成")
+_ZH_SHORT = re.compile(r"[\u3400-\u9fff、，]{1,48}")
+_ZH_CONTEXT = re.compile(
+    r"(?:我|在|平时|通常|最近|每天|周末|早上|中午|下午|晚上|通勤|公司楼下|公司附近|公司旁边|办公室|泡着喝)+"
+)
+# Require an independent verb, not the last character of a compound.
+_ZH_VERB = r"(?<=..)(?:(?<![实专通应使常日家商公备信作租食药采])用(?!来)|(?<![首优精挑筛候严])选(?!择))(?=..)"
+_ZH_STATE_CHANGE = re.compile(_ZH_VERB + r"|住在|换成|首选|使用")
 # Split on conversational scaffolding, never into arbitrary fixed-width chunks.
 _ZH_BREAK = re.compile(
-    _ZH_PREDICATE + r"|(?<=..)(?:用|选)(?=..)|(?<!目)的(?![确士])|了(?![解不])|这种|那种|以及|还有|然后|搭配|"
-    r"平时|通常|经常|最近|上次|每天|周末|早上|晚上|通勤|基本|自己|特别|一直|"
+    _ZH_PREDICATE + "|" + _ZH_VERB + r"|(?<!目)的(?![确士])|了(?![解不])|这种|那种|以及|还有|然后|搭配|"
+    r"平时|通常|经常|最近|上次|每天|周末|早上|中午|下午|晚上|通勤|基本|自己|特别|一直|"
+    r"打算|准备|想要|可以|需要|公司(?:楼下|附近|旁边)|附近|旁边|顺便|专门|用来|换成|"
+    r"现在住在|现在住|现在用|曾经去过|首选(?=..)|去吃|泡着喝|"
     r"习惯|常用|使用|(?:我们|我|用户)(?:在|是)?"
 )
 _ZH_PREFIX = re.compile(r"^(?:正在|一般|偶尔|有时|家里|那家|收藏|选择|[去在用吃喝看读煎买点选])(?=.{2})")
 _ZH_FILLER = frozenset("今天 昨天 明天 现在 之前 以后 时间 时候 一下 觉得 可以 需要 比较 非常 真的 主要 还是 已经".split())
+
+
+def _short_assertion(sentence):
+    # A comma can separate a time/place qualifier from the only assertion.
+    # Do not infer that two unrelated clauses belong to one paraphrased fact.
+    if not _ZH_SHORT.fullmatch(sentence):
+        return False
+    facts = [part for part in sentence.split("，") if not _ZH_CONTEXT.fullmatch(part)]
+    return len(facts) == 1 and bool(_ZH_ASSERTION.search(facts[0]))
 
 
 def _chinese_fragments(sentence):
@@ -43,6 +63,8 @@ def _chinese_fragments(sentence):
     for run in _HAN.findall(_TERM.sub(" ", sentence)):
         for part in _ZH_BREAK.split(run):
             word = _ZH_PREFIX.sub("", part.removesuffix("是"))
+            if len(word) > 6 and (prefix := _ZH_CONTEXT.match(word)):
+                word = word[prefix.end():]
             if 2 <= len(word) <= 6 and word not in _ZH_FILLER:
                 yield word
 
@@ -68,15 +90,22 @@ def _priority(word):
     return int(len(word) >= 5)
 
 
-def _eligible_sentences(text):
+def _eligible_sentences(text, multiple):
     for sentence in _SENTENCE.split(text):
         if not sentence or len(sentence) > 512 or _SKIP_SENTENCE.search(sentence) or _FORGET.search(sentence):
             continue
-        if not _NEGATIVE.search(sentence):
+        # Even a single cited atom need not cover a second subject's state.
+        split = _NEGATIVE.search(sentence) or _ZH_OLD_STATE.search(sentence)
+        if not split and _HAN.search(sentence):
+            split = multiple or (
+                ("," in sentence or "，" in sentence) and _ZH_STATE_CHANGE.search(sentence)
+                and not _short_assertion(sentence)
+            )
+        if not split:
             yield sentence
             continue
         for clause in _CLAUSE.split(sentence):
-            if clause and not _NEGATIVE.search(clause):
+            if clause and not _NEGATIVE.search(clause) and not _ZH_OLD_STATE.search(clause):
                 yield clause
 
 
@@ -116,17 +145,15 @@ def preserve_source_terms(items, batch):
         text = message['content']
         if not refs or message['role'] != 'user' or _SENSITIVE.search(text):
             continue
-        sentences = [s.strip() for s in _eligible_sentences(text) if s.strip()]
-        if len(refs) > 1:
-            sentences = [part for s in sentences for part in (_CLAUSE.split(s) if _HAN.search(s) else [s])]
+        sentences = [s.strip() for s in _eligible_sentences(text, multiple=len(refs) > 1) if s.strip()]
         for sentence in sentences:
             words = set(search_terms(sentence))
             roots = span_terms(words)
             matches = [i for i in refs if anchors[i] & roots]
             # A short single assertion may be completely paraphrased. Never
             # transfer this fallback to English terms or competing facts.
-            if not matches and len(refs) == len(sentences) == 1 and len(sentence) <= 32 and (
-                _HAN.fullmatch(sentence) and _ZH_ASSERTION.search(sentence)
+            if not matches and len(refs) == len(sentences) == 1 and (
+                _short_assertion(sentence)
                 and _HAN.search(items[refs[0]].content) and not _NEGATIVE.search(items[refs[0]].content)
                 and len(user_ids.intersection(items[refs[0]].source_message_ids)) == 1
             ):
