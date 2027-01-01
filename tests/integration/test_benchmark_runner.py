@@ -137,7 +137,7 @@ def test_live_assist_uses_model_path_and_never_fixture_rewrites(monkeypatch):
     assert stats['calls'] == stats['usable_rewrites'] > 0
     assert stats['tokens'] == stats['calls'] * 7
     assert result['recall5'] < 1 and result['recall10'] >= result['recall5']
-    assert not stats['config']['learn_keywords'] and stats['config']['preference_fallback']
+    assert not stats['config']['learn_keywords']
 
 
 def test_qa_detailed_cases_keep_open_domain_temporal_and_preference():

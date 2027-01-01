@@ -8,7 +8,7 @@ from kylinmemory.retrieval.assist import expand_query_with_llm
 
 class LiveAssist:
     def __init__(self, threshold=.0175):
-        self.config = dict(enabled=True, learn_keywords=False, preference_fallback=True,
+        self.config = dict(enabled=True, learn_keywords=False,
                            confidence_threshold=threshold, timeout_seconds=15)
         self.calls = self.responses = self.expansions = self.tokens = self.metered = 0
         self.seconds = 0.

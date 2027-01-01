@@ -148,13 +148,6 @@ class RetrievalEngine:
                 WHERE r.message_id IN requested AND {where}
             """, (ids, *args, scope['valid_at'], *args))}
 
-    def _has_persona(self, scope):
-        where, args = _filters(scope)
-        with self.store._lock:
-            return not self.store._closed and self.store._conn.execute(
-                f"SELECT 1 FROM l1_records r WHERE r.type='persona' AND {where} LIMIT 1", args
-            ).fetchone() is not None
-
     def hints(self, scope):
         where, args = _filters(scope)
         with self.store._lock:
@@ -235,18 +228,13 @@ class RetrievalEngine:
                     min_results=int(assist.get('min_results', 1)),
                     only_on_empty={'confidence_threshold', 'min_results'}.isdisjoint(assist),
                 )
-                prefer = (not low and assist.get('preference_fallback') is True
-                          and not scope['types'] and _PREF_INTENT.search(query)
-                          and not any(atom.type == 'persona' for atom, _ in hits)
-                          and self._has_persona(scope))
                 terms = []
-                if low or prefer:
+                if low:
                     # Only custom adapters consume the scoped vocabulary.
                     hints = self.hints(scope) if self.assist_fn else {}
                     terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
                                                   main_runtime=self.runtime, **hints)
-                rewrite_scope = dict(scope, types=('persona',)) if prefer else scope
-                more = self._rank(' '.join(terms), rewrite_scope, [], size, pool, True, False,
+                more = self._rank(' '.join(terms), scope, [], size, pool, True, False,
                                   threshold, reference) if terms else []
                 if more:
                     for _, info in more:
@@ -255,8 +243,7 @@ class RetrievalEngine:
                             and exact_scope and not at and not include_superseded
                             and team_id and user_id and agent_id and task_id is not None):
                         self._learn(query, more[0][0])
-                    # Only an explicit persona fallback may displace a local winner.
-                    head = [] if prefer else hits[:1]
+                    head = hits[:1]
                     if head:
                         more = [h for h in more if h[0].id != head[0][0].id]
                     seen = {a.id for a, _ in more}

@@ -258,3 +258,27 @@ def test_unanchored_rewrite_requires_one_unambiguous_user_source():
     atom.source_message_ids = [2, 3]
     extract('I use Postgres', atom)
     assert not atom.keywords
+
+
+def test_mixed_language_terms_keep_names_and_chinese_ahead_of_common_words():
+    atom, = extract('Camera hiking camping swimming running fishing pottery baking painting cycling '
+                    'tennis 青城山 X-T50 2024 Fujifilm', item('Camera', keywords=['photo']))
+    assert atom.keywords[:5] == ['photo', 'X-T50', 'Fujifilm', '2024', '青城山']
+    assert len(atom.keywords) == 9
+
+
+def test_casual_words_do_not_displace_names_or_weaken_original_spelling():
+    atom, = extract('Camera great amazing things ClickHouse clickhouse Great Britain', item('Camera'))
+    assert atom.keywords == ['ClickHouse', 'Britain', 'Great']
+
+
+def test_chinese_conversational_prefix_and_filler_are_not_indexed_as_names():
+    atom, = extract('我感觉平时想去平遥古城拍夜景', item('计划到古镇旅行'))
+    assert atom.keywords == ['平遥古城拍夜景']
+
+
+def test_repeated_mentions_count_once_per_candidate_for_term_rarity():
+    camera, bicycle = extract('Camera kayaking kayaking kayaking hiking. Bicycle hiking biking.',
+                              item('Camera'), item('Bicycle'))
+    assert camera.keywords == ['kayaking', 'hiking']
+    assert bicycle.keywords == ['biking', 'hiking']

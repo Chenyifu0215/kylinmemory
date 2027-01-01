@@ -44,25 +44,6 @@ def test_threshold_uses_winning_record_before_span_boost(tmp_path):
         assert is_low_confidence([(None, {'final_score': .01})], only_on_empty=False)
 
 
-def test_preference_rewrite_is_opt_in_and_persona_only(tmp_path):
-    rewrite = Mock(return_value=['mountain'])
-    config = dict(enabled=True)
-    with closing(AtomStore(tmp_path, retrieval={'llm_assist': config}, assist_fn=rewrite)) as db:
-        db.upsert_many([record('a', 'weekend events', 'fact', 75),
-                        record('b', 'mountain', 'fact', 100),
-                        record('c', 'mountain hiking', 'persona', 70)])
-        question = 'recommend weekend events'
-        assert db.search(question, limit=1)[0].id == 'a'
-        config['preference_fallback'] = True
-        db.search(question, types=['fact'])
-        db.search('weekend events')
-        rewrite.assert_not_called()
-        assert db.search(question, limit=1)[0].id == 'c'
-        rewrite.assert_called_once()
-        db.search('recommend hiking')
-        rewrite.assert_called_once()
-
-
 def test_persona_vote_widens_only_for_matching_topics(tmp_path):
     with closing(AtomStore(tmp_path)) as db:
         db.upsert_many([record(str(i), f'hiking trail {i}', 'persona', 70) for i in range(12)])
@@ -83,15 +64,16 @@ def test_ordinary_rewrite_keeps_local_top_and_deduplicates(tmp_path):
         assert db.search('summit', limit=1)[0].id == 'b'
 
 
-def test_persona_gate_checks_scope_and_validity_without_suppressing_empty_rewrite(tmp_path):
-    rewrite = Mock(return_value=[])
-    config = dict(enabled=True, preference_fallback=True)
+def test_preference_query_uses_general_confidence_threshold(tmp_path):
+    rewrite = Mock(return_value=['mountain'])
+    config = dict(enabled=True, confidence_threshold=0)
     with closing(AtomStore(tmp_path, retrieval={'llm_assist': config}, assist_fn=rewrite)) as db:
-        db.upsert_many([record('a', 'weekend events', 'fact', 75, userId='me'),
-                        record('b', 'hiking', 'persona', 75, userId='other'),
-                        record('c', 'cycling', 'persona', 75, userId='me', valid_until='2026-02-01T00:00:00Z')])
-        opts = dict(user_id='me', limit=1, as_of='2026-04-01T00:00:00Z')
-        assert db.search('recommend weekend events', **opts)
+        db.upsert_many([record('a', 'weekend events', 'fact', 75),
+                        record('b', 'mountain trail', 'fact', 90),
+                        record('c', 'hiking', 'persona', 70)])
+        query = 'recommend weekend events'
+        assert [a.id for a in db.search(query, limit=2)] == ['a']
         rewrite.assert_not_called()
-        assert not db.search('unrelatedxyz', **opts)
+        config['confidence_threshold'] = 1
+        assert [a.id for a in db.search(query, limit=2)] == ['a', 'b']
         rewrite.assert_called_once()
