@@ -12,7 +12,7 @@ from . import graph
 from .assist import expand_query_with_llm, is_low_confidence
 from .packer import RAW_CUE, deduplicate_atoms
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
-from .tokenizer import build_fts_match, query_terms, search_terms, span_coverage, span_terms
+from .tokenizer import build_fts_match, query_terms, search_terms, span_scores, span_terms
 
 logger = logging.getLogger(__name__)
 _PREF_INTENT = re.compile(
@@ -209,9 +209,14 @@ class RetrievalEngine:
                     min_results=int(assist.get('min_results', 1)),
                     only_on_empty={'confidence_threshold', 'min_results'}.isdisjoint(assist),
                 )
+                prefer = (not low and assist.get('preference_fallback') is True
+                          and not scope['types'] and _PREF_INTENT.search(query)
+                          and not any(atom.type == 'persona' for atom, _ in hits))
                 terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
-                                              main_runtime=self.runtime, **self.hints(scope)) if low else []
-                more = self._rank(' '.join(terms), scope, [], size, pool, True, False, threshold, reference) if terms else []
+                                              main_runtime=self.runtime, **self.hints(scope)) if low or prefer else []
+                rewrite_scope = dict(scope, types=('persona',)) if prefer else scope
+                more = self._rank(' '.join(terms), rewrite_scope, [], size, pool, True, False,
+                                  threshold, reference) if terms else []
                 if more:
                     for _, info in more:
                         info['assist_triggered'] = True
@@ -283,7 +288,9 @@ class RetrievalEngine:
                 if topic and topic != terms:
                     yield 'pref_topic', .65, lexical(False, topic)
                 count = min(4, size)
-                profiles = lexical(False, topic or terms, 'persona')[:count]
+                # Let topic matches compete in reranking, without widening
+                # the unrelated priority-only fallback below.
+                profiles = lexical(False, topic or terms, 'persona')[:min(8, pool) if topic else count]
                 # Unrelated identities must never be introduced by a broad search.
                 if len(profiles) < count and scope['exact_scope'] and all(
                         scope[k] is not None for k in ('team_id', 'agent_id', 'user_id', 'task_id')):
@@ -492,8 +499,8 @@ class RetrievalEngine:
 
     def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms):
         ranked = []
-        roots = span_terms(terms)
-        for pos, (uid, atom) in enumerate(candidates.items()):
+        coverage = span_scores(candidates, span_terms(terms))
+        for uid, atom in candidates.items():
             if atom is None:
                 continue
             info = scores[uid].copy()
@@ -506,8 +513,9 @@ class RetrievalEngine:
             info['temporal_bonus'] = temporal_match_bonus(atom, cue, now)
             priority = 100 if atom.priority == -1 else atom.priority
             info['final_score'] *= 1 + .06*2**(-age/half) + .0006*priority + info['temporal_bonus']
-            if pos < 24 and len(roots) >= 2:
-                info['span_coverage'] = span_coverage(atom, roots)
+            if uid in coverage:
+                info['pre_span_score'] = info['final_score']
+                info['span_coverage'] = coverage[uid]
                 info['final_score'] *= 1 + .25 * info['span_coverage']
             ranked.append((atom, info))
         ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))

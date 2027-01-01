@@ -1,4 +1,6 @@
 """A common, bounded query language for the three SQLite indexes."""
+from collections import Counter
+from math import log
 import re
 import unicodedata
 
@@ -99,26 +101,56 @@ def span_terms(terms):
     return {_stem_en(term) for term in terms}
 
 
-def span_coverage(atom, roots):
-    """Count each root once per sentence. Metadata applies to the whole atom."""
+def _span_matches(atom, roots):
+    """Keep distinct sentence matches for both document frequency and scoring."""
     metadata = ' '.join([*atom.entities, *atom.keywords])
     shared = roots.intersection(_tokens(metadata))
     remaining = roots - shared
-    best = 0
-    if remaining:
-        # On long records, skip sentences that cannot improve the best
-        # score. Account for studies -> study and joined identifier parts.
-        probes = [w[:-1] if w.endswith("y") else w for w in remaining]
-        for sentence in _SENTENCE.split(atom.content):
-            if len(atom.content) > 512:
-                text = unicodedata.normalize("NFKC", sentence).casefold()
-                text = text.translate(_JOINED)
-                if sum(w in text for w in probes) <= best:
+    if not remaining:
+        return [roots]
+    matches = set()
+    probes = [w[:-1] if w.endswith("y") else w for w in remaining]
+    long_text = len(atom.content) > 512
+    for sentence in _SENTENCE.split(atom.content):
+        if long_text:
+            text = sentence if sentence.isascii() else unicodedata.normalize("NFKC", sentence)
+            text = text.casefold()
+            # A partial match can still affect df, even if a longer span exists.
+            if not any(w in text for w in probes):
+                if not any(c in text for c in "_/#-"):
                     continue
-            best = max(best, len(remaining.intersection(_tokens(sentence))))
-            if best == len(remaining):
-                break
-    return (len(shared) + best) / len(roots)
+                joined = text.translate(_JOINED)
+                if not any(w in joined for w in probes):
+                    continue
+        found = remaining.intersection(_tokens(sentence))
+        if found == remaining:
+            return [roots]
+        if found:
+            matches.add(frozenset(shared | found))
+    return matches or [shared]
+
+
+def span_coverage(atom, roots):
+    """Unweighted single-record coverage."""
+    return max(map(len, _span_matches(atom, roots))) / len(roots) if roots else 0.0
+
+
+def span_scores(candidates, roots):
+    """Use only visible, loaded candidates in the first 24 positions."""
+    if len(roots) < 2:
+        return {}
+    spans = {}
+    df = Counter()
+    for pos, (uid, atom) in enumerate(candidates.items()):
+        if pos == 24:
+            break
+        if atom is not None:
+            spans[uid] = _span_matches(atom, roots)
+            df.update(set().union(*spans[uid]))
+    weights = {w: 1 + .5 * log((len(spans) + 1) / (df[w] + 1)) for w in sorted(roots)}
+    total = sum(weights.values())
+    return {uid: max(sum(weights[w] for w in sorted(match)) for match in matches) / total
+            for uid, matches in spans.items()}
 
 
 def index_text(text, *, stem=True):
