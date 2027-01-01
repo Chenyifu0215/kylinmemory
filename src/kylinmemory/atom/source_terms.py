@@ -6,19 +6,28 @@ from kylinmemory.atom.models import distinct_keywords, keyword_key
 from kylinmemory.retrieval.tokenizer import index_text, search_terms, span_terms
 
 
-# Skip sensitive, corrective and negative evidence. A rejected name or an
-# obsolete value should not become a durable search alias.
-_EXCLUDE = re.compile(
-    r"[@*…]|://|\d{6}|\b(?:password|secret|token|key|pin|redacted|forget|delete|remove|"
-    r"not|never|instead|wrong|correction|call me|my name|i am|i['’]m)\b|n['’]t\b|"
-    r"密码|密钥|验证码|忘记|删除|更正|别记|不要|不是|不再|改成|改为|我叫|叫我|我的名字", re.I,
+# Credential context can be separated from the value by punctuation.
+_SENSITIVE = re.compile(
+    r"[@*…]|://|\d{6}|\b(?:password|secret|token|pin|redacted)\b|"
+    r"(?:api|private|secret)[_ -]?key\b|密码|密钥|验证码", re.I,
 )
+_FORGET = re.compile(
+    r"\b(?:forget|delete|remove)\b|\b(?:do not|don['’]t) (?:remember|store|save)\b|"
+    r"忘记|忘掉|删除|别记|不要(?:再)?(?:记住|记录|保存)", re.I,
+)
+_SKIP_SENTENCE = re.compile(
+    r"\b(?:instead|wrong|correction|call me|my name)\b|更正|不再|改成|改为|我叫|叫我|我的名字", re.I,
+)
+_NEGATIVE = re.compile(r"\b(?:not|never)\b|n['’]t\b|不要|不是", re.I)
+_CLAUSE = re.compile(r"[,，]|\b(?:but|though|although|however)\b|但是|不过", re.I)
 _SENTENCE = re.compile(r"[。！？!?;；\n]+|\.(?=\s|$)")
 _TERM = re.compile(r"[《「『“【]([\u3400-\u9fff]{2,12})[》」』”】]|[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
 _FILLER = frozenset(
     "please really usually always already actually recently currently because something anything "
     "sometimes another favorite favourite prefer remember information general memory "
-    "yesterday tomorrow frequently bought finally without although through together".split()
+    "yesterday tomorrow frequently bought finally without although through together "
+    "playing using doing going having getting making taking trying thinking looking "
+    "include includes including started still often every there these those where which their would could should".split()
 )
 
 
@@ -31,7 +40,33 @@ def _priority(word):
         return 3
     if word.istitle() and len(word) >= 4:
         return 2
-    return int(len(word) >= 7)
+    return int(len(word) >= 5)
+
+
+def _eligible_sentences(text):
+    for sentence in _SENTENCE.split(text):
+        if not sentence or len(sentence) > 512 or _SKIP_SENTENCE.search(sentence) or _FORGET.search(sentence):
+            continue
+        if not _NEGATIVE.search(sentence):
+            yield sentence
+            continue
+        for clause in _CLAUSE.split(sentence):
+            if clause and not _NEGATIVE.search(clause):
+                yield clause
+
+
+def _forgotten_terms(batch):
+    # Scan before collecting aliases: a later request may retract an earlier mention.
+    blocked = set()
+    withdrawals = []
+    for message in batch:
+        if message['role'] != 'user':
+            continue
+        for sentence in _SENTENCE.split(message['content']):
+            if _FORGET.search(sentence):
+                withdrawals.append(keyword_key(sentence))
+                blocked.update(keyword_key(m[1] or m[0]) for m in _TERM.finditer(sentence))
+    return blocked, withdrawals
 
 
 def preserve_source_terms(items, batch):
@@ -43,16 +78,15 @@ def preserve_source_terms(items, batch):
         for mid in set(item.source_message_ids):
             owners[mid].append(i)
 
+    blocked, withdrawals = _forgotten_terms(batch)
     additions = defaultdict(dict)
     frequency = Counter()
     for message in batch:
         refs = owners.get(message['message_id'])
         text = message['content']
-        if not refs or message['role'] != 'user' or _EXCLUDE.search(text):
+        if not refs or message['role'] != 'user' or _SENSITIVE.search(text):
             continue
-        for sentence in _SENTENCE.split(text):
-            if not sentence or len(sentence) > 512:
-                continue
+        for sentence in _eligible_sentences(text):
             words = set(search_terms(sentence))
             roots = span_terms(words)
             matches = [i for i in refs if anchors[i] & roots]
@@ -69,6 +103,9 @@ def preserve_source_terms(items, batch):
                     continue
                 if rank := _priority(word):
                     key = keyword_key(word)
+                    # Chinese names can be quoted in one sentence but bare in another.
+                    if key in blocked or (match[1] and any(key in text for text in withdrawals)):
+                        continue
                     frequency[key] += 1
                     additions[i].setdefault(key, (rank, word))
 
