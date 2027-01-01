@@ -29,8 +29,8 @@ def test_no_flush_cli_then_commit(tmp_path, monkeypatch, capsys):
 
     # The next ordinary CLI invocation discovers pending rows from durable L0.
     (tmp_path / 'config.yaml').write_text(
-        'user_profile: {enabled: false}\nmemory: {atom: {enabled: true, enable_warmup: false, '
-        'every_n_conversations: 5, scenario: {llm_enabled: false}}}\n')
+        'user_profile: {enabled: false}\nmemory: {atom: {enabled: true, '
+        'every_n_conversations: 5}}\n')
     model = Model()
     monkeypatch.setattr('kylinmemory.llm.client.call_llm', model.create)
     main([*args, 'commit'])
@@ -48,7 +48,6 @@ def test_no_flush_cli_then_commit(tmp_path, monkeypatch, capsys):
 def test_normal_observe_still_flushes(tmp_path, monkeypatch):
     settings = config()
     settings['user_profile']['enabled'] = False
-    settings['memory']['atom']['scenario']['llm_enabled'] = False
     (tmp_path / 'config.yaml').write_text(json.dumps(settings))
     model = Model()
     monkeypatch.setattr('kylinmemory.llm.client.call_llm', model.create)
@@ -122,8 +121,7 @@ def test_observe_retries_temporary_error_after_successful_discovery(tmp_path, mo
 
     settings = config()
     settings['user_profile']['enabled'] = False
-    settings['memory']['atom'].update(extraction_retry_base_delay_seconds=0,
-                                     scenario={'llm_enabled': False})
+    settings['memory']['atom'].update(extraction_retry_base_delay_seconds=0)
     (tmp_path / 'config.yaml').write_text(json.dumps(settings))
     router = RuntimeRouter()
     model = Model()

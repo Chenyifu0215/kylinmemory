@@ -13,7 +13,6 @@ from tests.helpers import Model, config
 
 def test_missing_profile_dependency_keeps_scoped_memory(tmp_path, monkeypatch, caplog):
     settings = config()
-    settings['memory']['atom']['scenario']['llm_enabled'] = False
     key_path = tmp_path / 'user_profile' / 'profile.key'
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, 'cryptography', None)

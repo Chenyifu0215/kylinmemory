@@ -50,15 +50,12 @@ class Event:
 class EventArchive:
     def __init__(self, store, options):
         self.store = store
-        self.enabled = options.get('enabled', True)
         self.policy = Policy(days=max(1, int(options.get('event_window_days', 7))))
         self._cache = None
         self._postings = None
 
     def consolidate(self, owner, session_id):
         store = self.store
-        if not self.enabled:
-            return dict(success=True, skipped=True, changed=[], reason='l2_disabled')
         changed = {}
         with store._lock, store._conn as db:
             store._require_open()
@@ -99,8 +96,6 @@ class EventArchive:
         return dict(success=True, skipped=False, changed=list(changed))
 
     def directory(self, owner, query=None, limit=None, linked_ids=()):
-        if not self.enabled:
-            return []
         store = self.store
         with store._lock, store._conn as db:
             store._require_open()
@@ -166,7 +161,7 @@ class EventArchive:
         return sorted(entries, key=lambda e: (e.updated, int(e.filename[1:])), reverse=True)
 
     def read(self, owner, filename):
-        if not self.enabled or not re.fullmatch(r'E[1-9][0-9]{0,17}', filename):
+        if not re.fullmatch(r'E[1-9][0-9]{0,17}', filename):
             raise ValueError('invalid event identifier')
         store = self.store
         with store._lock, store._conn as db:

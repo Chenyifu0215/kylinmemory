@@ -180,12 +180,13 @@ class ConflictResolutionMixin:
             team_id=atom.teamId, user_id=atom.userId, agent_id=atom.agentId, task_id=atom.taskId,
             session_id=None if self.cross_session_conflict_detection else session_id,
         )
-        candidates = self.atoms.search(
+        hits, _ = self.atoms.engine.search_local(
             atom.content, limit=self.conflict_recall_top_k, **scope,
-            exact_scope=True, mode="fts", include_l0=False, allow_assist=False,
+            exact_scope=True, l0_limit=0,
         )
+        candidates = [item for item, _ in hits]
         scene = atom.scene_name.strip()
-        if self.enable_dedup and self.conflict_scene_recent_k and scene and scene.casefold() not in {"general", "未知情境"}:
+        if self.conflict_scene_recent_k and scene and scene.casefold() not in {"general", "未知情境"}:
             recent = self.atoms.list_recent_by_scene(
                 scene_name=scene, limit=self.conflict_scene_recent_k, **scope,
             )
@@ -211,7 +212,7 @@ class ConflictResolutionMixin:
         """Keep local decisions even if the remaining model request fails."""
         defaults = {atom.id: dict(record_id=atom.id, action="store", target_ids=[])
                     for atom, _ in matches}
-        if not self.enable_dedup or not any(candidates for _, candidates in matches):
+        if not any(candidates for _, candidates in matches):
             return list(defaults.values())
         if not callable(self.deduper):
             pending = []

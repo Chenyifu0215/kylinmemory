@@ -123,21 +123,20 @@ def _align_replay_clock(memory, home):
     store.engine.clear_cache()
 
 
-def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10, backfill=True,
-               budget=4000, live=None, as_of=None, context_window=1):
+def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10,
+               budget=4000, live=None, as_of=None):
     """Use a synchronous retrieval pass so the interactive prefetch timeout cannot mask a rewrite."""
     static = memory.context('')['system']
     store = memory.provider._pipeline.atoms
     original = store.retrieval, store.engine.assist_fn
     try:
         if live:
-            store.retrieval = dict(store.retrieval, mode='hybrid', llm_assist=live.config)
+            store.retrieval = dict(store.retrieval, llm_assist=live.config)
             store.engine.assist_fn = live
         hits, evidence = store.engine.qa_bundle(
             query, team_id=memory.team_id, user_id=memory.provider.user_key,
             agent_id=memory.agent_id, task_id=memory.task_id, multi_hop=multi_hop,
-            limit=top_k, allow_assist=bool(live), backfill=backfill, as_of=as_of,
-            context_window=context_window)
+            limit=top_k, allow_assist=bool(live), as_of=as_of)
     finally:
         store.retrieval, store.engine.assist_fn = original
 
@@ -163,8 +162,8 @@ def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10, backfi
     return render(low)
 
 
-def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, backfill=True,
-             budget=4000, live=None, context_window=1):
+def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10,
+             budget=4000, live=None):
     def empty_results():
         return {} if qa else {key: [] for key in ('single_hop', 'multi_hop', 'knowledge_update', 'abstention')}
 
@@ -200,8 +199,8 @@ def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, bac
                         start = perf_counter()
                         if qa:
                             context = qa_context(memory, case.question, backend.count_tokens, multi_hop=multi_hop,
-                                                 top_k=top_k, backfill=backfill, budget=budget, live=live,
-                                                 as_of=case.as_of, context_window=context_window)
+                                                 top_k=top_k, budget=budget, live=live,
+                                                 as_of=case.as_of)
                         else:
                             blocks = (memory.context(case.question, multi_hop=True) if multi_hop
                                       else memory.context(case.question))
@@ -223,7 +222,7 @@ def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, bac
             metrics['multi_hop_on' if graph else 'multi_hop_off'] = dict(
                 summarize(results, tokens), accuracy=statistics.mean(values) if values else None,
                 mean_context_ms=elapsed[graph]*1000/len(tokens) if tokens else None)
-        return dict(top_k=top_k, backfill=backfill, context_window=context_window, budget=budget, runs=metrics,
+        return dict(top_k=top_k, budget=budget, runs=metrics,
                     assist=live.report(sum(len(t) for _, t in runs.values())) if live else None)
     baseline = summarize(*runs[False])
     if compare_multi_hop:
@@ -239,12 +238,10 @@ def main():
     parser.add_argument('--limit', type=int)
     parser.add_argument('--qa', action='store_true', help='Evaluate synchronous Top-K with targeted L0 sources')
     parser.add_argument('--top-k', type=int, choices=(5, 10), default=10)
-    parser.add_argument('--context-window', type=int, choices=(0, 1), default=1)
-    parser.add_argument('--no-backfill', action='store_true')
     parser.add_argument('--budget', type=int, default=4000)
     parser.add_argument('--live-assist', action='store_true')
     parser.add_argument('--threshold', type=float, default=.0175)
-    parser.add_argument('--compare-multi-hop', action='store_true', help='Evaluate graph recall off and on against the same imported history')
+    parser.add_argument('--compare-multi-hop', action='store_true', help='Compare single-hop and multi-hop retrieval against the same imported history')
     args = parser.parse_args()
 
     live = None
@@ -255,14 +252,14 @@ def main():
             from live_assist import LiveAssist
         live = LiveAssist(args.threshold)
     qa = args.qa or args.live_assist
-    if not qa and (args.no_backfill or args.context_window != 1 or args.top_k != 10 or args.budget != 4000):
+    if not qa and (args.top_k != 10 or args.budget != 4000):
         parser.error('Use --qa for QA retrieval options')
     cases = load_cases(json.loads(args.file.read_text(encoding='utf-8')), args.dataset, detailed=qa)
     if args.limit is not None:
         cases = islice(cases, args.limit)
     print(json.dumps(evaluate(cases, importlib.import_module(args.backend),
                               compare_multi_hop=args.compare_multi_hop, qa=qa, top_k=args.top_k,
-                              budget=args.budget, context_window=args.context_window, backfill=not args.no_backfill, live=live),
+                              budget=args.budget, live=live),
                      ensure_ascii=False, indent=2))
     if live and live.errors:
         raise SystemExit(1)

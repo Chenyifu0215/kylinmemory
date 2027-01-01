@@ -167,7 +167,7 @@ def test_assist_reuses_client_without_extra_extraction(tmp_path):
         store.upsert(fact('车票改签'))
         assert store.search('乘车安排', **SCOPE)
         assert len(calls) == 1
-        assert not store.search('乘车安排', mode='fts', **SCOPE)
+        assert not store.search('乘车安排', allow_assist=False, **SCOPE)
         assert len(calls) == 1
 
 
@@ -217,11 +217,11 @@ def test_ambiguous_message_never_links_or_deletes_another_session(tmp_path):
         capture(db, 'first', 'ERR_COBALT')
         atom = store.upsert(fact('连接池', source_message_ids=[9]))
         assert db.read_user_evidence(atom)[0]['session_id'] == 'first'
-        assert store.search('连接池', session_id='first', include_l0=False)
+        assert store.search('连接池', session_id='first')
         capture(db, 'second', 'ERR_BASALT')
         assert db.read_user_evidence(atom)[0]['session_id'] == 'first'
         assert store.search_bundle('ERR_BASALT', **SCOPE)[1][0].message_id != 9
-        assert store.search('连接池', session_id='first', include_l0=False)
+        assert store.search('连接池', session_id='first')
         assert not store.search_bundle('ERR_BASALT', **SCOPE)[0]
         assert pipeline.delete_session('second') == 0
         assert pipeline.delete_session('first') == 1

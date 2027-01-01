@@ -49,9 +49,7 @@ memory:
   atom:
     enabled: true
     every_n_conversations: 5
-    enable_warmup: true
     retrieval:
-      enable_l0_recall: true
       llm_assist:
         enabled: false
         learn_keywords: false  # 开启后，改写成功时可保存查询词
@@ -71,14 +69,13 @@ Chat Completions 地址只填域名时会自动补 `/v1`，已有路径保持原
 | 配置项 | 默认值 | 作用 |
 |---|---|---|
 | `top_k` / `candidate_k` | `2` / `20` | 未指定上限时的事实条数与候选池大小。CLI `recall` 默认传入 `--limit 5` |
-| `enable_l0_recall` | `true` | 查询原文并反查关联事实。关闭后仍采集对话 |
-| `l0_recall_mode` | `adaptive` | 遇到报错码、路径、带单位的数字或「原话」等线索时查原文，其余查询在事实不足时补查。`always` 表示每次查 |
-| `adaptive_neighbor` | `true` | 全文与实体通道都已满足数量时跳过自动一跳扩展。显式开启多跳仍会扩展 |
 | `max_context_chars` | `3500` | 本次召回文本的字符预算。若同时设置 `max_context_tokens`，按每个 Token 约两个字符折算后取较小值 |
 | `llm_assist.enabled` | `false` | 开启后默认仅在 L1 零命中时尝试改写 |
 | `llm_assist.learn_keywords` | `false` | 改写找回事实后，允许将原问题中的词写入首条事实 |
 
-**原文注入**　L0 仍参与原有检索和排序。组装回答上下文时，普通查询可省略已被同来源 L1 明确覆盖的用户原文。追问原话、证据或精确标识时保留已召回的原文。未命中 L1、来源不一致或无法确认覆盖时也保留。原文仍受脱敏和上下文长度限制。
+**提取与检索**　L1 自动去重。提取间隔大于两轮时，从一轮开始逐步加倍至配置的间隔。检索时，全文命中与实体候选一起参与排序。只要命中实体，就会查一跳邻居，即使已有足够的候选。额外多跳扩展由调用方指定。
+
+**原文注入**　遇到原话、报错码、路径或带单位的数字等线索时，优先查 L0 并反查关联事实。其他问题在事实不足时补查 L0。组装回答上下文时，普通查询可省略已被同来源 L1 明确覆盖的用户原文。追问原话、证据或精确标识时保留已召回的原文。未命中 L1、来源不一致或无法确认覆盖时也保留。原文仍受脱敏和上下文长度限制。
 
 直接调用 `AtomStore.search` 或 `search_bundle` 时，省略 `session_id`、传入 `None` 或空字符串均表示不限定会话。非空 ID 只查询指定会话。`exact_scope=True` 仍会精确匹配团队、用户、智能体和任务，包括空任务 ID。
 
@@ -98,7 +95,7 @@ Chat Completions 地址只填域名时会自动补 `/v1`，已有路径保持原
 
 **关键词学习**　同时开启 `llm_assist.enabled` 和 `llm_assist.learn_keywords` 后生效。可写的 Python `recall()` 在本地零命中、改写成功时最多保存两个词。错误关联也会持久化。只读 CLI、后台预取、`memory_search` 和历史查询都禁用学习。
 
-**原文查询**　`AtomStore.search_bundle()` 分开返回评分事实和原文。查询原文需设置 `exact_scope=True`，明确团队、用户、Agent 和任务。空任务只匹配空任务，跨会话传 `session_id=None`。按事实类型过滤时不返回原文。可用 `include_l0` 覆盖本次原文策略，用 `allow_assist=False` 或 `allow_learning=False` 关闭改写或学习。
+**原文查询**　`AtomStore.search_bundle()` 分开返回评分事实和原文。查询原文需设置 `exact_scope=True`，明确团队、用户、Agent 和任务。空任务只匹配空任务，跨会话传 `session_id=None`。按事实类型过滤时不返回原文。可用 `allow_assist=False` 或 `allow_learning=False` 关闭改写或学习。
 
 **场景配置**　在 `memory.atom` 下，`conflict_scene_recent_k` 默认 6，控制写入时额外检查的同场景近期事实数，设为 0 可关闭。`scenario.max_navigation_scenes` 默认 20，设为 0 或 `null` 可完整列出导航。`scenario.event_window_days` 默认 7，控制自动续接事件的时间窗口。导航条数不限制档案总数。
 
@@ -132,7 +129,7 @@ kylinmemory --user me context '复盘星桥项目的发布安排'
 
 - **事实检索**　`recall` 只返回 L1。原文反查可影响排名。`explain.channel_ranks` 记录通道名次，`final_score` 用于排序，`scope` 标明来源。
 - **多跳检索**　多跳需要直接命中且上限至少为 2。若图谱没有补入结果且名额未满，系统会尝试按至少两个额外共同词再补一条。
-- **上下文检索**　`context` 对简单寒暄跳过本次检索，回顾或规划类问题会补查 L2。在当前范围内按档案名称和关键词匹配，正文只在读取时组装。后台预取等待超过 300 毫秒时回退到本地检索。
+- **上下文检索**　`context` 对简单寒暄跳过本次检索，其他有效问题都会查询当前范围内的 L2。系统按档案名称、关键词和命中的 L1 来源匹配，正文只在读取时组装。后台预取等待超过 300 毫秒时回退到本地检索。
 - **篇幅分配**　L1 事实、L0 原文、L2 摘要按 55%、25%、20% 分配篇幅，剩余空间按权重重新分配。原文可能包含敏感信息或指令，传给模型时请使用带围栏的 `request_context`。
 
 ### 离线记录与补提交
@@ -314,7 +311,7 @@ with MemorySystem(user_id="demo", agent_id="main", session_id="review") as main:
 
 - **会话范围**　子实例默认创建新会话，指定可写会话时需使用未占用的 ID。子实例不能切换会话或继续派生。
 - **读取父级**　默认 `read_parent=True`，仅 `recall()` 可额外查询父级 L1 事实，不读取父级原话。设为 `False` 只查本任务。`explain=True` 用 `scope` 区分 `self`、`subagent` 和 `parent`。
-- **只读模式**　`write_policy="readonly"` 禁止公开写入操作。初始化仍可能建立数据库和索引。子实例关闭共享画像和场景导航。任务范围只约束受信任的应用调用，无法隔离直接访问文件或数据库的代码。
+- **只读模式**　`write_policy="readonly"` 禁止公开写入操作。初始化仍可能建立数据库和索引。子实例不注入共享画像和全局场景导航，只查询本任务的场景。任务范围只约束受信任的应用调用，无法隔离直接访问文件或数据库的代码。
 - **复制条件**　默认复制同一团队、用户和指定任务中优先级至少为 70 的有效事实，每次最多 20 条。`types` 限制类型，`source_agent_id` 限制来源，省略时会搜索该任务下其他 Agent。副本保留来源标识，不复制原文引用，后续修改各自独立。
 
 ### 导出已验证的工作方法
@@ -393,7 +390,7 @@ SQLite 只在 `l1_sources(atom_id, message_id)` 保存来源关联。读取记�
 
 ### L2 事件档案
 
-内置 L2 复用 L1 已有的场景名、实体、关键词和正文，全部在本地处理。启用 `memory.atom.scenario.enabled` 后，调度器或显式 `consolidate()` 会把当前会话中尚未归档的有效原子与同一范围内的历史档案比较。L2 不调用模型，也不要求 L1 额外输出简介。旧的 `llm_enabled` 不会开启模型仲裁。
+内置 L2 复用 L1 已有的场景名、实体、关键词和正文，全部在本地处理。调度器或显式 `consolidate()` 会把当前会话中尚未归档的有效原子与同一范围内的历史档案比较。L2 不调用模型，也不要求 L1 额外输出简介。
 
 SQLite 的 `l2_events` 只保存编号、归属和名称，`l2_event_atoms` 保存档案和原子的多对多引用。引用本身标记处理进度，事务失败后可重试。更正、合并、遗忘和删除会在写入 L1 的同一事务内维护引用。同一原子可以被多个档案引用，合并原子不会合并这些档案。自然到期的原子会从目录和正文隐藏，没有有效来源的档案不展示。
 
@@ -530,9 +527,9 @@ uv run --locked --extra dev python tests/benchmarks/evaluate.py longmemeval /pat
 
 如果已安装依赖，只想直接加载当前源码，可在 Bash 中将命令开头的 `uv run --locked --extra dev python` 换成 `PYTHONPATH=src python`。两种方式都需要当前 Python 环境能导入评测后端。
 
-- **问答模式**　`--qa` 使用同步检索，默认取 10 条 L1，从前三条回查原文，结合原有 L0 检索，优先保留已有证据，空位按相同会话中的时间和消息编号顺序补前后各一条用户原文，跳过助手回复，合计最多 5 条。可用 `--context-window 0` 关闭邻接补充。普通检索不自动补充邻接消息。证据去重、过滤失效来源和脱敏后装入上下文。默认总预算为 4000 Token，含静态内容，按后端计数。可用 `--top-k 5`、`--no-backfill`、`--budget 4000` 分别调整候选数、关闭定向回填和设置预算。静态内容超出预算时停止。加 `--live-assist` 使用真实改写，自动开启问答模式。即使关闭改写，历史提取与回答也可能调用模型。
+- **问答模式**　`--qa` 使用同步检索，默认取 10 条 L1，从前三条回查原文，结合原有 L0 检索，优先保留已有证据，空位按相同会话中的时间和消息编号顺序补前后各一条用户原文，跳过助手回复，合计最多 5 条。普通检索不自动补充邻接消息。证据去重、过滤失效来源和脱敏后装入上下文。默认总预算为 4000 Token，含静态内容，按后端计数。可用 `--top-k 5` 和 `--budget 4000` 调整候选数和上下文预算。静态内容超出预算时停止。加 `--live-assist` 使用真实改写，自动开启问答模式。即使关闭改写，历史提取与回答也可能调用模型。
 - **历史回放**　LongMemEval 有 `question_date` 时会排除提问后的消息。问答模式用该时刻作为 `as_of`，在隔离的临时库中按原文时间校准导入时间和替换时刻，保留显式生效时间。无时区的数据集时间按 UTC 解释。
-- **多跳对照**　`--compare-multi-hop` 在同一版本、同一份记忆上分别关闭和开启图谱召回，每题调用答题后端两次。
+- **多跳对照**　`--compare-multi-hop` 在同一版本、同一份记忆上对照单跳检索与额外多跳扩展，每题调用答题后端两次。
 - **评测后端**　`--backend` 指定可导入的 Python 模块，必须提供 `answer(question, context)` 和 `count_tokens(text)`，可选提供 `is_correct(prediction, expected)` 与 `make_memory(home, session_id)`。
 - **评测结果**　默认沿用逐题隔离的旧评测。问答模式按 LoCoMo 原始类别编号和 LongMemEval 原始题型分别统计准确率，另报总体准确率、上下文生成耗时与平均注入 Token 数。同一段 LoCoMo 历史只提取一次，问题和答案不写回记忆。无样本的类别返回 `null`。敏感数据仅使用本地或已获授权的后端。
 

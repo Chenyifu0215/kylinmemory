@@ -97,8 +97,6 @@ class ProfileModel(Model):
 
 def system(home, model, **profile):
     cfg = config()
-    cfg["memory"]["atom"].update(enable_dedup=False, every_n_conversations=99,
-                                  scenario={"enabled": False, "llm_enabled": False})
     cfg["user_profile"].update(max_attempts=1, **profile)
     return MemorySystem(home, config=cfg, client=model, main_runtime={"model": "memory-test", "call_llm": model.create})
 
@@ -176,7 +174,18 @@ def test_same_value_tracks_latest_source_only_for_its_owner(tmp_path):
 
 
 def test_five_signals_are_processed_once(tmp_path):
-    model = ProfileModel()
+    class DistinctSignals(ProfileModel):
+        def create(self, **kwargs):
+            result = super().create(**kwargs)
+            fn = result.choices[0].message.tool_calls[0].function
+            if fn.name == "l1_memory_extraction":
+                data = json.loads(fn.arguments)
+                fact = data["scenes"][0]["memories"][0]
+                fact["content"] += f"场合{fact['source_message_ids'][0]}"
+                fn.arguments = json.dumps(data)
+            return result
+
+    model = DistinctSignals()
     with system(tmp_path, model) as mem:
         for n in range(5):
             mem.observe(f"称呼我小王，第{n}条")

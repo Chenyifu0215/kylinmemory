@@ -161,12 +161,12 @@ def test_l1_porter_rebuilds_revision_three_without_double_counting(tmp_path):
         assert db.execute("SELECT cnt FROM vocab WHERE term='run'").fetchone()[0] == 1
         assert store.get(item.id).source_message_ids == [7]
         for query in ("runs", "happy", "天文"):
-            assert [hit.id for hit in store.search(query, **SCOPE, mode="fts")] == [item.id]
+            assert [hit.id for hit in store.search(query, **SCOPE)] == [item.id]
         before = db.total_changes
         store._migrate_search()
         assert db.total_changes == before
         assert store.delete(item.id)
-        assert not store.search("happy", **SCOPE, mode="fts")
+        assert not store.search("happy", **SCOPE)
 
 
 def test_l1_query_does_not_expand_manual_stems(tmp_path, monkeypatch):
@@ -176,5 +176,5 @@ def test_l1_query_does_not_expand_manual_stems(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "build_fts_match", match)
     with closing(AtomStore(tmp_path)) as store:
         store.upsert(fact("run outside"))
-        assert store.search("running", **SCOPE, mode="fts")
+        assert store.search("running", **SCOPE)
         assert [call.args[0] for call in match.call_args_list] == [["running"]]

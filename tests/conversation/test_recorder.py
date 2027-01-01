@@ -191,8 +191,6 @@ def test_sqlite_l1_reads_oldest_batch_and_aligns_same_ms_boundary(tmp_path, monk
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_dedup": False,
-            "enable_warmup": False,
             "every_n_conversations": 99,
             "l1_idle_timeout_seconds": 0,
             "l1_batch_process": 2,
@@ -299,7 +297,6 @@ def test_sqlite_l1_batch_limits_count_user_turns_not_assistant_rows(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": False,
             "l1_batch_process": 2,
             "l1_batch_query": 3,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -339,7 +336,6 @@ def test_sqlite_l1_uses_memorycore_warmup_idle_and_boundary_timing(tmp_path, mon
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": True,
             "every_n_conversations": 5,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -434,7 +430,6 @@ def test_every_three_warmup_counts_only_users_and_reaches_steady_cadence(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": True,
             "every_n_conversations": 3,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -555,7 +550,6 @@ def test_resume_rebuilds_six_pending_user_turns_and_runs_threshold_now(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": True,
             "every_n_conversations": 3,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -604,7 +598,6 @@ def test_every_two_conversations_extracts_both_turns_as_one_l1_batch(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": True,
             "every_n_conversations": 2,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -680,7 +673,6 @@ def test_every_two_conversations_ignores_stale_warmup_checkpoint(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": True,
             "every_n_conversations": 2,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -730,7 +722,6 @@ def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, m
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": False,
             "every_n_conversations": 5,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -774,7 +765,7 @@ def test_builtin_provider_captures_sqlite_l0_then_notifies_scheduler(tmp_path, m
     key = provider._scheduler_key("s1")
     assert pipeline._scheduler_state[key]["conversation_count"] == 1
     assert pipeline._scheduler_state[key]["buffer"] == []
-    assert scheduled == [(key, None)]
+    assert scheduled == [(key, 0)]
     assert [message["id"] for message in recorder.read_after(key)] == [41, 42]
     with sqlite3.connect(tmp_path / "memory.db") as connection:
         l0_tables = {
@@ -799,7 +790,6 @@ def test_builtin_provider_does_not_synthesize_l0_without_committed_capture(
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": False,
             "l1_idle_timeout_seconds": 600,
             "scenario": {"l2_max_interval_seconds": 0},
         },
@@ -842,7 +832,6 @@ def test_boundary_only_host_captures_l0_before_l1(tmp_path, monkeypatch):
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": False,
             "every_n_conversations": 5,
             "l1_idle_timeout_seconds": 0,
             "scenario": {"l2_max_interval_seconds": 0},
@@ -901,7 +890,6 @@ def test_l1_recorded_at_cursor_survives_pipeline_restart(tmp_path, monkeypatch):
 
     config = {
         "embedding": {"mode": "disabled"},
-        "enable_warmup": False,
         "every_n_conversations": 5,
         "l1_idle_timeout_seconds": 0,
         "scenario": {"l2_max_interval_seconds": 0},

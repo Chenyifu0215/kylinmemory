@@ -52,7 +52,6 @@ memory:
     every_n_conversations: 5   # 预热结束后每 5 轮触发一次记忆提取
     retrieval:
       top_k: 2                 # 回答前最多查找 2 条事实
-      enable_l0_recall: true   # 改为 false，检索时不查对话原文
 ```
 
 Hermes 用户可在配置中将 `plugins.layered_memory.enabled` 设为 `false`，暂停插件的记忆提取。

@@ -41,19 +41,42 @@ def test_prefetch_threshold_limits_and_diagnostics(tmp_path, monkeypatch):
         assert "second note" in provider.prefetch("unrelated")
         config["max_context_chars"] = 20
         assert len(provider.prefetch("unrelated")) == 20
-        config["mode"] = "fts"
-        assert provider.prefetch("unrelated") == ""
         assert pools == [3, 3, 3, 3]
     finally:
         provider.shutdown()
 
 
 def test_freshness_and_priority_rerank_similar_candidates(tmp_path, monkeypatch):
-    pipeline = MemoryPipelineManager(tmp_path, config={"retrieval": {"mode": "fts"}})
+    pipeline = MemoryPipelineManager(tmp_path)
     old = _atom("outdated note", updatedAt="2000-01-01T00:00:00Z")
     fresh = _atom("current note", priority=100)
     pipeline.atoms.upsert_many([old, fresh])
     try:
         assert pipeline.recall("note", limit=1) == [pipeline.atoms.get(fresh.id)]
+    finally:
+        pipeline.close()
+
+
+def test_internal_lookups_never_contact_external_services(tmp_path):
+    calls = []
+
+    class Channel:
+        name, weight = 'external', 1
+
+        def search(self, query, **kwargs):
+            calls.append(query)
+            return []
+
+    pipeline = MemoryPipelineManager(
+        tmp_path, config={'retrieval': {'llm_assist': {'enabled': True}}},
+        extra_channels=[Channel()], assist_fn=lambda query, **kwargs: calls.append(query) or [],
+    )
+    try:
+        assert not pipeline._conflict_candidates(_atom('unrelated'))
+        assert not calls
+        assert pipeline.atoms.engine.search_local('unknown') == ([], [])
+        assert not calls
+        pipeline.atoms.search('unknown')
+        assert calls == ['unknown', 'unknown']
     finally:
         pipeline.close()

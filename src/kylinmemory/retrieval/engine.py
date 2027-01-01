@@ -159,9 +159,16 @@ class RetrievalEngine:
             return dict(scene_hints=popular('r.scene_name'),
                         entity_hints=popular('e.entity', 'JOIN l1_entities e ON e.atom_id=r.id'))
 
-    def search_bundle(self, query, *, team_id='', user_id='', agent_id='', task_id='', session_id=None,
-                      types=None, exact_scope=False, limit=None, mode=None, multi_hop=False, as_of=None,
-                      include_superseded=False, score_threshold=None, allow_assist=True, include_l0=None,
+    def search_bundle(self, query, **options):
+        return self._search_bundle(query, self.channels, **options)
+
+    def search_local(self, query, **options):
+        """Conflict checks and timeout recovery must never contact external services."""
+        return self._search_bundle(query, (), allow_assist=False, **options)
+
+    def _search_bundle(self, query, channels, /, *, team_id='', user_id='', agent_id='', task_id='', session_id=None,
+                      types=None, exact_scope=False, limit=None, multi_hop=False, as_of=None,
+                      include_superseded=False, score_threshold=None, allow_assist=True,
                       l0_limit=3, allow_learning=True):
         if self.store._closed or not query or not query.strip():
             return [], []
@@ -176,19 +183,17 @@ class RetrievalEngine:
                      valid_at=at or (None if include_superseded else utc_iso(now)))
         size = self.store.retrieval_limit(limit)
         pool = max(size, min(64, int(cfg.get('candidate_k', 24))))
-        local = (mode or cfg.get('mode')) in ('fts', 'lexical', 'fts_only')
         threshold = float(cfg.get('score_threshold', .5) if score_threshold is None else score_threshold)
         assist = cfg.get('llm_assist')
         if not isinstance(assist, dict):
             assist = {}
-        use_assist = allow_assist and not local and assist.get('enabled') is True
-        raw = cfg.get('enable_l0_recall', True) if include_l0 is None else include_l0
+        use_assist = allow_assist and assist.get('enabled') is True
         # L0 is never searched across tenants or tasks, even in a wildcard L1 query.
-        raw = raw and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
+        raw = l0_limit > 0 and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
         key = (query, team_id, user_id, agent_id, task_id, session_id, scope['types'], exact_scope,
-               size, local, multi_hop, at, include_superseded, threshold, raw, include_l0, l0_limit,
+               size, multi_hop, at, include_superseded, threshold, raw, l0_limit,
                reference.date(), repr(cfg))
-        cacheable = not (self.channels or use_assist) and len(query) <= 4096
+        cacheable = not (channels or use_assist) and len(query) <= 4096
         session_filter = session_id is not None
         if cacheable:
             tenant = (team_id, user_id, agent_id, task_id)
@@ -214,12 +219,11 @@ class RetrievalEngine:
 
         deferred = None
         if raw:
-            always = str(cfg.get('l0_recall_mode', 'adaptive')).lower() == 'always'
-            if include_l0 is True or always or verbatim:
+            if verbatim:
                 load_evidence()
             else:
                 deferred = load_evidence
-        hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, reference,
+        hits = self._rank(query, scope, evidence, size, pool, channels, multi_hop, threshold, reference,
                           deferred=deferred)
         if use_assist and not (verbatim and _answered_by_source(query, evidence)):
             try:
@@ -234,7 +238,7 @@ class RetrievalEngine:
                     hints = self.hints(scope) if self.assist_fn else {}
                     terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
                                                   main_runtime=self.runtime, **hints)
-                more = self._rank(' '.join(terms), scope, [], size, pool, True, False,
+                more = self._rank(' '.join(terms), scope, [], size, pool, (), False,
                                   threshold, reference) if terms else []
                 if more:
                     for _, info in more:
@@ -268,12 +272,10 @@ class RetrievalEngine:
         return hits, evidence
 
     def qa_bundle(self, query, *, team_id, user_id, agent_id, task_id, multi_hop=False,
-                  limit=10, allow_assist=False, backfill=True, context_window=1, as_of=None):
+                  limit=10, allow_assist=False, as_of=None):
         """Return up to five user sources. Neighbors fill only unused slots."""
         if not all((team_id, user_id, agent_id)) or task_id is None:
             raise ValueError("QA requires a complete scope")
-        if context_window not in (0, 1):
-            raise ValueError("context_window must be 0 or 1")
         tenant = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id)
         at = normalize_validity_time(as_of)
         cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
@@ -281,7 +283,7 @@ class RetrievalEngine:
                                        allow_assist=allow_assist, allow_learning=False, l0_limit=5, as_of=at)
         sources = []
         db = self.store.l0_db
-        if backfill and db is not None:
+        if db is not None:
             for atom, _ in hits[:3]:
                 for row in db.read_user_evidence(atom):
                     if cutoff is None or row['timestamp'] <= cutoff:
@@ -298,7 +300,7 @@ class RetrievalEngine:
 
         add(current)
         add(raw)
-        if context_window and current and len(evidence) < 5:
+        if current and len(evidence) < 5:
             neighbors = db.read_adjacent_user_evidence(
                 [h.message_id for h in current[:3]], **tenant, cutoff_ms=cutoff)
             add(self._current_evidence(neighbors, scope))
@@ -388,8 +390,6 @@ class RetrievalEngine:
                     entities.sort(key=lambda uid: positions.get(uid, pool))
                 weight = 1.15 if direct else (.02 if hub else .85)
                 yield 'entity', weight, entities
-            saturated = len(fts) >= size and len(entities) >= size
-            if entities and (multi or not saturated or not store.retrieval.get('adaptive_neighbor', True)):
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
                 support = {}
                 for _, rows in graph.neighbors(store._conn, seeds, scope['valid_at'] or utc_iso(),
@@ -460,7 +460,7 @@ class RetrievalEngine:
                   and (a.teamId, a.userId, a.agentId, a.taskId) in tenants}
         return [(loaded[uid], score) for uid, score in winners.items() if uid in loaded]
 
-    def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now, *, deferred=None):
+    def _rank(self, query, scope, evidence, size, pool, channels, multi, threshold, now, *, deferred=None):
         cue = parse_temporal_cue(query)
         terms = search_terms(query)
         scores, external = {}, {}
@@ -483,17 +483,16 @@ class RetrievalEngine:
             if evidence:
                 vote('source', .8, self._sources(evidence, scope, pool))
         local_ids = set(scores)
-        if not local:
-            for channel in self.channels:
-                try:
-                    pairs = [(a, score) for a, score in channel.search(query, limit=pool, scope={k: v for k, v in scope.items() if k != 'session_atoms'})
-                             if score >= threshold and _allowed(a, scope)][:pool]
-                    vote(channel.name, channel.weight, [a.id for a, _ in pairs])
-                    for a, score in pairs:
-                        external.setdefault(a.id, a)
-                        scores[a.id].setdefault('external_scores', {})[channel.name] = score
-                except Exception:
-                    logger.debug('External search unavailable')
+        for channel in channels:
+            try:
+                pairs = [(a, score) for a, score in channel.search(query, limit=pool, scope={k: v for k, v in scope.items() if k != 'session_atoms'})
+                         if score >= threshold and _allowed(a, scope)][:pool]
+                vote(channel.name, channel.weight, [a.id for a, _ in pairs])
+                for a, score in pairs:
+                    external.setdefault(a.id, a)
+                    scores[a.id].setdefault('external_scores', {})[channel.name] = score
+            except Exception:
+                logger.debug('External search unavailable')
         # Reuse votes and already loaded rows when a sparse result needs evidence.
         # Never call external channels twice for the same request.
         loaded = {}

@@ -287,7 +287,7 @@ class MemorySystem:
         ranked = [(atom, scores, 'subagent' if self._is_child else 'self') for atom, scores in own]
         if self._parent_scope:
             agent, task = self._parent_scope
-            parent = pipeline.recall_scored(query, agent_id=agent, task_id=task, include_l0=False,
+            parent = pipeline.recall_scored(query, agent_id=agent, task_id=task, l0_limit=0,
                                             allow_learning=False, allow_assist=False, **options)
             ranked.extend((a, info, 'parent') for a, info in parent)
             ranked.sort(key=lambda hit: -hit[1]['final_score'])
@@ -320,8 +320,7 @@ class MemorySystem:
             raise ValueError('A writable task requires an unused session ID')
         mode = 'report_only' if readonly else ('capture_only' if self._local_only else 'primary')
         # L3 is shared per user. Task facts must not implicitly enter it.
-        config = merge_config(self.config, {'user_profile': {'enabled': False},
-                                           'memory': {'atom': {'scenario': {'enabled': False}}}})
+        config = merge_config(self.config, {'user_profile': {'enabled': False}})
         child = MemorySystem(self.home, session_id=session_id or f'task-{uuid4().hex}',
                              agent_id=agent_id, task_id=task_id, team_id=self.team_id,
                              user_id=self.user_id, platform=self.platform, agent_context=mode,

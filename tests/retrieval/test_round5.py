@@ -64,7 +64,7 @@ def test_l0_oversampling_never_gives_extra_source_votes(tmp_path):
                 id=row.message_id, timestamp=row.message_id,
                 role=row.role, content=row.content)])
         raw.search_l0_scoped = Mock(side_effect=lambda q, **kw: rows[:kw['limit']])
-        options = dict(SCOPE, include_l0=True, l0_limit=1)
+        options = dict(SCOPE, l0_limit=1)
         hits, evidence = db.search_bundle('release', **options)
         assert raw.search_l0_scoped.call_args.kwargs['limit'] == 3
         assert [a.id for a, _ in hits] == [covered.id]

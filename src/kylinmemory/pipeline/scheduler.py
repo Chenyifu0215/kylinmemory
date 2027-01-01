@@ -96,7 +96,7 @@ class SchedulingMixin:
         return {
             "conversation_count": 0,
             "buffer": [],
-            "warmup_threshold": 1 if self.l1_warmup else 0,
+            "warmup_threshold": self.initial_warmup_threshold,
             "last_active": time.time(),
             "last_l2": 0.0,
             "l2_pending": 0,
@@ -123,9 +123,7 @@ class SchedulingMixin:
 
     def _l1_trigger_threshold(self, state: Mapping[str, Any]) -> int:
         """Return the active user-turn threshold for one scheduler state."""
-        if self.l1_warmup:
-            return int(state.get("warmup_threshold") or self.l1_threshold)
-        return self.l1_threshold
+        return int(state.get("warmup_threshold") or self.l1_threshold)
 
     def _reconcile_l0_scheduler_state(
         self,
@@ -411,10 +409,10 @@ class SchedulingMixin:
                 del state["buffer"][:len(snapshot["buffer"])]
                 state["conversation_count"] = max(0, state["conversation_count"] - snapshot["conversation_count"])
                 state["l1_retry_count"] = 0
-                if self.l1_warmup and state.get("warmup_threshold", 0):
+                if state.get("warmup_threshold"):
                     next_threshold = int(state["warmup_threshold"]) * 2
                     state["warmup_threshold"] = 0 if next_threshold >= self.l1_threshold else next_threshold
-                state["l2_pending"] = int(self.events.enabled)
+                state["l2_pending"] = 1
                 # notify_conversation replaces the context, even for same-tick notifications.
                 if state["context"] is snapshot["context"]:
                     state["context"] = context
@@ -425,8 +423,7 @@ class SchedulingMixin:
                             self._reconcile_l0_scheduler_state(session_ref, state)
                         except Exception:
                             logger.warning("L0 refresh failed after concurrent notification", exc_info=True)
-                if self.events.enabled:
-                    self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
+                self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
                 self._persist_scheduler_state(session_ref)
                 if has_full_backlog:
                     self._schedule_idle_flush(session_ref, delay=0, **context)
@@ -547,7 +544,7 @@ class SchedulingMixin:
                 state["l2_fire_at"] = 0.0
                 state["l2_source"] = ""
             # Custom document writers can defer processing until a later run.
-            if self.events.enabled and not result.get("deferred"):
+            if not result.get("deferred"):
                 self._schedule_l2_flush(session_ref, source="max-interval", **state["context"])
             self._persist_scheduler_state(session_ref)
         return result
@@ -627,9 +624,7 @@ class SchedulingMixin:
                 self._schedule_idle_flush(key, delay=delay, **context)
             elif callable(self.l0_reader) and state.get("l1_backlog_pending"):
                 self._schedule_idle_flush(key, delay=self.l1_idle_seconds, **context)
-            if not self.events.enabled:
-                state.update(l2_pending=0, l2_fire_at=0., l2_source="")
-            elif state.get("l2_pending") or state.get("l2_fire_at"):
+            if state.get("l2_pending") or state.get("l2_fire_at"):
                 source = str(state.get("l2_source") or "delay-after-l1")
                 if source == "max-interval":
                     delay = max(0.0, float(state.get("l2_fire_at") or 0.0) - time.time())

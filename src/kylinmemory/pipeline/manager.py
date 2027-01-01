@@ -44,14 +44,13 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         # records, matching MemoryCore's fail-open batchDedup contract.
         self.deduper = deduper
         # Resolve at call time so background conflict checks follow model
-        # switches and credential rotation just like L1/L2 extraction.
+        # switches and credential rotation just like L1 extraction.
         self.main_runtime = main_runtime
         # The L1 runner reads incremental rows from durable L0 instead
         # of treating the scheduler's in-memory message buffer as evidence.
         # The built-in provider wires this to SQLite L0; tests and third-party
         # callers may omit it and retain the legacy buffer path.
         self.l0_reader = l0_reader
-        self.enable_dedup = bool(self.config.get("enable_dedup", True))
         self.cross_session_conflict_detection = bool(self.config.get("cross_session_conflict_detection", True))
         self.conflict_scene_recent_k = max(0, int(self.config.get("conflict_scene_recent_k", 6) or 0))
         self.conflict_recall_top_k = max(
@@ -92,17 +91,8 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         atom_cfg = self.config
         self.l1_threshold = max(1, int(atom_cfg.get("every_n_conversations", atom_cfg.get("checkpoint_turns", 5)) or 5))
         self.l1_idle_seconds = max(0.0, float(atom_cfg.get("l1_idle_timeout_seconds", atom_cfg.get("idle_timeout_seconds", atom_cfg.get("settle_delay_seconds", 600))) or 0))
-        # Warm-up is useful only when it can ramp through more than one
-        # smaller checkpoint (1 -> 2 -> 4 -> target).  With a target of 2 it
-        # used to flush the first conversation immediately, so the first
-        # steady-state run contained only the second conversation.  That made
-        # ``every_n_conversations: 2`` behave like two unrelated one-turn
-        # extraction jobs.  Keep the configured threshold authoritative for
-        # these small windows; larger targets retain MemoryCore warm-up.
-        self.l1_warmup = (
-            bool(atom_cfg.get("enable_warmup", True))
-            and self.l1_threshold > 2
-        )
+        # Two-turn windows would otherwise split into two one-turn jobs.
+        self.initial_warmup_threshold = 1 if self.l1_threshold > 2 else 0
         self.l1_retry_seconds = max(0.0, float(atom_cfg.get("retry_base_delay_seconds", 30) or 0))
         self.l1_max_retries = max(0, int(atom_cfg.get("max_attempts", 5) or 0))
         # L1 batch limits count user turns, not raw L0 rows. Assistant text is
