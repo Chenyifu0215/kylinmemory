@@ -114,7 +114,8 @@ _L1_MEMORY_PROPERTIES = {
     },
     "metadata": {"type": "object"},
     "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
-                 "description": "Useful aliases or search phrases only. Exclude entities and generic labels."},
+                 "description": "Keep distinctive original terms and, when useful, 2-4 grounded colloquial "
+                                "aliases or search categories. No filler, entities or inferred facts."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
                  "description": "Explicit key entities or projects."},
     "event_start": {"type": "string", "description": "Event date: YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO datetime."},
@@ -680,7 +681,7 @@ class OpenAICompatibleAtomExtractor:
 
     # Bump when the model-facing JSON contract changes. This version is part
     # of durable-job idempotency, so settled sessions can be reprocessed.
-    version = "l1-v12-optional-keywords"
+    version = "l1-v13-source-terms"
 
     def __init__(
         self,
@@ -819,6 +820,9 @@ class OpenAICompatibleAtomExtractor:
             if progress and more and not cached:
                 progress.save(batches, accepted)
             if accepted:
+                from kylinmemory.atom.source_terms import preserve_source_terms
+
+                preserve_source_terms(accepted, batch)
                 previous = accepted[-1].scene_name
                 candidates.extend(accepted)
             batches += 1

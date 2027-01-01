@@ -8,7 +8,8 @@ logger = logging.getLogger(__name__)
 def is_low_confidence(hits, threshold=0.0175, min_results=1, *, only_on_empty=True):
     if not hits or only_on_empty:
         return not hits
-    return len(hits) < min_results or hits[0][1]['final_score'] < threshold
+    top = hits[0][1]
+    return len(hits) < min_results or top.get('pre_span_score', top['final_score']) < threshold
 
 
 def expand_query_with_llm(query, *, scene_hints, entity_hints, config, assist_fn=None, main_runtime=None):
