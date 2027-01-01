@@ -1,5 +1,7 @@
 """Bound prompt size and avoid repeating evidence already covered by facts."""
 import re
+from functools import cached_property
+
 from kylinmemory.security.redact import redact_sensitive_text
 from .tokenizer import bigrams, jaccard_similarity
 
@@ -40,13 +42,28 @@ def _covered_by_fact(raw, fact, query):
     return False
 
 
+class _DedupText:
+    """Keep only the text until a comparison needs its features."""
+
+    def __init__(self, text):
+        self.text = text
+
+    @cached_property
+    def key(self):
+        # Small changes to numbers and negations can reverse the meaning.
+        return re.findall(r'\d+|不|无|未|禁止|否|\b(?:no|not|never)\b', self.text.casefold())
+
+    @cached_property
+    def grams(self):
+        return bigrams(self.text)
+
+
 def distinct(text, seen, threshold):
-    # Small changes to numbers and negations can reverse the meaning.
-    key = re.findall(r'\d+|不|无|未|禁止|否|\b(?:no|not|never)\b', text.casefold())
-    grams = bigrams(text)
-    if any(key == k and jaccard_similarity(grams, g) >= threshold for k, g in seen):
+    candidate = _DedupText(text)
+    if any(candidate.key == prior.key and jaccard_similarity(candidate.grams, prior.grams) >= threshold
+           for prior in seen):
         return False
-    seen.append((key, grams))
+    seen.append(candidate)
     return True
 
 

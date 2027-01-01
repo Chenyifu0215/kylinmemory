@@ -76,8 +76,8 @@ def query_terms(text, limit=24, *, stem=True):
     return list(distinct)[:limit]
 
 
-def index_text(text):
-    return ' '.join(_tokens(text))
+def index_text(text, *, stem=True):
+    return ' '.join(_tokens(text, stem=stem))
 
 
 def build_fts_match(terms, *, require_all=False):

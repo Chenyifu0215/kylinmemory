@@ -93,12 +93,13 @@ class AtomStore:
     def _migrate_search(self):
         """Rebuild the full-text index if missing or its tokenizer changed."""
         db = self._conn
-        if not needs_reindex(db, 'l1', revision=3) and self._table_exists('l1_fts'):
+        if not needs_reindex(db, 'l1', revision=4) and self._table_exists('l1_fts'):
             return
         db.execute("DROP TABLE IF EXISTS l1_fts")
         # Newer SQLite can discard the redundant text while supporting normal DELETE.
         options = ", content='', contentless_delete=1" if sqlite3.sqlite_version_info >= (3, 43) else ""
-        db.execute(f"CREATE VIRTUAL TABLE l1_fts USING fts5(entities, keywords, scene_name, content{options})")
+        db.execute("CREATE VIRTUAL TABLE l1_fts USING fts5(entities, keywords, scene_name, content,"
+                   f" tokenize='porter unicode61'{options})")
         cursor = db.execute("SELECT * FROM l1_scoped_records")
         while rows := cursor.fetchmany(256):
             for row, atom in zip(rows, self._rows(rows)):
@@ -106,8 +107,9 @@ class AtomStore:
 
     def _project(self, rowid, atom):
         fields = (' '.join(atom.entities), ' '.join(atom.keywords), atom.scene_name, atom.content)
+        # Porter handles inflections once. Adding manual stems would inflate BM25 term frequencies.
         self._conn.execute("INSERT INTO l1_fts(rowid, entities, keywords, scene_name, content) VALUES (?,?,?,?,?)",
-                           (rowid, *map(index_text, fields)))
+                           (rowid, *(index_text(field, stem=False) for field in fields)))
 
     def _remove_fts_and_sources(self, record_id: str) -> int | None:
         row = self._conn.execute(

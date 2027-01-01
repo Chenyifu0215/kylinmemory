@@ -277,7 +277,8 @@ class RetrievalEngine:
                 fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
             yield 'fts', 1, fts
             if _PREF_INTENT.search(query) and not scope['types']:
-                topic = [term for term in query_terms(_PREF_INTENT.sub(' ', query)) if term not in _PREF_FRAME]
+                topic = [term for term in query_terms(_PREF_INTENT.sub(' ', query), stem=False)
+                         if term not in _PREF_FRAME]
                 if topic and topic != terms:
                     yield 'pref_topic', .65, lexical(False, topic)
                 count = min(4, size)
@@ -385,7 +386,7 @@ class RetrievalEngine:
 
     def _rank(self, query, scope, evidence, size, pool, local, multi, threshold, now, *, deferred=None):
         cue = parse_temporal_cue(query)
-        terms = query_terms(query)
+        terms = query_terms(query, stem=False)
         scores, external = {}, {}
 
         def vote(name, weight, ids):
@@ -456,7 +457,7 @@ class RetrievalEngine:
         """Fill empty slots only, using two shared non-query terms from one seed."""
         excluded = {a.id for a, _ in hits}
         for seed, _ in hits[:3]:
-            hints = [word for word in query_terms(" ".join([*seed.entities, *seed.keywords]))
+            hints = [word for word in query_terms(" ".join([*seed.entities, *seed.keywords]), stem=False)
                      if word not in terms and len(word) >= 2][:6]
             if len(hints) < 2:
                 continue
@@ -473,7 +474,7 @@ class RetrievalEngine:
             for candidate in self.store.get_many([r[0] for r in ids if r[0] not in excluded]):
                 if not _allowed(candidate, exact):
                     continue
-                overlap = set(hints).intersection(query_terms(candidate.content))
+                overlap = set(hints).intersection(query_terms(candidate.content, stem=False))
                 if len(overlap) < 2:
                     continue
                 proposal = candidate, dict(bridge_terms=sorted(overlap), final_score=0.0)
