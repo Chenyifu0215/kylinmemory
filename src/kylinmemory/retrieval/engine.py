@@ -10,9 +10,10 @@ from threading import Lock
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph
 from .assist import expand_query_with_llm, is_low_confidence
+from .channels import L0Hit
 from .packer import RAW_CUE, deduplicate_atoms
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
-from .tokenizer import build_fts_match, query_terms, search_terms, span_scores, span_terms
+from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
 
 logger = logging.getLogger(__name__)
 _PREF_INTENT = re.compile(
@@ -25,6 +26,17 @@ _PREF_FRAME = frozenset(
     "useful interesting interest resources resource upcoming upcom soon lately".split()
 )
 _FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId")
+
+
+def _answered_by_source(query, evidence):
+    """A single scoped user message must cover at least 75% of the query."""
+    if not evidence:
+        return False
+    terms = set(search_terms(query))
+    return bool(terms) and any(
+        row.role == 'user' and 4 * len(terms.intersection(index_text(row.content, stem=False).split())) >= 3 * len(terms)
+        for row in evidence
+    )
 
 
 def _filters(scope):
@@ -202,7 +214,7 @@ class RetrievalEngine:
         reference = datetime.fromisoformat(at) if at else now
         hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, reference,
                           deferred=deferred)
-        if use_assist:
+        if use_assist and not (verbatim and _answered_by_source(query, evidence)):
             try:
                 low = is_low_confidence(
                     hits, threshold=float(assist.get('confidence_threshold', .0175)),
@@ -212,8 +224,12 @@ class RetrievalEngine:
                 prefer = (not low and assist.get('preference_fallback') is True
                           and not scope['types'] and _PREF_INTENT.search(query)
                           and not any(atom.type == 'persona' for atom, _ in hits))
-                terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
-                                              main_runtime=self.runtime, **self.hints(scope)) if low or prefer else []
+                terms = []
+                if low or prefer:
+                    # Only custom adapters consume the scoped vocabulary.
+                    hints = self.hints(scope) if self.assist_fn else {}
+                    terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
+                                                  main_runtime=self.runtime, **hints)
                 rewrite_scope = dict(scope, types=('persona',)) if prefer else scope
                 more = self._rank(' '.join(terms), rewrite_scope, [], size, pool, True, False,
                                   threshold, reference) if terms else []
@@ -224,8 +240,12 @@ class RetrievalEngine:
                             and exact_scope and not at and not include_superseded
                             and team_id and user_id and agent_id and task_id is not None):
                         self._learn(query, more[0][0])
+                    # Only an explicit persona fallback may displace a local winner.
+                    head = [] if prefer else hits[:1]
+                    if head:
+                        more = [h for h in more if h[0].id != head[0][0].id]
                     seen = {a.id for a, _ in more}
-                    hits = (more + [h for h in hits if h[0].id not in seen])[:size]
+                    hits = (head + more + [h for h in hits[len(head):] if h[0].id not in seen])[:size]
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
         if hits and sampled and not verbatim:
@@ -243,6 +263,33 @@ class RetrievalEngine:
                     self._cache.move_to_end(key)
                     if len(self._cache) > 128:
                         self._cache.popitem(last=False)
+        return hits, evidence
+
+    def qa_bundle(self, query, *, team_id, user_id, agent_id, task_id, multi_hop=False,
+                  limit=10, allow_assist=False, backfill=True):
+        """Synchronous QA retrieval. Only current, exact-scope user sources may be quoted."""
+        if not all((team_id, user_id, agent_id)) or task_id is None:
+            raise ValueError("QA requires a complete scope")
+        scope = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
+                     exact_scope=True)
+        hits, raw = self.search_bundle(query, **scope, limit=limit, multi_hop=multi_hop,
+                                       allow_assist=allow_assist, allow_learning=False, l0_limit=5)
+        sources = []
+        if backfill and self.store.l0_db is not None:
+            for atom, _ in hits[:3]:
+                for row in self.store.l0_db.read_user_evidence(atom):
+                    sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
+                                         row['timestamp'], 0.))
+        # A shared message can also support a replaced or explicitly forgotten fact.
+        current = self._current_evidence(sources, dict(scope, valid_at=utc_iso()))
+        evidence, seen = [], set()
+        for hit in [*current, *raw]:
+            if hit.role != 'user' or hit.content in seen:
+                continue
+            seen.add(hit.content)
+            evidence.append(hit)
+            if len(evidence) == 5:
+                break
         return hits, evidence
 
     def _learn(self, query, atom):

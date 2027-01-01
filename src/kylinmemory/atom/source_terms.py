@@ -29,8 +29,6 @@ _SENTENCE = re.compile(r"[。！？!?;；\n]+|\.(?=\s|$)")
 _TERM = re.compile(r"[《「『“【]([\u3400-\u9fff]{2,12})[》」』”】]|[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _ZH_PREDICATE = r"最喜欢|喜欢|最爱|偏爱|必点|[只爱][吃喝看用买]|[买喝吃去看]了"
-_ZH_ASSERTION = re.compile(_ZH_PREDICATE + r"|经常去|曾经去过|自己[做煎煮]|现在[住用]|换成")
-_ZH_SHORT = re.compile(r"[\u3400-\u9fff、，]{1,48}")
 _ZH_CONTEXT = re.compile(
     r"(?:我|在|平时|通常|最近|每天|周末|早上|中午|下午|晚上|通勤|公司楼下|公司附近|公司旁边|办公室|泡着喝)+"
 )
@@ -41,6 +39,8 @@ _ZH_STATE_CHANGE = re.compile(_ZH_VERB + r"|住在|换成|首选|使用")
 _ZH_BREAK = re.compile(
     _ZH_PREDICATE + "|" + _ZH_VERB + r"|(?<!目)的(?![确士])|了(?![解不])|这种|那种|以及|还有|然后|搭配|"
     r"平时|通常|经常|最近|上次|每天|周末|早上|中午|下午|晚上|通勤|基本|自己|特别|一直|"
+    r"从[\u3400-\u9fff]{1,16}?搬[到去至]|搬[到去至]|(?:上班|下班|回家)路上|工作日|早餐|午餐|晚餐|"
+    r"前往|带上|配上|加上|加了|搭乘|送给|一起去|睡前|都会|(?:来|服用)?[一二两三四五六七八九十]+[粒片杯罐]|"
     r"打算|准备|想要|可以|需要|公司(?:楼下|附近|旁边)|附近|旁边|顺便|专门|用来|换成|"
     r"现在住在|现在住|现在用|曾经去过|首选(?=..)|去吃|泡着喝|"
     r"习惯|常用|使用|(?:我们|我|用户)(?:在|是)?"
@@ -52,10 +52,12 @@ _ZH_FILLER = frozenset("今天 昨天 明天 现在 之前 以后 时间 时候 
 def _short_assertion(sentence):
     # A comma can separate a time/place qualifier from the only assertion.
     # Do not infer that two unrelated clauses belong to one paraphrased fact.
-    if not _ZH_SHORT.fullmatch(sentence):
+    if _HAN.search(sentence) and len(sentence) > 48:
         return False
-    facts = [part for part in sentence.split("，") if not _ZH_CONTEXT.fullmatch(part)]
-    return len(facts) == 1 and bool(_ZH_ASSERTION.search(facts[0]))
+    if re.search(r"\b(?:but|whereas|while|however|and (?:I|my|we))\b", sentence, re.I):
+        return False
+    facts = [part for part in _CLAUSE.split(sentence) if not _ZH_CONTEXT.fullmatch(part)]
+    return len(facts) == 1
 
 
 def _chinese_fragments(sentence):
@@ -63,14 +65,14 @@ def _chinese_fragments(sentence):
     for run in _HAN.findall(_TERM.sub(" ", sentence)):
         for part in _ZH_BREAK.split(run):
             word = _ZH_PREFIX.sub("", part.removesuffix("是"))
-            if len(word) > 6 and (prefix := _ZH_CONTEXT.match(word)):
+            if (prefix := _ZH_CONTEXT.match(word)) and len(word) - prefix.end() >= 2:
                 word = word[prefix.end():]
-            if 2 <= len(word) <= 6 and word not in _ZH_FILLER:
+            if 2 <= len(word) <= 8 and word not in _ZH_FILLER:
                 yield word
 
 
 _FILLER = frozenset(
-    "please really usually always already actually recently currently because something anything "
+    "please really daily usually always already actually recently currently because something anything "
     "sometimes another favorite favourite prefer remember information general memory "
     "yesterday tomorrow frequently bought finally without although through together "
     "playing using doing going having getting making taking trying thinking looking "
@@ -150,11 +152,11 @@ def preserve_source_terms(items, batch):
             words = set(search_terms(sentence))
             roots = span_terms(words)
             matches = [i for i in refs if anchors[i] & roots]
-            # A short single assertion may be completely paraphrased. Never
-            # transfer this fallback to English terms or competing facts.
+            # Trust a unique citation for a single paraphrased statement in
+            # either language. Competing sources still need a lexical anchor.
             if not matches and len(refs) == len(sentences) == 1 and (
                 _short_assertion(sentence)
-                and _HAN.search(items[refs[0]].content) and not _NEGATIVE.search(items[refs[0]].content)
+                and not _NEGATIVE.search(items[refs[0]].content)
                 and len(user_ids.intersection(items[refs[0]].source_message_ids)) == 1
             ):
                 i = refs[0]
@@ -171,8 +173,6 @@ def preserve_source_terms(items, batch):
                         continue
                     frequency[key] += 1
                     additions[i].setdefault(key, (0, word))
-            if not matches:
-                continue
             for match in _TERM.finditer(sentence):
                 word = match[1] or match[0]
                 if not 2 <= len(word) <= 32 or word.casefold() in _FILLER:
@@ -197,7 +197,7 @@ def preserve_source_terms(items, batch):
         fragments = 0
         for k in ordered:
             rank, word = candidates[k]
-            if k in normalized or (not rank and fragments >= 4):
+            if k in normalized or (not rank and fragments >= 6):
                 continue
             tokens = set(index_text(k).split())
             if tokens <= indexed:

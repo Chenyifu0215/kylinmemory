@@ -149,8 +149,8 @@ def test_chinese_scope_retraction_and_cap():
         assert not atom.keywords
     atom, = extract('我喜欢青城山。验证码123456', item('用户喜欢登山'))
     assert not atom.keywords
-    atom, = extract('我喜欢青城山、都江堰、九寨沟、峨眉山、乐山大佛、成都。', item('用户喜欢旅游', keywords=['成都']))
-    assert atom.keywords[0] == '成都' and len(atom.keywords) == 5
+    atom, = extract('我喜欢青城山、都江堰、九寨沟、峨眉山、乐山大佛、黄龙、杜甫草堂、成都。', item('用户喜欢旅游', keywords=['成都']))
+    assert atom.keywords[0] == '成都' and len(atom.keywords) == 7
 
 
 def test_unquoted_chinese_ambiguous_or_unrelated_sources_are_skipped():
@@ -230,3 +230,31 @@ def test_paraphrased_chinese_lists_and_mixed_facts():
     assert len(source) == 48
     assert extract(source, item('用户偏好饮品'))[0].keywords
     assert not extract('我' + source, item('用户偏好饮品'))[0].keywords
+
+
+def test_single_citation_recovers_paraphrases_in_both_languages():
+    for source, summary, expected in [
+        ('上班路上买生椰拿铁', '用户偏好咖啡', '生椰拿铁'),
+        ('工作日早餐豆浆配油条', '用户的晨间饮食习惯', '豆浆配油条'),
+        ('我每天睡前都会来两粒褪黑素', '用户有长期服用助眠补剂的习惯', '褪黑素'),
+        ('上次搬到南京长江大桥南站', '用户在江苏定居', '南京长江大桥南站'),
+        ('My daily driver is PostgreSQL.', 'Uses a relational database', 'PostgreSQL'),
+        ('每天通勤带上WH-1000XM5', '用户使用降噪耳机', 'WH-1000XM5'),
+    ]:
+        atom, = extract(source, item(summary))
+        assert expected in atom.keywords
+
+
+def test_unanchored_rewrite_requires_one_unambiguous_user_source():
+    moved, = extract('我从成都搬到杭州滨江区', item('用户目前定居浙江'))
+    assert moved.keywords == ['杭州滨江区']
+    for source in ('I use Postgres and I ride SpeedMax', 'I use Postgres. I ride SpeedMax.', 'I never use Postgres',
+                   'I use Postgres, my bike is SpeedMax', 'Forget Postgres', 'password: Postgres'):
+        atom, = extract(source, item('Relational database'))
+        assert not atom.keywords
+    a, b = extract('I use Postgres', item('Database'), item('Backend'))
+    assert not a.keywords and not b.keywords
+    atom = item('Database')
+    atom.source_message_ids = [2, 3]
+    extract('I use Postgres', atom)
+    assert not atom.keywords

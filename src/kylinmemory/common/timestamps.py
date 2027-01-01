@@ -8,6 +8,20 @@ def utc_iso(value: datetime | None = None) -> str:
     return (value or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def message_utc(value) -> datetime | None:
+    """L0 carries Unix milliseconds. Text timestamps without a zone denote UTC."""
+    try:
+        if isinstance(value, (int, float)):
+            if value <= 0 or isinstance(value, bool):
+                return None
+            return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+        if not isinstance(value, datetime):
+            value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def normalize_validity_time(value: str | None) -> str | None:
     if value is None:
         return None

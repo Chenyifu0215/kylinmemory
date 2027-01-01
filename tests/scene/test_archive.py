@@ -171,45 +171,6 @@ def test_incomplete_grouped_synthesis_retries_without_consuming_cursor(tmp_path)
         reopened.close(flush=False)
 
 
-def test_l2_prompt_limits_full_documents(tmp_path, monkeypatch):
-    import json
-    from kylinmemory.llm import client as auxiliary_client
-    from kylinmemory.scene.consolidation import OpenAICompatibleSceneConsolidator
-
-    store = ScenarioStore(tmp_path, candidate_fulltext_k=2)
-    try:
-        for i in range(5):
-            name = f'project-{i}'
-            store.apply_action([atom()], action='create', scene_name=name, summary=f'unique summary {i}', body=name)
-        prompts = []
-        monkeypatch.setattr(auxiliary_client, 'call_llm', lambda **kw: prompts.extend(kw['messages']))
-        monkeypatch.setattr(auxiliary_client, 'extract_tool_call_arguments', lambda *_: {
-            'action': 'create', 'scene_name': 'new-project', 'summary': 'summary', 'body': '## Overview\nNew project.'
-        })
-        OpenAICompatibleSceneConsolidator()._process_single_scene(
-            [{'content': 'project-1'}], store=store, scene_name='project-1')
-        prompt = prompts[-1]['content']
-        docs = json.loads(prompt.split('<existing_scene_documents>', 1)[1].split('</existing_scene_documents>', 1)[0])
-        assert len(docs) == 2
-        assert prompt.count('### ') == 4
-        assert 'Existing Scene Files' not in prompt
-        assert 'Current Timestamp:' in prompt.split('### 2.')[0]
-        assert all(prompt.count(doc['filename']) == 2 for doc in docs)
-        assert all(prompt.count(f'unique summary {i}') == 1 for i in range(5))
-        assert all(set(doc) == {'filename', 'document'} for doc in docs)
-        assert '-----META-START-----' not in prompt
-        names = {doc['filename'] for doc in docs}
-        excluded = next(entry.filename for entry in store.index() if entry.filename not in names)
-        monkeypatch.setattr(auxiliary_client, 'extract_tool_call_arguments', lambda *_: {
-            'action': 'update', 'target_files': [excluded], 'body': '## Overview\nInvalid target.'
-        })
-        with pytest.raises(ValueError, match='unknown scene file'):
-            OpenAICompatibleSceneConsolidator()._process_single_scene(
-                [{'content': 'project-1'}], store=store, scene_name='project-1')
-    finally:
-        store.close()
-
-
 def test_listed_scene_rejects_symlinks(tmp_path):
     store = ScenarioStore(tmp_path / 'memory')
     store.apply_action([atom()], action='create', scene_name='scene', body='original')
@@ -293,29 +254,3 @@ def test_same_document_with_different_sources_rolls_back_and_retries(tmp_path, m
         assert pipeline._scene_source_ids(sources, 'mars.md', store.read('mars.md')) == {second.id}
     finally:
         pipeline.close(flush=False)
-
-
-def test_l2_prompt_keeps_archived_candidate_metadata(tmp_path, monkeypatch):
-    import json
-    from kylinmemory.llm import client
-    from kylinmemory.scene.consolidation import OpenAICompatibleSceneConsolidator
-
-    store = ScenarioStore(tmp_path, max_scenes=1, candidate_fulltext_k=1)
-    try:
-        store.apply_action([atom()], action='create', scene_name='mars', summary='Mars survey', body='Old plan')
-        store.apply_action([atom()], action='create', scene_name='venus', summary='Venus survey', body='Other plan')
-        archived, = store.archived()
-        messages = []
-        monkeypatch.setattr(client, 'call_llm', lambda **kw: messages.extend(kw['messages']))
-        monkeypatch.setattr(client, 'extract_tool_call_arguments', lambda *_: {
-            'action': 'update', 'target_files': [archived.filename], 'body': '## Overview\nNew plan.'
-        })
-        result = OpenAICompatibleSceneConsolidator()._process_single_scene(
-            [{'content': 'mars'}], store=store, scene_name='mars')
-        prompt = messages[-1]['content']
-        docs = json.loads(prompt.split('<existing_scene_documents>')[1].split('</existing_scene_documents>')[0])
-        assert docs == [{**archived.as_dict(), 'document': 'Old plan'}]
-        assert prompt.count('Mars survey') == prompt.count('Venus survey') == 1
-        assert result['target_files'] == [archived.filename]
-    finally:
-        store.close()

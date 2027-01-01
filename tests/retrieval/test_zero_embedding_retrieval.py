@@ -243,3 +243,28 @@ def test_session_deletion_requires_all_sources_and_matches_scope(tmp_path, l0_db
         assert pipeline.delete_session('one', user_id='owner') == 1
         assert not store.get(first.id)
         assert all(store.get(a.id) for a in (second, mixed, missing))
+
+
+def test_skip_rewrite_only_for_sufficient_user_evidence(tmp_path):
+    from unittest.mock import Mock
+    from kylinmemory.retrieval.channels import L0Hit
+    from kylinmemory.retrieval.engine import _answered_by_source
+
+    def row(body, role='user'):
+        return L0Hit(1, 'chat', role, body, 1, 1.)
+
+    query = 'alpha beta gamma delta'
+    assert _answered_by_source(query, [row('alpha beta gamma')])
+    assert not _answered_by_source(query, [row('alpha beta'), row('gamma delta')])
+    assert not _answered_by_source(query, [row(query, 'assistant')])
+
+    rewrite = Mock(return_value=[])
+    with closing(MemoryDB(tmp_path/'raw.db')) as db, closing(AtomStore(
+        tmp_path, l0_db=db, assist_fn=rewrite, retrieval={'llm_assist': {'enabled': True}}
+    )) as store:
+        capture(db, 'chat', '压测结果是 412ms')
+        assert store.search_bundle('压测 412ms', **SCOPE)[1]
+        rewrite.assert_not_called()
+        store.search_bundle('压测 987ms', **SCOPE)
+        store.search_bundle('压测 412ms', **dict(SCOPE, user_id='other'))
+        assert rewrite.call_count == 2

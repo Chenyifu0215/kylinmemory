@@ -88,15 +88,15 @@ Chat Completions 地址只填域名时会自动补 `/v1`，已有路径保持原
 
 **关键词匹配**　写入时合并 `keywords`、`tags` 和 `aliases`。整词与实体相同的关键词会被剔除，比较时统一全半角、大小写和空白。只与正文重复的词仍可保留。模型可提供最多 6 个关键词，包括有依据的原词、口语别名和场景类别，不必凑数。最终没有关键词时 SQLite 存为 `NULL`。全文索引仍检索正文，不再从正文自动补词。中文按双字切分，代码标识符会拆分。L1 全文索引和查询由 SQLite FTS5 的 `porter unicode61` 统一处理英文词干。升级后首次打开已有数据库时，系统会自动重建 L1 全文索引，保留原始记忆和来源关联。L0 和 L2 沿用原有分词方式。
 
-**时间匹配**　单独指定月份只调整已有候选的排名。查询历史有效版本用 `as_of`。
+**时间匹配**　内置 L1 提取器只在模型未给出事件起止日期、单条用户来源只对应一条事实时，尝试按消息的 UTC 日期补录事件日期。支持部分中英文已发生事件，如“昨天我搬家了”“上个月我买了相机”“Last year I graduated”。月份和年份保留原精度。对转述、计划、习惯、多时间点和缺少时间戳的消息保守跳过。规则不会修正模型已填的错误日期。单独指定月份只调整已有候选的排名。查询历史有效版本用 `as_of`。
 
 **原词补录**　内置 L1 提取器在模型返回后，从该条记忆引用的已预处理用户消息里补录最多 8 个原词，与模型关键词合并存储。优先保留型号、引号内的中文名称、数字和有区分度的英文词。通常按句子与候选正文、实体的词项交集确定唯一归属。多条记忆引用同一条中文消息时按分句判断。跳过归属不明、基本身份、隐私边界和指令类记忆。普通英文小写词从 5 个字母起参与筛选，过滤 playing 等高频词，保留 hiking、camping 等活动词。
 
-无引号中文按常用口语边界提取 2–6 字的连续原文片段，每条记忆最多补 4 个，计入上述 8 个名额。正文、实体和已有关键词已覆盖全部双字词项时不补。例如“我不喝美式，早上通勤必点瑞幸的生椰拿铁”可补“瑞幸”和“生椰拿铁”。若模型完全改写原句，只有一条被引用的用户消息、一个候选和一个有效分句时，含明确偏好或动作的纯中文短句（最多 32 字）还可以给非否定的中文摘要补词。此规则可能误判归属。
+无引号中文按常用口语边界提取 2–8 字的连续原文片段，每条记忆最多补 6 个，计入上述 8 个名额。正文、实体和已有关键词已覆盖全部双字词项时不补。例如“我不喝美式，早上通勤必点瑞幸的生椰拿铁”可补“瑞幸”和“生椰拿铁”。若模型完全改写原句，只有一条被引用的用户消息、一个候选和一个有效分句时，中英文都可给非否定摘要补词，无需匹配指定动词。含中文的句子最多 48 字，逗号分开的时间、地点等限定语可与单个事实一起处理。此规则可能误判归属。
 
 含凭证等敏感标记的整条消息跳过补录。明确声明身份、更正或要求遗忘时跳过对应句子，普通否定只跳过所在分句。同一提取批次中，遗忘请求点名的原词也会从其他句子的自动补录候选中剔除。该规则只控制本地补词，不修改模型返回的关键词或已有记忆。筛选依赖文字匹配，可能遗漏专名或引入无关词。既有记录不会批量回填。
 
-**辅助改写**　显式配置 `confidence_threshold` 或 `min_results` 后，最终首位记录在句级加权前的得分低于阈值（默认 0.0175）或结果不足（默认 1 条）也会触发。单独开启 `preference_fallback` 后，未指定类型的偏好查询已有命中却缺少 persona 时，也可触发一次改写。仅由该开关触发时，改写只召回 persona。每次最多使用 5 个词，`max_tokens` 默认 64、最高 128，`timeout_seconds` 默认 3。查询、场景名和实体提示可能发给聊天模型。改写失败时保留本地结果。
+**辅助改写**　显式配置 `confidence_threshold` 或 `min_results` 后，最终首位记录在句级加权前的得分低于阈值（默认 0.0175）或结果不足（默认 1 条）也会触发。单独开启 `preference_fallback` 后，未指定类型的偏好查询已有命中却缺少 persona 时，也可触发一次改写。普通改写保留本地首位，改写结果去重后插入后续位置。仅由偏好开关触发时，改写只召回 persona，可优先于原首位。明确查原文且单条有效用户原文覆盖至少 75% 查询词项时，跳过改写。每次最多使用 5 个词，`max_tokens` 默认 64、最高 128，`timeout_seconds` 默认 3。内置改写只向模型发送经过脱敏的查询，不带场景和实体列表。自定义改写回调仍能接收范围内的词表提示。改写失败时保留本地结果。
 
 **关键词学习**　同时开启 `llm_assist.enabled` 和 `llm_assist.learn_keywords` 后生效。可写的 Python `recall()` 在本地零命中、改写成功时最多保存两个词。错误关联也会持久化。只读 CLI、后台预取、`memory_search` 和历史查询都禁用学习。
 
@@ -419,7 +419,7 @@ SQLite 的 `l2_events` 只保存编号、归属和名称，`l2_event_atoms` 保�
 
 ### 画像更新与证据
 
-L1 仅为有长期个性化价值的记忆填写 `profile_group`。新记录必须有有效分类才能进入 L3，未分类的 `persona` 仅保存在 L1。自定义提取器也需要明确填写分类。替换待处理记忆时可沿用其已有分类。`memory.db` 的 `l3_pending` 保存原子 ID、类别和失败次数。L3 按类别读取证据、相关旧画像、字段说明和工具路径。画像独立加密保存，用于系统提示词。
+L1 仅为有长期个性化价值的记忆填写 `profile_group`。新记录必须有有效分类才能进入 L3，未分类的 `persona` 仅保存在 L1。自定义提取器也需要明确填写分类。替换待处理记忆时可沿用其已有分类。`memory.db` 的 `l3_pending` 保存原子 ID、类别和失败次数。L3 按类别把待处理的 L1 证据、相关旧画像和对应字段说明交给模型批量提取。旧画像只供比对，L2 目录和正文不参与提取。画像独立加密保存，用于系统提示词。
 
 默认攒够 5 条或累计到 20 轮且有待处理内容时更新。识别到明确更正、删除或隐私限制会优先处理。`commit()` 和会话结束时处理尾批。正常可写启动时会重试积压项。轮数在内存中计数，队列可跨重启恢复。未入队的历史 L1 不会自动重跑。
 
@@ -509,20 +509,31 @@ bash tests/run_tests.sh --module integration -q
 - **插件入口**　旧插件沿用 `integration/plugin.py`，插件模板位于 `plugin_template/`，模型协议适配位于 `llm/adapters.py`。每个记忆管理器只启用首个注册的提供方，重复注册会记录警告。
 - **画像模型**　独立命令 `kylinmemory-profile observe` 使用 `KYLINMEMORY_PROFILE_LLM_*`。原有 `OPENAI_API_KEY`、`OPENAI_PROFILE_MODEL`、`OPENAI_API_MODE`、`OPENAI_TRUST_ENV` 和 `OPENAI_PROXY_URL` 分别对应新前缀下的 `API_KEY`、`MODEL`、`API_MODE`、`TRUST_ENV` 和 `PROXY_URL`。旧代理配置仅提示迁移。设置 `KYLINMEMORY_PROFILE_LLM_TRUST_ENV=false` 可关闭环境代理。
 
-### 离线评测
+### 检索评测与端到端问答
+
+Eval60 使用固定的合成 L1 和 L0 数据，适合比较检索策略。它不运行 L1 提取，不能验证写入侧补词效果。默认返回 Top10，报告 R@1、R@5、R@10、MRR 和平均查询耗时。加 `--top-k 5` 可复现原有候选数量。
+
+```bash
+python tests/benchmarks/retrieval_eval.py --skip-scale
+python tests/benchmarks/retrieval_eval.py --skip-scale --enable-p2
+python tests/benchmarks/retrieval_eval.py --skip-scale --live-assist --threshold 0.0175
+```
+
+第一条使用本地检索，第二条使用预制改写，第三条调用当前配置的模型。真实改写启用偏好兜底，关闭关键词学习，单次请求超时设置为 15 秒。仅在低置信或偏好缺失时向模型发送脱敏查询，可能产生费用。报告单列请求次数、可用改写次数、错误、耗时和模型返回的 Token 用量，缺失用量时为 `null`。调用异常时保留本地结果并以非零状态退出。
 
 在项目根目录运行以下命令。示例使用 uv 加载当前项目，请将数据集路径和 `my_eval_backend` 替换为实际路径和评测后端模块名。
 
 ```bash
-uv run --locked --extra dev python tests/benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20
-uv run --locked --extra dev python tests/benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop
+uv run --locked --extra dev python tests/benchmarks/evaluate.py locomo /path/to/locomo.json --backend my_eval_backend --limit 20 --qa
+uv run --locked --extra dev python tests/benchmarks/evaluate.py longmemeval /path/to/longmemeval.json --backend my_eval_backend --limit 20 --compare-multi-hop --qa
 ```
 
 如果已安装依赖，只想直接加载当前源码，可在 Bash 中将命令开头的 `uv run --locked --extra dev python` 换成 `PYTHONPATH=src python`。两种方式都需要当前 Python 环境能导入评测后端。
 
+- **问答模式**　`--qa` 使用同步检索，默认取 10 条 L1，从前三条回查原文，结合原有 L0 检索，最多保留 5 条当前范围内的用户证据。证据去重、过滤失效来源和脱敏后装入上下文。默认总预算为 4000 Token，含静态内容，按后端计数。可用 `--top-k 5`、`--no-backfill`、`--budget 4000` 分别调整候选数、关闭定向回填和设置预算。静态内容超出预算时停止。加 `--live-assist` 使用真实改写，自动开启问答模式。即使关闭改写，历史提取与回答也可能调用模型。
 - **多跳对照**　`--compare-multi-hop` 在同一版本、同一份记忆上分别关闭和开启图谱召回，每题调用答题后端两次。
 - **评测后端**　`--backend` 指定可导入的 Python 模块，必须提供 `answer(question, context)` 和 `count_tokens(text)`，可选提供 `is_correct(prediction, expected)` 与 `make_memory(home, session_id)`。
-- **评测结果**　每题在独立临时目录重放历史，分别统计单跳、多跳、知识更新、拒答准确率和平均注入 Token 数。无样本的类别返回 `null`。敏感数据仅使用本地或已获授权的后端。
+- **评测结果**　默认沿用逐题隔离的旧评测。问答模式按 LoCoMo 原始类别编号和 LongMemEval 原始题型分别统计准确率，另报总体准确率、上下文生成耗时与平均注入 Token 数。同一段 LoCoMo 历史只提取一次，问题和答案不写回记忆。无样本的类别返回 `null`。敏感数据仅使用本地或已获授权的后端。
 
 ### 维护 Windows 依赖
 

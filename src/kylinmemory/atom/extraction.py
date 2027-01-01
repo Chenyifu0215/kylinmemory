@@ -15,6 +15,7 @@ from typing import Any, Protocol, Sequence
 
 from kylinmemory.common.files import atomic_write_text
 from kylinmemory.common.timestamps import normalize_event_span
+from kylinmemory.atom.event_dates import fill_event_dates
 from kylinmemory.atom.models import ATOM_TYPES, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
 from kylinmemory.user_profile.schema import PROFILE_GROUPS
@@ -104,6 +105,7 @@ _L1_MEMORY_PROPERTIES = {
     "type": {
         "type": "string",
         "enum": sorted(ATOM_TYPES),
+        "description": "Repeated habits and durable personal restrictions are persona, even without explicit preference words.",
     },
     "priority": {"type": "integer", "minimum": -1, "maximum": 100},
     "source_message_ids": {
@@ -118,7 +120,7 @@ _L1_MEMORY_PROPERTIES = {
                                 "aliases or search categories. No filler, entities or inferred facts."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
                  "description": "Explicit key entities or projects."},
-    "event_start": {"type": "string", "description": "Event date: YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO datetime."},
+    "event_start": {"type": "string", "description": "Event only. Preserve YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO precision. Never invent a day."},
     "event_end": {"type": "string", "description": "Inclusive end of continuous event only, same precision options."},
     "valid_from": {"type": "string", "description": "Effective time, zoned ISO 8601."},
     "valid_until": {"type": "string", "description": "Expiration, zoned ISO 8601."},
@@ -681,7 +683,7 @@ class OpenAICompatibleAtomExtractor:
 
     # Bump when the model-facing JSON contract changes. This version is part
     # of durable-job idempotency, so settled sessions can be reprocessed.
-    version = "l1-v13-source-terms"
+    version = "l1-v14-event-dates"
 
     def __init__(
         self,
@@ -822,6 +824,7 @@ class OpenAICompatibleAtomExtractor:
             if accepted:
                 from kylinmemory.atom.source_terms import preserve_source_terms
 
+                fill_event_dates(accepted, batch)
                 preserve_source_terms(accepted, batch)
                 previous = accepted[-1].scene_name
                 candidates.extend(accepted)

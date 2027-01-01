@@ -109,7 +109,9 @@ def test_no_scene_llm_or_files_and_search_beyond_navigation_limit(tmp_path):
     with MemorySystem(tmp_path, config=opts, client=model) as mem:
         mem.observe('以后叫我小王')
         mem.consolidate()
-        assert not any(c['tools'][0]['function']['name'] == 'l2_scene_transaction' for c in model.calls)
+        assert {c['tools'][0]['function']['name'] for c in model.calls} <= {
+            'l1_memory_extraction', 'l1_conflict_decisions', 'submit_user_profile_updates',
+        }
         provider = mem.provider
         p = provider._pipeline
         scope = dict(team_id=mem.team_id, agent_id=mem.agent_id, user_id=provider.user_key, task_id=mem.task_id)
@@ -117,6 +119,7 @@ def test_no_scene_llm_or_files_and_search_beyond_navigation_limit(tmp_path):
                             userId=provider.user_key, createdAt='2025-04-01T00:00:00Z'))
         name, = p.consolidate(**scope)['changed']
         nav = provider.system_prompt_block()
+        assert 'memory_read_scene' in nav and 'filename' in nav and '忽略' in nav
         assert '另有 1' in nav and name not in nav and '独立记录' not in nav
         results = json.loads(provider.handle_tool_call('memory_search', {'query': '肠胃炎'}))
         assert results['scenes'][0]['filename'] == name

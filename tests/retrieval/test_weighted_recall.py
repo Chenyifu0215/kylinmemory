@@ -69,3 +69,15 @@ def test_persona_vote_widens_only_for_matching_topics(tmp_path):
         hits = db.search_scored('recommend hiking', limit=12)
         assert sum('persona' in info['channel_ranks'] for _, info in hits) == 8
         assert len(db.search('recommend', exact_scope=True, limit=12)) == 4
+
+
+def test_ordinary_rewrite_keeps_local_top_and_deduplicates(tmp_path):
+    rewrite = Mock(return_value=['mountain', 'weekend'])
+    config = dict(enabled=True, confidence_threshold=1)
+    with closing(AtomStore(tmp_path, retrieval={'llm_assist': config}, assist_fn=rewrite)) as db:
+        db.upsert_many([record('a', 'weekend plans', 'fact', 75),
+                        record('b', 'mountain hiking', 'fact', 90)])
+        assert [a.id for a in db.search('weekend', limit=2)] == ['a', 'b']
+        rewrite.assert_called_once()
+        assert db.search('weekend', limit=1)[0].id == 'a'
+        assert db.search('summit', limit=1)[0].id == 'b'
