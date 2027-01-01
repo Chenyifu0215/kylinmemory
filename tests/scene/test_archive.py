@@ -225,41 +225,28 @@ def test_listed_scene_rejects_symlinks(tmp_path):
         store.read_listed('archive/outside.md')
 
 
-def test_unavailable_consolidator_preserves_pending_work_across_restart(tmp_path, l0_db, link_source):
-    config = {'scenario': {'l2_max_interval_seconds': 0,
-                           'l2_delay_after_l1_seconds': 3600}}
-    pipeline = MemoryPipelineManager(tmp_path, config=config, l0_db=l0_db)
+def test_local_events_survive_restart_without_model_or_document_cursor(tmp_path, l0_db, link_source):
+    config = {'scenario': {'l2_max_interval_seconds': 0}}
+    scope = dict(team_id='default', agent_id='default', user_id='default', task_id='')
     item = link_source(atom(), 'mars')
+    pipeline = MemoryPipelineManager(tmp_path, config=config, l0_db=l0_db)
     try:
         pipeline.atoms.upsert(item)
-        store = pipeline.scene_store()
-        cursor = f'{store.scope}|session:mars'
-        result = pipeline.run_l2('mars')
-        assert result['deferred'] and result['reason'] == 'l2_consolidator_unavailable'
-        assert result['changed'] == [] and not store.index()
-        assert pipeline._load_cursor(cursor) == ''
-        assert pipeline._scheduler_state['mars']['l2_pending'] == 1
-        assert not pipeline._scene_atom_provenance(store.scope)
-        with pytest.raises(ValueError, match='body'):
-            store.consolidate([item], scene_name='mars')
+        result = pipeline.run_l2('mars', **scope)
+        filename, = result['changed']
+        assert filename.startswith('E')
+        assert pipeline._scheduler_state['mars']['l2_pending'] == 0
+        assert not list(tmp_path.rglob('*.md'))
     finally:
         pipeline.close()
 
-    seen = []
-
-    def consolidate(atoms, **kwargs):
-        seen.extend(a.id for a in atoms)
-        return {'action': 'create', 'scene_name': 'mars', 'body': '## 火星观测\n整理后的计划'}
-
-    restored = MemoryPipelineManager(tmp_path, config=config, consolidator=consolidate, l0_db=l0_db)
+    restored = MemoryPipelineManager(tmp_path, config=config, l0_db=l0_db)
     try:
         restored.resume_scheduled_work('mars')
-        assert restored._scheduler_state['mars']['l2_pending'] == 1
-        assert restored.run_l2('mars')['changed'] == ['mars.md']
-        assert restored._load_cursor(cursor) == item.updatedAt
+        assert restored.run_l2('mars', **scope)['skipped']
         assert restored._scheduler_state['mars']['l2_pending'] == 0
-        assert restored.run_l2('mars')['skipped']
-        assert seen == [item.id]
+        text, atoms = restored.scoped_scene_sources(filename, **scope)
+        assert item.content in text and [a.id for a in atoms] == [item.id]
     finally:
         restored.close()
 

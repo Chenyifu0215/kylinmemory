@@ -39,8 +39,8 @@ DEFAULT_CONFIG = {
             },
             "scenario": {
                 "enabled": True,
-                "llm_enabled": True,
-                "max_scenes": 15,
+                "event_window_days": 7,
+                "max_navigation_scenes": 20,
                 "l2_delay_after_l1_seconds": 10,
                 "l2_min_interval_seconds": 900,
                 "l2_max_interval_seconds": 3600,

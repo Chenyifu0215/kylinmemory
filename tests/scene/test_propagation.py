@@ -71,7 +71,7 @@ def test_rebuild_retry_after_restart_keeps_archive_cold(tmp_path):
         store = p.scene_store()
         store._archive("project.md")
         p.atoms.atomic_update(a.id, {"content": "new"})
-        assert p.consolidate()["deferred"]
+        assert p.consolidate_documents()["deferred"]
     with closing(MemoryPipelineManager(tmp_path, consolidator=lambda *args, **kw: {})) as p:
         assert not p.consolidate()["success"]
         assert "old" in p.scene_store().read_listed("archive/project.md")
@@ -85,7 +85,7 @@ def test_rebuild_retry_after_restart_keeps_archive_cold(tmp_path):
         assert calls == [["new"]]
 
 
-def test_change_signal_schedules_l2_even_with_profile_disabled(tmp_path):
+def test_forget_immediately_unlinks_event_even_with_profile_disabled(tmp_path):
     settings = config()
     settings["user_profile"]["enabled"] = False
     with MemorySystem(tmp_path, config=settings, client=Model()) as mem:
@@ -96,11 +96,11 @@ def test_change_signal_schedules_l2_even_with_profile_disabled(tmp_path):
         assert not p._scheduler_state[key]["l2_pending"]
         old = mem.recall("小王")[0]
         assert p.atoms.expire(old["id"])
-        assert p._scheduler_state[key]["l2_pending"]
+        assert not p._scheduler_state[key]["l2_pending"]
         assert not mem.scenes()
         assert not mem.provider.system_prompt_block()
-        assert mem.consolidate()["changed"]
-        assert not p.scene_store(team_id=mem.team_id, agent_id=mem.agent_id).index()
+        assert mem.consolidate()["skipped"]
+        assert not p.atoms._conn.execute("SELECT 1 FROM l2_events").fetchone()
 
 
 def test_replacement_during_model_call_discards_stale_output(tmp_path):
@@ -131,7 +131,7 @@ def test_expired_revision_is_hidden_before_cleanup(tmp_path, monkeypatch):
         monkeypatch.setattr("kylinmemory.scene.sources.utc_iso", lambda: "2100-01-01T00:00:00Z")
         monkeypatch.setattr("kylinmemory.scene.propagation.utc_iso", lambda: "2100-01-01T00:00:00Z")
         assert not p.current_scenes(**SCOPE)
-        assert p.consolidate()["changed"] == ["project.md"]
+        assert p.consolidate_documents()["changed"] == ["project.md"]
         assert not p.scene_store().index()
 
 
@@ -147,13 +147,14 @@ def test_one_replacement_updates_profile_and_scene(tmp_path):
         runtime = mem.agent._user_profile_runtime
         assert runtime.groups_for_atoms(runtime.user_id, [old.id]) == {"basic"}
         replacement = Atom.from_mapping(dict(old.as_dict(), id="renamed", content="用户希望被称呼为小李。"))
+        filename = mem.scenes()[0]["filename"]
         pipeline.atoms.upsert(replacement, replace_ids=[old.id])
-        assert pipeline._scheduler_state[mem.provider._scheduler_key(mem.session_id)]["l2_pending"]
+        assert not pipeline._scheduler_state[mem.provider._scheduler_key(mem.session_id)]["l2_pending"]
         assert mem.provider.prepare_profile_sources()["input_refs"] == ["l1:renamed"]
-        assert not mem.scenes() and "小王" not in runtime.profile_prompt()
-        calls = []
-        pipeline.consolidator = rebuild(calls)
-        assert mem.consolidate()["success"]
-        assert calls == [["用户希望被称呼为小李。"]]
-        assert "小李" in mem.read_scene(mem.scenes()[0]["filename"])
+        assert "小王" not in runtime.profile_prompt()
+        assert mem.scenes()[0]["filename"] == filename
+        assert "小李" in mem.read_scene(filename) and "小王" not in mem.read_scene(filename)
+        before = len(model.calls)
+        assert mem.consolidate()["skipped"]
+        assert len(model.calls) == before
         assert mem.provider.prepare_profile_sources()["input_refs"] == ["l1:renamed"]

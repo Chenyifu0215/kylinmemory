@@ -15,6 +15,7 @@ from kylinmemory.atom.preprocessing import should_extract_l1
 from kylinmemory.atom.storage import AtomStore
 from kylinmemory.common.scope import normalize_scope
 from kylinmemory.conversation.messages import memory_message
+from kylinmemory.scene.events import EventArchive
 from kylinmemory.scene.provenance import ProvenanceCache
 from kylinmemory.scene.propagation import ScenePropagationMixin
 from kylinmemory.scene.sources import SceneSourcesMixin
@@ -63,6 +64,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         self.atoms.profile_queue_enabled = self.config.get("profile_queue_enabled", True)
         self.profile_callback = None
         scenario = self.config.get("scenario") if isinstance(self.config.get("scenario"), Mapping) else {}
+        self.events = EventArchive(self.atoms, scenario)
         self.max_scenes = int(scenario.get("max_scenes", 15))
         self.max_navigation_scenes = max(0, int(scenario.get("max_navigation_scenes", 20) or 0))
         self.candidate_fulltext_k = int(scenario.get("candidate_fulltext_k", 3))
@@ -271,7 +273,21 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                 raise
             return self.consolidator(atoms, **options)
 
-    def consolidate(self, *, team_id: str = "", agent_id: str = "", user_id: str = "", session_id: str = "", task_id: str | None = None, scene_name: str = "", summary: str = "", body: str | None = None) -> dict[str, Any]:
+    def consolidate(self, *, team_id="", agent_id="", user_id="", session_id="", task_id=None,
+                    scene_name="", summary="", body=None) -> dict[str, Any]:
+        if body is not None or self.consolidator is not None:
+            return self.consolidate_documents(team_id=team_id, agent_id=agent_id, user_id=user_id,
+                                              session_id=session_id, task_id=task_id, scene_name=scene_name,
+                                              summary=summary, body=body)
+        try:
+            return self.events.consolidate((team_id, user_id, agent_id, task_id or ""), session_id)
+        except Exception:
+            logger.exception("Local event transaction rolled back")
+            return dict(success=False, failed=True, reason="l2_event_failed", changed=[])
+
+    def consolidate_documents(self, *, team_id="", agent_id="", user_id="", session_id="", task_id=None,
+                              scene_name="", summary="", body=None) -> dict[str, Any]:
+        """Maintain explicit Markdown documents without changing automatic event routing."""
         scope = normalize_scope(team_id, agent_id, user_id)
         with self._locks[scope]:
             cursor_key = f"{scope}|session:{session_id}"
