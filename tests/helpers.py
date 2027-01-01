@@ -31,9 +31,7 @@ class Model:
                               'source_message_ids': [ids[0]], 'metadata': {}}]}]})
         if name == 'l1_conflict_decisions':
             return response(name, {'decisions': []})
-        if name == 'l2_scene_transaction':
-            return response(name, {'action': 'create', 'target_files': [], 'scene_name': '称呼',
-                'summary': '用户称呼', 'body': '## 称呼\n- 用户希望被称呼为小王。'})
+        assert name == "submit_user_profile_updates"
         return response(name, {'updates': [{'source_id': 1, 'path': 'basic.preferred_name', 'value': '小王',
             'action': 'upsert', 'confidence': 1.0, 'explicit': True, 'evidence_quote': '用户希望被称呼为小王。'}]})
 

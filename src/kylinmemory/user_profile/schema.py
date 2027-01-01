@@ -45,25 +45,22 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "basic.preferred_name",
-        "用户希望被如何称呼，包括姓名、昵称或称谓；仅记录用户明确提供的信息",
+        "明示称呼",
         "static",
     ),
     FieldDefinition(
         "basic.age",
-        "用户明确提供的年龄、年龄段或出生年份；不要根据职业、外貌或其他信息推断",
+        "明示年龄、年龄段或出生年，排除假设和推算",
         "static",
     ),
     FieldDefinition(
         "basic.languages",
-        (
-            "用户掌握、常用或偏好的语言及熟练程度；条目应将语言、熟练程度和使用场景"
-            "绑定在一起，避免与技能字段重复"
-        ),
+        "常用语言及熟练度、场景",
         "static",
     ),
     FieldDefinition(
         "basic.education",
-        "用户明确提供的教育背景，包括学历、专业、学校类型和当前学习阶段",
+        "明示学历、专业、学校类型或学习阶段",
         "static",
     ),
 
@@ -72,20 +69,17 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "occupation.status",
-        (
-            "用户当前主要职业或学习状态，例如在校、就业、自雇、创业、待业、退休、休假；"
-            "允许多个同时存在的状态，每个状态应带有效时间"
-        ),
+        "当前职业或学业状态，可多项，注明时段",
         "static",
     ),
     FieldDefinition(
         "occupation.title",
-        "用户明确提供的职位、岗位、职业名称或业务身份，例如程序员、高校教师、店主",
+        "明示职位或职业",
         "static",
     ),
     FieldDefinition(
         "occupation.organization",
-        "用户明确提供的学校、公司或组织；只在任务需要时记录，并遵守敏感组织信息边界",
+        "仅任务必要且允许记录的明示单位",
         "static",
     ),
 
@@ -94,17 +88,17 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "ecosystem.devices",
-        "用户长期使用的电脑、手机、平板等计算设备",
+        "长期使用的计算设备",
         "static",
     ),
     FieldDefinition(
         "ecosystem.operating_systems",
-        "用户常用操作系统、版本和设备对应关系，例如 macOS、Windows、Linux、iOS、Android",
+        "常用系统及版本、对应设备",
         "static",
     ),
     FieldDefinition(
         "ecosystem.software",
-        "用户长期使用的软件名称列表，单项增删用 append/remove，忽略临时使用或仅提及的软件",
+        "长期使用的软件名列表",
         "static",
     ),
 
@@ -114,20 +108,17 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "life.relations.family",
-        (
-            "用户明确提供的家庭成员或伴侣关系，可附明确对应到该成员的长期照护责任。只记录必要事实，"
-            "不得根据同住、子女或称谓推断婚姻状态"
-        ),
+        "明示亲属或伴侣及必要照护，勿推断婚姻",
         "static",
     ),
     FieldDefinition(
         "life.relations.friends",
-        "用户明确提及的长期朋友关系，可附明确对应的照护责任。不要仅凭同事、室友或邻居身份推断友谊",
+        "明示长期朋友及照护，勿从同事等关系推断",
         "static",
     ),
     FieldDefinition(
         "life.relations.pets",
-        "用户饲养的宠物，包括种类、名字、年龄和明确对应到该宠物的照护需求",
+        "宠物字符串列表，每项写“名字：种类”，可附年龄和照护需求",
         "static",
     ),
 
@@ -136,12 +127,12 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "life.residence.country_region",
-        "用户当前长期居住或主要生活的国家、地区；与家乡、国籍和临时旅行地点区分",
+        "常住国家或地区，排除籍贯、国籍和旅行地",
         "static",
     ),
     FieldDefinition(
         "life.residence.city",
-        "用户长期居住的城市，仅记录城市名，排除临时停留地、区县、地址和坐标",
+        "仅常住城市名，出差、暂住、区县、地址和坐标一律跳过",
         "static",
     ),
 
@@ -150,15 +141,12 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "life.lifestyle.diet",
-        (
-            "用户相对稳定的口味、饮食结构、忌口、过敏、素食或宗教饮食要求；"
-            "健康和宗教相关信息应按敏感信息处理"
-        ),
+        "稳定饮食、忌口或过敏，保护健康及宗教隐私",
         "static",
     ),
     FieldDefinition(
         "life.lifestyle.routines",
-        "稳定的作息、空闲时间、运动和其他日常习惯列表，单项更新保留其他习惯。排除出行、通勤和消费偏好，不推断疾病",
+        "作息、运动等日常习惯列表，排除通勤、消费，不推断疾病",
         "static",
     ),
 
@@ -167,25 +155,25 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "background.domains",
-        "用户熟悉、从事或系统学习过的专业领域和知识领域，表示用户了解什么",
+        "熟悉或系统学习的领域",
         "static",
     ),
     FieldDefinition(
         "background.skills",
-        "用户明确掌握的技能名称列表，每项只写名称，如 C++、Python、SQL。熟练程度、使用场景和证据不写入名称",
+        "明示掌握的技能名列表，仅名称",
         "static",
     ),
 
     # 8. 交互偏好
     FieldDefinition(
         "interaction.learning_style",
-        "用户明确表达或反复表现出的学习偏好，例如先看示例再讲原理、边做边学。排除单次请求",
+        "明示或反复表现的学习偏好",
         "static",
     ),
 
     FieldDefinition(
         "interaction.preferences",
-        "用户明确要求助手长期遵循的沟通与协作偏好列表，保留适用范围，如修改代码前先给方案并等确认。排除人格标签、单次要求和授权",
+        "明示长期协作要求列表，含适用范围，排除单次要求、人格和授权",
         "static",
     ),
 
@@ -195,7 +183,7 @@ FIELDS = (
     # ------------------------------------------------------------
     FieldDefinition(
         "goals.items",
-        "用户明确提出、希望长期实现的目标列表，排除一次性任务和对助手的支持请求",
+        "明示长期目标列表，排除临时任务和求助",
         "static",
     ),
 
@@ -205,7 +193,7 @@ FIELDS = (
 
     FieldDefinition(
         "interests.items",
-        "用户明确表达或反复表现出的长期兴趣列表，包括主题、活动和内容偏好。排除偶尔查询，单项增删保留其他兴趣",
+        "明示或反复表现的长期兴趣列表，排除偶尔查询",
         "dynamic",
         365,
     ),
@@ -218,22 +206,22 @@ FIELDS = (
 
     FieldDefinition(
         "boundaries.retention_policies",
-        "禁止保存的画像字段或父路径列表。新增限制用 append，明确解除用 remove",
+        "禁存字段路径数组，新增 append，解除 remove",
         "boundary",
     ),
     FieldDefinition(
         "boundaries.inference_policies",
-        "禁止推断的画像字段或父路径列表。新增限制用 append，明确解除用 remove",
+        "禁推断字段路径数组，新增 append，解除 remove",
         "boundary",
     ),
     FieldDefinition(
         "boundaries.proactive_policies",
-        "用户对主动建议、提醒、推荐、跟踪或推进任务的要求，保留适用范围",
+        "主动建议、提醒及跟进要求和范围",
         "boundary",
     ),
     FieldDefinition(
         "boundaries.content_policies",
-        "内容与隐私限制列表，涵盖位置、第三方、敏感话题及表达限制。禁止保存或推断的要求须分别写入对应政策",
+        "内容表达限制列表，不含禁存、禁推断",
         "boundary",
     ),
 )
@@ -245,9 +233,3 @@ FIELD_BY_PATH = CURRENT_FIELD_BY_PATH
 ALLOWED_PATHS = frozenset(CURRENT_FIELD_BY_PATH)
 PROFILE_GROUPS = frozenset(path.split(".", 1)[0] for path in ALLOWED_PATHS)
 STORED_PATHS = ALLOWED_PATHS
-
-
-def schema_for_prompt() -> str:
-    return "\n".join(
-        f"- {field.path} [{field.lifecycle}]: {field.description}" for field in FIELDS
-    )

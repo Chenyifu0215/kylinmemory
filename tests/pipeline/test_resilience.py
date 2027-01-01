@@ -9,7 +9,6 @@ import pytest
 
 from kylinmemory.atom.extraction import AtomCandidate, OpenAICompatibleAtomExtractor
 from kylinmemory.memory.layered import AtomMemoryProvider
-from kylinmemory.scene.consolidation import OpenAICompatibleSceneConsolidator
 from kylinmemory.pipeline.manager import MemoryPipelineManager
 
 
@@ -79,7 +78,9 @@ def test_request_retry_boundaries_and_redaction(caplog):
         raise error
 
     extractor._request = request
-    assert extractor.extract([message()]).memories == [candidate()]
+    expected = candidate()
+    expected.keywords = ['telescope', 'project']
+    assert extractor.extract([message()]).memories == [expected]
     with pytest.raises(RuntimeError):
         extractor.extract([message()])
     assert len(attempts) == 3
@@ -100,22 +101,6 @@ def test_scene_context_is_per_session_and_bounded():
     for key in ("a", "b", "a", "c", "b", ""):
         extractor.extract([message()], session_id=key)
     assert previous == ["无", "无", "a", "无", "无", "legacy"]
-
-
-def test_multi_scene_stops_at_exhausted_group():
-    consolidator = OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)
-    calls = []
-
-    def process(entries, *, scene_name, **kw):
-        calls.append(scene_name)
-        if scene_name == "a" and len(calls) == 2:
-            return {"scene_name": scene_name}
-        raise TimeoutError("temporary")
-
-    consolidator._process_single_scene = process
-    with pytest.raises(TimeoutError):
-        consolidator([{"scene_name": name} for name in "abc"], store=None, scene_name="a")
-    assert calls == ["a", "a", "b", "b"]
 
 
 def test_replaced_timer_cannot_consume_or_remove_new_work(tmp_path):

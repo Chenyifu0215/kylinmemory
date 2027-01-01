@@ -1,4 +1,4 @@
-"""Offline replay of the supplied 60 synthetic queries and a separate scale workload."""
+"""Local, fixture or live-assisted replay of the supplied 60 synthetic queries and a separate scale workload."""
 import argparse
 from collections import defaultdict
 from contextlib import ExitStack
@@ -31,7 +31,7 @@ def parse(item):
     return atom
 
 
-def quality(enabled, learn=False):
+def quality(enabled=False, learn=False, *, live=None, top_k=5):
     dataset = json.loads(Path(__file__).with_name('retrieval_cases.json').read_text(encoding='utf8'))
     calls = []
 
@@ -40,8 +40,8 @@ def quality(enabled, learn=False):
         return dataset['rewrites'].get(query, [])
 
     with ExitStack() as stack:
-        store, recorder = open_db(stack, assist_fn=rewrite, retrieval={
-            'llm_assist': {'enabled': enabled, 'learn_keywords': learn},
+        store, recorder = open_db(stack, assist_fn=live or rewrite, retrieval={
+            'llm_assist': live.config if live else {'enabled': enabled, 'learn_keywords': learn},
         })
         for user in ('u1', 'u2'):
             messages = [m for m in dataset['messages'] if m['user_id'] == user]
@@ -49,20 +49,26 @@ def quality(enabled, learn=False):
         store.upsert_many([parse(a) for a in dataset['atoms']])
         for change, previous in dataset['updates']:
             store.upsert(parse(change), replace_ids=previous)
+        if live:
+            result = _replay(store, dataset, calls, top_k)
+            result.pop('simulated_calls')
+            result['assist'] = live.report(result['n'])
+            return result
         if learn:
-            first = _replay(store, dataset, calls)
+            first = _replay(store, dataset, calls, top_k)
             store.engine.clear_cache()
             calls.clear()
-            return dict(first=first, repeat=_replay(store, dataset, calls))
-        return _replay(store, dataset, calls)
+            return dict(first=first, repeat=_replay(store, dataset, calls, top_k))
+        return _replay(store, dataset, calls, top_k)
 
 
-def _replay(store, dataset, calls):
+def _replay(store, dataset, calls, top_k):
     ranks = []
     misses = defaultdict(list)
     leaks = expired = 0
+    start = perf_counter()
     for q in dataset['questions']:
-        atoms, evidence = store.search_bundle(q['q'], **SCOPE, as_of=q.get('as_of'),
+        atoms, evidence = store.search_bundle(q['q'], **dict(SCOPE, limit=top_k), as_of=q.get('as_of'),
                                               multi_hop=q.get('multi_hop', False))
         leaks += sum(a.userId != 'u1' for a, _ in atoms)
         leaks += sum('SECRET' in h.content for h in evidence)
@@ -79,7 +85,9 @@ def _replay(store, dataset, calls):
             ranks.append(0)
             misses[q['cat']].append(q['q'])
     n = len(ranks)
-    return dict(n=n, recall1=ranks.count(1)/n, recall5=sum(bool(r) for r in ranks)/n,
+    return dict(n=n, top_k=top_k, mean_ms=1000*(perf_counter()-start)/n,
+                recall1=ranks.count(1)/n, recall5=sum(0 < r <= 5 for r in ranks)/n,
+                recall10=sum(0 < r <= 10 for r in ranks)/n if top_k >= 10 else None,
                 mrr=sum(1/r for r in ranks if r)/n, leaks=leaks, expired=expired,
                 simulated_calls=len(calls), misses=misses)
 
@@ -143,12 +151,29 @@ def scale():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--live-assist', action='store_true', help='Send gated synthetic queries and hints to the configured model')
+    parser.add_argument('--threshold', type=float, default=.0175)
+    parser.add_argument('--top-k', type=int, choices=(5, 10), default=10)
     parser.add_argument('--enable-p2', action='store_true', help='use deterministic fixture rewrites')
     parser.add_argument('--learn-keywords', action='store_true', help='enable P2 and replay twice on one temporary database')
     parser.add_argument('--skip-scale', action='store_true')
-    parser.add_argument('--label', default='local')
+    parser.add_argument('--label')
     args = parser.parse_args()
-    report = dict(label=args.label, quality=quality(args.enable_p2 or args.learn_keywords, args.learn_keywords))
+    fixture = args.enable_p2 or args.learn_keywords
+    live = None
+    if args.live_assist:
+        if fixture:
+            parser.error('Live assist cannot use fixture rewrites or keyword learning')
+        if __package__:
+            from .live_assist import LiveAssist
+        else:
+            from live_assist import LiveAssist
+        live = LiveAssist(args.threshold)
+    mode = 'live' if live else 'fixture' if fixture else 'local'
+    report = dict(label=args.label or mode, mode=mode, quality=quality(
+        fixture, args.learn_keywords, live=live, top_k=args.top_k))
     if not args.skip_scale:
         report['scale'] = scale()
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if live and live.errors:
+        raise SystemExit(1)

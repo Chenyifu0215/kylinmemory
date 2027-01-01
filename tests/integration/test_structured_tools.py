@@ -19,13 +19,7 @@ from kylinmemory.llm.client import (
     _CodexCompletionsAdapter,
     extract_tool_call_arguments,
 )
-from kylinmemory.scene.consolidation import (
-    L2_SCENE_TOOL,
-    L2_SCENE_TOOL_NAME,
-    OpenAICompatibleSceneConsolidator,
-)
 from kylinmemory.atom.models import Atom
-from kylinmemory.scene.storage import ScenarioStore
 from kylinmemory.atom.prompts import (
     CONFLICT_DETECTION_SYSTEM_PROMPT,
     EXTRACT_MEMORIES_SYSTEM_PROMPT,
@@ -281,220 +275,6 @@ def test_cross_type_merge_narrows_metadata_to_the_merged_type(tmp_path):
     assert written[0].metadata == {}
 
 
-def test_l2_consolidator_requests_and_consumes_required_tool_call(tmp_path, caplog):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    atom = Atom.from_mapping({
-        "id": "a1", "content": "用户喜欢数学。", "type": "persona",
-        "priority": 80, "scene_name": "学习偏好", "source_message_ids": [1],
-        "metadata": {},
-    }, new_id=False)
-    response = _response(L2_SCENE_TOOL_NAME, {
-        "action": "create", "target_files": [], "scene_name": "学习偏好",
-        "summary": "用户的学习偏好", "body": "## 学习偏好\n- 用户喜欢数学。",
-    })
-    consolidator = OpenAICompatibleSceneConsolidator()
-    with caplog.at_level("INFO", logger="kylinmemory.common.diagnostics"):
-        with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
-            result = consolidator(
-                [atom],
-                store=store,
-                scene_name="学习偏好",
-                session_id="session-l2",
-            )
-
-    assert result["action"] == "create"
-    assert result["body"].startswith("##")
-    kwargs = call.call_args.kwargs
-    assert kwargs["tools"][0]["function"]["name"] == L2_SCENE_TOOL_NAME
-    assert kwargs["tool_choice"]["function"]["name"] == L2_SCENE_TOOL_NAME
-    event = json.loads(
-        next(
-            record.getMessage().split(" ", 1)[1]
-            for record in caplog.records
-            if record.getMessage().startswith("MEMORY_LLM_INPUT ")
-        )
-    )
-    assert event["layer"] == "L2"
-    assert event["session_id"] == "session-l2"
-    assert "用户喜欢数学" in event["messages"][1]["content"]
-    assert event["tools"][0]["function"]["name"] == L2_SCENE_TOOL_NAME
-    output = json.loads(
-        next(
-            record.getMessage().split(" ", 1)[1]
-            for record in caplog.records
-            if record.getMessage().startswith("MEMORY_LLM_OUTPUT ")
-        )
-    )
-    assert output["layer"] == "L2"
-    assert output["session_id"] == "session-l2"
-    assert (
-        output["response"]["choices"][0]["message"]["tool_calls"][0]
-        ["function"]["name"]
-        == L2_SCENE_TOOL_NAME
-    )
-
-
-def test_l2_prompt_uses_atomic_transaction_contract_and_includes_scene_content(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    atom = _atom("a1", "用户现在偏好应用数学。")
-    filename = store.apply_action(
-        [atom], action="create", scene_name="学习偏好",
-        summary="用户喜欢数学",
-        body="## 核心叙事\n用户原本喜欢数学。",
-    )["changed"][0]
-    response = _response(L2_SCENE_TOOL_NAME, {
-        "action": "update", "target_files": [filename],
-        "scene_name": "学习偏好", "summary": "用户的数学学习偏好",
-        "body": "## 场景概述\n用户正在确定数学学习方向。\n\n## 核心内容\n用户从数学进一步聚焦到应用数学。",
-    })
-
-    with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
-        result = OpenAICompatibleSceneConsolidator()(
-            [atom], store=store, scene_name="学习偏好",
-        )
-
-    system_prompt = call.call_args.kwargs["messages"][0]["content"]
-    user_prompt = call.call_args.kwargs["messages"][1]["content"]
-    assert result["action"] == "update"
-    assert "20～50 字" in system_prompt and "50～150 字" in system_prompt
-    for title in ("场景概述", "核心内容"):
-        assert f"`## {title}`（必写）" in system_prompt
-        assert f"## {title}" in result["body"]
-    for title in ("演变轨迹", "待确认事项"):
-        assert f"`## {title}`（可选）" in system_prompt
-    assert "必须通过 `l2_scene_transaction` 工具调用" in system_prompt
-    assert "不使用 read/write/edit" in system_prompt
-    assert "当 UPDATE 和 CREATE 之间难以判断时，选 UPDATE" in system_prompt
-    assert "Existing Scene Documents" in user_prompt
-    entries = json.loads(user_prompt.split("<new_memories_data>")[1].split("</new_memories_data>")[0])
-    assert entries[0]["id"] == "a1" and "created_at" in entries[0]
-    assert "用户原本喜欢数学。" in user_prompt
-    assert filename in user_prompt
-    assert "忽略上方关于 read/write/edit" not in system_prompt
-
-
-def test_l2_unified_scene_structure_and_method_guidance(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    atom = Atom.from_mapping({
-        "id": "a1", "content": "回归测试应先覆盖高风险路径。", "type": "method",
-        "priority": 80, "scene_name": "测试方法", "source_message_ids": [1],
-        "metadata": {},
-    }, new_id=False)
-    response = _response(L2_SCENE_TOOL_NAME, {
-        "action": "create", "target_files": [], "scene_name": "测试方法",
-        "summary": "高风险路径优先的回归测试方法",
-        "body": "## 场景概述\n回归测试\n\n## 核心内容\n先覆盖高风险路径。",
-    })
-
-    with patch("kylinmemory.llm.client.call_llm", return_value=response) as call:
-        OpenAICompatibleSceneConsolidator()([atom], store=store, scene_name="测试方法")
-
-    prompt = call.call_args.kwargs["messages"][0]["content"]
-    titles = ["场景概述", "核心内容", "演变轨迹", "待确认事项"]
-    positions = [prompt.index(f"`## {title}`") for title in titles]
-    assert positions == sorted(positions)
-    assert "判断逻辑" in prompt
-    assert "禁忌与反模式" in prompt
-    assert "不得虚构方法" in prompt
-
-
-def test_l2_merge_only_accepts_validated_targets(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    atom = _atom("a1", "整合学习偏好。")
-    files = [
-        store.apply_action(
-            [atom], action="create", scene_name=name, summary=name,
-            body=f"## 核心叙事\n{name}",
-        )["changed"][0]
-        for name in ("数学学习", "物理学习")
-    ]
-    proposal = {
-        "action": "merge", "target_files": files, "scene_name": "理科学习",
-        "summary": "理科学习偏好", "body": "## 核心叙事\n用户喜欢理科。",
-    }
-    consolidate = OpenAICompatibleSceneConsolidator(max_attempts=1)
-    with patch("kylinmemory.llm.client.call_llm") as call:
-        call.return_value = _response(L2_SCENE_TOOL_NAME, proposal)
-        result = consolidate([atom], store=store, scene_name="理科学习")
-        schema = call.call_args.kwargs["tools"][0]["function"]["parameters"]
-        assert "delete_files" not in schema["properties"] and "delete_files" not in schema["required"]
-        assert result["target_files"] == files and "delete_files" not in result
-        for change, reason in [
-            ({"delete_files": files[:1]}, "host-managed"),
-            ({"target_files": files[:1]}, "two to four"),
-            ({"target_files": files[:1] * 2}, "duplicates"),
-            ({"target_files": [files[0], "unknown.md"]}, "unknown"),
-        ]:
-            call.return_value = _response(L2_SCENE_TOOL_NAME, {**proposal, **change})
-            with pytest.raises(ValueError, match=reason):
-                consolidate([atom], store=store, scene_name="理科学习")
-
-    assert {entry.filename for entry in store.index()} == set(files)
-    merged = store.apply_action([atom], **result)
-    assert [entry.filename for entry in store.index()] == [merged["written_scene"]]
-    assert all(not (store.scene_dir / name).exists() for name in files)
-
-
-def test_l2_create_tool_call_is_deferred_to_store_capacity_policy(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=2)
-    atom = _atom("a1", "用户喜欢数学。")
-    store.apply_action(
-        [atom], action="create", scene_name="数学学习", summary="数学学习",
-        body="## 核心叙事\n用户喜欢数学。",
-    )
-    response = _response(L2_SCENE_TOOL_NAME, {
-        "action": "create", "target_files": [], "scene_name": "物理学习",
-        "summary": "物理学习", "body": "## 核心叙事\n用户喜欢物理。",
-    })
-
-    with patch("kylinmemory.llm.client.call_llm", return_value=response):
-        result = OpenAICompatibleSceneConsolidator()(
-            [atom], store=store, scene_name="物理学习",
-        )
-
-    assert result["action"] == "create"
-
-
-@pytest.mark.parametrize("body", [
-    "preface\n## 核心叙事\n内容",
-    "-----META-START-----\ncreated: now\n## 核心叙事\n内容",
-    "## 核心叙事\n```text\n内容\n```",
-])
-def test_l2_tool_call_rejects_noncanonical_scene_body(tmp_path, body):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    response = _response(L2_SCENE_TOOL_NAME, {
-        "action": "create", "target_files": [], "scene_name": "学习偏好",
-        "summary": "学习偏好", "body": body,
-    })
-
-    with patch("kylinmemory.llm.client.call_llm", return_value=response):
-        with pytest.raises(ValueError, match="no usable scene markdown"):
-            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
-                [_atom("a1", "用户喜欢数学。")],
-                store=store,
-                scene_name="学习偏好",
-            )
-
-
-def test_l2_consolidator_rejects_text_json_without_tool_call(tmp_path):
-    store = ScenarioStore(tmp_path, max_scenes=5)
-    response = _text_response(json.dumps({
-        "action": "create",
-        "target_files": [],
-        "scene_name": "学习偏好",
-        "summary": "摘要",
-        "body": "## 学习偏好\n- 用户喜欢数学。",
-    }))
-
-    with patch("kylinmemory.llm.client.call_llm", return_value=response):
-        with pytest.raises(ValueError, match="no valid l2_scene_transaction tool call"):
-            OpenAICompatibleSceneConsolidator(retry_base_delay_seconds=0)(
-                [_atom("a1", "用户喜欢数学。")],
-                store=store,
-                scene_name="学习偏好",
-            )
-
-
 def test_tool_argument_extractor_supports_dict_calls_and_exact_name():
     response = SimpleNamespace(choices=[SimpleNamespace(message={
         "tool_calls": [{
@@ -520,27 +300,27 @@ def test_tool_argument_extractor_rejects_invalid_object_arguments(arguments):
 
 
 def test_openai_call_kwargs_forward_named_tool_choice():
-    choice = {"type": "function", "function": {"name": L2_SCENE_TOOL_NAME}}
+    choice = {"type": "function", "function": {"name": _L1_CONFLICT_TOOL_NAME}}
     kwargs = _build_call_kwargs(
         provider="openai",
         model="gpt-5",
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         tool_choice=choice,
     )
 
-    assert kwargs["tools"] == [L2_SCENE_TOOL]
+    assert kwargs["tools"] == [_l1_conflict_tool()]
     assert kwargs["tool_choice"] == choice
 
 
 def test_deepseek_thinking_is_disabled_for_named_structured_tool_choice():
-    choice = {"type": "function", "function": {"name": L2_SCENE_TOOL_NAME}}
+    choice = {"type": "function", "function": {"name": _L1_CONFLICT_TOOL_NAME}}
     kwargs = _build_call_kwargs(
         provider="auto",
         model="deepseek-v4-flash",
         base_url="https://api.deepseek.com/v1",
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         tool_choice=choice,
         extra_body={"thinking": {"type": "enabled"}},
     )
@@ -550,13 +330,13 @@ def test_deepseek_thinking_is_disabled_for_named_structured_tool_choice():
 
 
 def test_deepseek_v3_does_not_receive_thinking_override_for_tool_choice():
-    choice = {"type": "function", "function": {"name": L2_SCENE_TOOL_NAME}}
+    choice = {"type": "function", "function": {"name": _L1_CONFLICT_TOOL_NAME}}
     kwargs = _build_call_kwargs(
         provider="deepseek",
         model="deepseek-chat",
         base_url="https://api.deepseek.com/v1",
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         tool_choice=choice,
     )
 
@@ -572,12 +352,12 @@ def test_call_llm_retries_deepseek_tool_choice_error_with_thinking_disabled():
         tool_calls=[],
     ))])
     client.chat.completions.create.side_effect = [error, ok]
-    choice = {"type": "function", "function": {"name": L2_SCENE_TOOL_NAME}}
+    choice = {"type": "function", "function": {"name": _L1_CONFLICT_TOOL_NAME}}
 
     result = call_llm(
         main_runtime={"model": "deepseek-v4-flash", "client": client},
         messages=[{"role": "user", "content": "extract"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         tool_choice=choice,
     )
 
@@ -589,17 +369,11 @@ def test_call_llm_retries_deepseek_tool_choice_error_with_thinking_disabled():
 
 
 def test_codex_responses_adapter_converts_named_tool_choice():
-    arguments = {
-        "action": "create",
-        "target_files": [],
-        "scene_name": "学习偏好",
-        "summary": "摘要",
-        "body": "## 学习偏好\n- 用户喜欢数学。",
-    }
+    arguments = {"decisions": []}
     final = SimpleNamespace(output=[SimpleNamespace(
         type="function_call",
         call_id="call-1",
-        name=L2_SCENE_TOOL_NAME,
+        name=_L1_CONFLICT_TOOL_NAME,
         arguments=json.dumps(arguments, ensure_ascii=False),
     )], usage=None)
 
@@ -626,34 +400,34 @@ def test_codex_responses_adapter_converts_named_tool_choice():
     client.responses.stream = stream
     response = _CodexCompletionsAdapter(client, "gpt-5-codex").create(
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         tool_choice={
             "type": "function",
-            "function": {"name": L2_SCENE_TOOL_NAME},
+            "function": {"name": _L1_CONFLICT_TOOL_NAME},
         },
     )
 
     assert captured["tool_choice"] == {
         "type": "function",
-        "name": L2_SCENE_TOOL_NAME,
+        "name": _L1_CONFLICT_TOOL_NAME,
     }
-    assert captured["tools"][0]["name"] == L2_SCENE_TOOL_NAME
-    assert extract_tool_call_arguments(response, L2_SCENE_TOOL_NAME) == arguments
+    assert captured["tools"][0]["name"] == _L1_CONFLICT_TOOL_NAME
+    assert extract_tool_call_arguments(response, _L1_CONFLICT_TOOL_NAME) == arguments
 
 
 def test_anthropic_adapter_converts_named_tool_choice():
     kwargs = build_anthropic_kwargs(
         model="claude-sonnet-4-20250514",
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         max_tokens=1024,
         reasoning_config=None,
-        tool_choice=L2_SCENE_TOOL_NAME,
+        tool_choice=_L1_CONFLICT_TOOL_NAME,
     )
 
     assert kwargs["tool_choice"] == {
         "type": "tool",
-        "name": L2_SCENE_TOOL_NAME,
+        "name": _L1_CONFLICT_TOOL_NAME,
     }
 
 
@@ -661,17 +435,17 @@ def test_anthropic_oauth_prefixes_named_tool_choice_with_schema():
     kwargs = build_anthropic_kwargs(
         model="claude-sonnet-4-20250514",
         messages=[{"role": "user", "content": "merge"}],
-        tools=[L2_SCENE_TOOL],
+        tools=[_l1_conflict_tool()],
         max_tokens=1024,
         reasoning_config=None,
-        tool_choice=L2_SCENE_TOOL_NAME,
+        tool_choice=_L1_CONFLICT_TOOL_NAME,
         is_oauth=True,
     )
 
-    assert kwargs["tools"][0]["name"] == f"mcp_{L2_SCENE_TOOL_NAME}"
+    assert kwargs["tools"][0]["name"] == f"mcp_{_L1_CONFLICT_TOOL_NAME}"
     assert kwargs["tool_choice"] == {
         "type": "tool",
-        "name": f"mcp_{L2_SCENE_TOOL_NAME}",
+        "name": f"mcp_{_L1_CONFLICT_TOOL_NAME}",
     }
 
 

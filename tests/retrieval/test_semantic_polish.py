@@ -102,3 +102,12 @@ def test_navigation_cap_does_not_mutate_index(tmp_path):
         assert "memory_search" in footer
         assert store.navigation(max_entries=0) == before
         assert "day2.md" in before
+
+
+def test_default_rewrite_omits_unrelated_scope_hints(monkeypatch):
+    import json
+    provider = Mock(return_value='["茶叶"]')
+    monkeypatch.setattr("kylinmemory.llm.client.call_llm", provider)
+    expand_query_with_llm("泡饮", scene_hints=['项目A'], entity_hints=['张三'], config={})
+    messages = provider.call_args.kwargs['messages']
+    assert json.loads(messages[-1]['content']) == {'query': '泡饮'}
