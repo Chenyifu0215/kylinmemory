@@ -17,7 +17,62 @@ _DATE = re.compile(
     re.I | re.ASCII,
 )
 _PREP = re.compile(r"\b(?:in|on|of|during|by|since|until|from|last|next|this)\s+$", re.I)
-_RELATIVE = re.compile(r'昨天|今天|上周|上个月|最近|近期|yesterday|today|last week|last month|recent\w*', re.I)
+_AGO = re.compile(
+    r"(?<![\d.])([1-9]\d{0,2})\s+(day|week|month)s?\s+ago\b"
+    r"|(?<![\d.一二三四五六七八九十])([1-9]\d{0,2}|十[一二]?|[一二两三四五六七八九])(天|周|个?星期|个月)前",
+    re.I,
+)
+_RELATIVE = re.compile(
+    r"昨天|今天|上周|上个月|过去一个月|最?近一个月|最近|近期|"
+    r"\b(?:yesterday|today|last week|last month|past month|recent(?:ly)?)\b", re.I,
+)
+_OPEN_EVENT = re.compile(
+    r"(?:what happened|what did i do|what events|events)(?: in the)?|"
+    r"(?:发生了什么事?|有什么事|有哪些事|做了什么|的记录)?", re.I,
+)
+
+
+def open_time_query(query, cue):
+    """Only an unqualified event question may retrieve by relative date alone."""
+    if not cue.relative or cue.explicit_dates or cue.months:
+        return False
+    if cue.relative.startswith('recent') or cue.relative in ('最近', '近期'):
+        return False
+    rest = query.lower().replace(cue.relative, ' ', 1).strip(' \t\n?？。!.')
+    return bool(_OPEN_EVENT.fullmatch(rest))
+
+
+def relative_window(relative, today):
+    """Inclusive ISO bounds. Weeks start Monday, months retain calendar precision."""
+    day = timedelta(days=1)
+    weeks = months = 0
+    if ago := _AGO.fullmatch(relative):
+        count, unit, zh_count, zh_unit = ago.groups()
+        n = count or zh_count
+        amount = int(n) if n.isdigit() else _ZH[n.replace('两', '二')]
+        if unit == 'day' or zh_unit == '天':
+            stamp = (today - amount * day).isoformat()
+            return stamp, stamp
+        if unit == 'month' or zh_unit == '个月':
+            months = amount
+        else:
+            weeks = amount
+    elif relative in ('昨天', 'yesterday'):
+        today -= day
+    elif relative in ('上周', 'last week'):
+        weeks = 1
+    elif relative in ('上个月', 'last month'):
+        months = 1
+    elif relative not in ('今天', 'today'):
+        return (today - 30 * day).isoformat(), today.isoformat()
+    if weeks:
+        start = today - (today.weekday() + 7 * weeks) * day
+        return start.isoformat(), (start + 6 * day).isoformat()
+    if months:
+        year, month = divmod(today.year * 12 + today.month - 1 - months, 12)
+        stamp = f"{year:04}-{month + 1:02}"
+        return stamp, stamp
+    return today.isoformat(), today.isoformat()
 
 
 @dataclass(frozen=True)
@@ -64,7 +119,7 @@ def parse_temporal_cue(query):
         bucket = months if term.startswith('-') else dates
         if len(bucket) < 4:
             bucket[term] = None
-    relative = _RELATIVE.search(query)
+    relative = _AGO.search(query) or _RELATIVE.search(query)
     return TemporalCue(tuple(dates), relative[0].lower() if relative else '', tuple(months))
 
 
@@ -101,17 +156,4 @@ def temporal_match_bonus(atom, cue, now=None):
     if not cue.relative:
         return 0.0
     today = (now or datetime.now(timezone.utc)).date()
-    day = timedelta(days=1)
-    start, end = today - 30*day, today
-    if cue.relative in ('昨天', 'yesterday'):
-        start = end = today-day
-    elif cue.relative in ('今天', 'today'):
-        start = today
-    elif cue.relative in ('上周', 'last week'):
-        end = today - (today.weekday()+1)*day
-        start = end-6*day
-    elif cue.relative in ('上个月', 'last month'):
-        end = today.replace(day=1)-day
-        month = end.isoformat()[:7]
-        return 0.2 if overlaps(month, month) else 0.0
-    return 0.2 if overlaps(start.isoformat(), end.isoformat()) else 0.0
+    return 0.2 if overlaps(*relative_window(cue.relative, today)) else 0.0

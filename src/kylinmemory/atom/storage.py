@@ -43,7 +43,11 @@ class AtomStore:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
-        apply_wal_with_fallback(self._conn, db_label=self.db_path.name)
+        if apply_wal_with_fallback(self._conn, db_label=self.db_path.name) == "wal":
+            # L1 sorts and graph reads only. Keep the existing durability level.
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-32000")
+            self._conn.execute("PRAGMA mmap_size=134217728")
         self._conn.executescript(SCOPE_SQL + """
         CREATE TABLE IF NOT EXISTS l1_records (
           id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
