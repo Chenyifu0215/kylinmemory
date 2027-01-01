@@ -60,6 +60,7 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
         retrieval = self.config.get("retrieval")
         self.retrieval = retrieval if isinstance(retrieval, Mapping) else {}
         self.atoms = AtomStore(self.root, retrieval=self.retrieval, l0_db=l0_db,
+                               timezone_name=self.config.get("timezone"),
                                main_runtime=main_runtime, extra_channels=extra_channels, assist_fn=assist_fn)
         self.atoms.profile_queue_enabled = self.config.get("profile_queue_enabled", True)
         self.profile_callback = None

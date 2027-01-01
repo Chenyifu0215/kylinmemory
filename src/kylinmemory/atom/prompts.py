@@ -36,10 +36,11 @@ def get_conflict_detection_system_prompt() -> str:
 
 
 def _render_message(message: Mapping[str, Any]) -> str:
-    """Render one L0 row as ``[id] [role] [ISO-8601 UTC]: content``."""
+    """Render one L0 row as ``[id] [role] [ISO-8601]: content``."""
     raw_time = message.get("timestamp", message.get("time", ""))
     parsed = message_utc(raw_time)
     stamp = parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z") if parsed else ""
+    stamp = message.get("calendar_time") or stamp
     mid = message.get("id", message.get("message_id", ""))
     return f"[{mid}] [{message.get('role', '')}] [{stamp}]: {message.get('content', '')}"
 
@@ -52,7 +53,7 @@ def format_extraction_prompt(
     """Render message blocks using the same separators as the batch budget."""
     background = "\n\n".join(_render_message(m) for m in background_messages)
     current = "\n\n".join(_render_message(m) for m in new_messages)
-    header = f"[消息ID] [角色] [UTC时间]\n上一个情境：{previous_scene_name or '无'}"
+    header = f"[消息ID] [角色] [当地时间]\n上一个情境：{previous_scene_name or '无'}"
     if background:
         header += f"\n【只读背景】\n{background}"
     return f"{header}\n【待提取的新消息】\n{current}"

@@ -30,6 +30,7 @@ class Case:
     question: str
     answer: str
     category: str
+    as_of: str | None = None
 
 
 def timestamp(date):
@@ -81,7 +82,14 @@ def load_cases(records, dataset, *, detailed=False):
             category = 'single_hop'
         else:
             continue
-        yield Case(sessions, row['question'], '' if category == 'abstention' else str(row['answer']), category)
+        asked = timestamp(row['question_date']) if row.get('question_date') else None
+        if asked is not None:
+            # Do not let a later statement influence an earlier profile or correction.
+            sessions = [[m for m in session if m['timestamp'] <= asked] for session in sessions]
+            sessions = [session for session in sessions if session]
+        as_of = datetime.fromtimestamp(asked, timezone.utc).isoformat() if asked is not None else None
+        yield Case(sessions, row['question'], '' if category == 'abstention' else str(row['answer']),
+                   category, as_of)
 
 
 def exact_match(prediction, expected):
@@ -90,8 +98,33 @@ def exact_match(prediction, expected):
     return normalize(prediction) == normalize(expected)
 
 
+def _align_replay_clock(memory, home):
+    """Use source time instead of today's import time in the isolated benchmark DB."""
+    store = memory.provider._pipeline.atoms
+    if store.db_path.resolve() != (Path(home) / 'memory.db').resolve():
+        raise ValueError("Historical replay requires an isolated benchmark database")
+    with store._lock, store._conn:
+        # Preserve explicit effective dates. Superseded records must also stop
+        # being current at the replayed correction, not at wall-clock import.
+        store._conn.execute("BEGIN IMMEDIATE")
+        store._conn.execute("""
+            WITH observed AS (
+                SELECT s.atom_id, strftime('%Y-%m-%dT%H:%M:%fZ', max(l.timestamp)/1000.0, 'unixepoch') AS stamp
+                FROM l1_sources s JOIN l0_conversations l ON l.message_id=s.message_id
+                GROUP BY s.atom_id
+            )
+            UPDATE l1_records AS r SET created_time=o.stamp, updated_time=o.stamp
+            FROM observed o WHERE r.id=o.atom_id AND o.stamp IS NOT NULL
+        """)
+        store._conn.execute("""
+            UPDATE l1_records AS old SET valid_until=new.created_time
+            FROM l1_records new WHERE new.id=old.superseded_by
+        """)
+    store.engine.clear_cache()
+
+
 def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10, backfill=True,
-               budget=4000, live=None):
+               budget=4000, live=None, as_of=None, context_window=1):
     """Use a synchronous retrieval pass so the interactive prefetch timeout cannot mask a rewrite."""
     static = memory.context('')['system']
     store = memory.provider._pipeline.atoms
@@ -103,7 +136,8 @@ def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10, backfi
         hits, evidence = store.engine.qa_bundle(
             query, team_id=memory.team_id, user_id=memory.provider.user_key,
             agent_id=memory.agent_id, task_id=memory.task_id, multi_hop=multi_hop,
-            limit=top_k, allow_assist=bool(live), backfill=backfill)
+            limit=top_k, allow_assist=bool(live), backfill=backfill, as_of=as_of,
+            context_window=context_window)
     finally:
         store.retrieval, store.engine.assist_fn = original
 
@@ -130,7 +164,7 @@ def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10, backfi
 
 
 def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, backfill=True,
-             budget=4000, live=None):
+             budget=4000, live=None, context_window=1):
     def empty_results():
         return {} if qa else {key: [] for key in ('single_hop', 'multi_hop', 'knowledge_update', 'abstention')}
 
@@ -159,12 +193,15 @@ def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, bac
                     if not outcome.get('success'):
                         raise RuntimeError(f'Consolidation failed for session {index}: {outcome.get("reason", "unknown")}')
                 memory.commit()
+                if qa and batch[0].as_of:
+                    _align_replay_clock(memory, home)
                 for case in batch:
                     for multi_hop, (results, tokens) in runs.items():
                         start = perf_counter()
                         if qa:
                             context = qa_context(memory, case.question, backend.count_tokens, multi_hop=multi_hop,
-                                                 top_k=top_k, backfill=backfill, budget=budget, live=live)
+                                                 top_k=top_k, backfill=backfill, budget=budget, live=live,
+                                                 as_of=case.as_of, context_window=context_window)
                         else:
                             blocks = (memory.context(case.question, multi_hop=True) if multi_hop
                                       else memory.context(case.question))
@@ -186,7 +223,7 @@ def evaluate(cases, backend, *, compare_multi_hop=False, qa=False, top_k=10, bac
             metrics['multi_hop_on' if graph else 'multi_hop_off'] = dict(
                 summarize(results, tokens), accuracy=statistics.mean(values) if values else None,
                 mean_context_ms=elapsed[graph]*1000/len(tokens) if tokens else None)
-        return dict(top_k=top_k, backfill=backfill, budget=budget, runs=metrics,
+        return dict(top_k=top_k, backfill=backfill, context_window=context_window, budget=budget, runs=metrics,
                     assist=live.report(sum(len(t) for _, t in runs.values())) if live else None)
     baseline = summarize(*runs[False])
     if compare_multi_hop:
@@ -202,6 +239,7 @@ def main():
     parser.add_argument('--limit', type=int)
     parser.add_argument('--qa', action='store_true', help='Evaluate synchronous Top-K with targeted L0 sources')
     parser.add_argument('--top-k', type=int, choices=(5, 10), default=10)
+    parser.add_argument('--context-window', type=int, choices=(0, 1), default=1)
     parser.add_argument('--no-backfill', action='store_true')
     parser.add_argument('--budget', type=int, default=4000)
     parser.add_argument('--live-assist', action='store_true')
@@ -217,14 +255,14 @@ def main():
             from live_assist import LiveAssist
         live = LiveAssist(args.threshold)
     qa = args.qa or args.live_assist
-    if not qa and (args.no_backfill or args.top_k != 10 or args.budget != 4000):
+    if not qa and (args.no_backfill or args.context_window != 1 or args.top_k != 10 or args.budget != 4000):
         parser.error('Use --qa for QA retrieval options')
     cases = load_cases(json.loads(args.file.read_text(encoding='utf-8')), args.dataset, detailed=qa)
     if args.limit is not None:
         cases = islice(cases, args.limit)
     print(json.dumps(evaluate(cases, importlib.import_module(args.backend),
                               compare_multi_hop=args.compare_multi_hop, qa=qa, top_k=args.top_k,
-                              budget=args.budget, backfill=not args.no_backfill, live=live),
+                              budget=args.budget, context_window=args.context_window, backfill=not args.no_backfill, live=live),
                      ensure_ascii=False, indent=2))
     if live and live.errors:
         raise SystemExit(1)

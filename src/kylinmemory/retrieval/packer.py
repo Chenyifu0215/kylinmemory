@@ -42,6 +42,9 @@ def _covered_by_fact(raw, fact, query):
     return False
 
 
+_DEDUP_KEY_RE = re.compile(r'\d+|不|无|未|禁止|否|\b(?:no|not|never)\b')
+
+
 class _DedupText:
     """Keep only the text until a comparison needs its features."""
 
@@ -51,7 +54,7 @@ class _DedupText:
     @cached_property
     def key(self):
         # Small changes to numbers and negations can reverse the meaning.
-        return re.findall(r'\d+|不|无|未|禁止|否|\b(?:no|not|never)\b', self.text.casefold())
+        return _DEDUP_KEY_RE.findall(self.text.casefold())
 
     @cached_property
     def grams(self):

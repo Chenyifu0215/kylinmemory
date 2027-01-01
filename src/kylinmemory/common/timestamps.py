@@ -2,6 +2,24 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def calendar_zone(name):
+    """Resolve once per memory instance. An unset calendar keeps UTC behavior."""
+    if not name or name == "UTC":
+        return timezone.utc
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Unknown timezone {name!r}. Check the IANA name and installed timezone data.") from exc
+
+
+def event_calendar_date(value, zone):
+    """Only instants change day across zones. Partial calendar dates are literal."""
+    if not value or len(value) <= 10 or zone is timezone.utc:
+        return value
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(zone).date().isoformat()
 
 
 def utc_iso(value: datetime | None = None) -> str:

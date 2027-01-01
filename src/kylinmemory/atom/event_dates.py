@@ -1,6 +1,6 @@
 """Fill missing L1 event dates from unambiguous user statements only."""
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import re
 
 from kylinmemory.common.timestamps import message_utc
@@ -32,17 +32,15 @@ def _infer(text: str, day: date) -> str | None:
         return f'{day.year - 1:04}'
     if expr == '前天':
         return (day - timedelta(days=2)).isoformat()
-    if expr.startswith('上周'):
-        weekday = '一二三四五六日'.index(expr[-1].replace('天', '日'))
-        return (day - timedelta(days=7 + day.weekday() - weekday)).isoformat()
     return relative_window(expr, day)[0]
 
 
 def _date_from_source(message):
-    """Use the same UTC reference as the extraction header."""
+    """Use the same calendar reference as the extraction header."""
     if len(message['content']) > 512:
         return None
-    stamp = message_utc(message.get('time'))
+    stamp = (datetime.fromisoformat(message['calendar_time']) if message.get('calendar_time')
+             else message_utc(message.get('time')))
     if stamp and stamp.year > 1:
         return _infer(message['content'], stamp.date())
     return None

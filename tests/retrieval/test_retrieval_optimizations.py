@@ -108,3 +108,37 @@ def test_long_span_preserves_irregular_suffix_and_identifier():
     roots = span_terms(['study', 'sunrise', '旅行'])
     atom = fact('a', 'Other sentences. ' * 60 + 'studies sun-rise 旅行')
     assert span_coverage(atom, roots) == 1
+
+
+def test_pruning_preserves_coverage_across_compounds_and_separate_spans():
+    from kylinmemory.retrieval.tokenizer import span_scores
+
+    roots = {'study', 'sunrise', 'apiv2', 'winter', '旅行'}
+    samples = ['studies. studied sun-rise. study sun/rise api#v2. winter 旅行',
+               'winter. 旅行. winter 旅行. studies. API_v2', 'ＳＴＵＤＩＥＤ sun-rise. sunrise']
+    short = {str(i): fact(str(i), text) for i, text in enumerate(samples)}
+    long = {key: fact(key, 'unrelated. ' * 60 + atom.content) for key, atom in short.items()}
+    assert span_scores(long, roots) == span_scores(short, roots)
+    assert span_coverage(long['0'], roots) == .6
+
+
+def test_calendar_zone_applies_to_open_window_and_instant_bonus(tmp_path):
+    with closing(AtomStore(tmp_path, timezone_name='Asia/Shanghai')) as store:
+        store.upsert_many([fact('a', 'trip', event_start='2026-12-26T16:15:00Z'),
+                           fact('b', 'trip', event_start='2026-12-26'),
+                           fact('c', 'trip', event_start='2026-12-21')])
+        for at in ('2026-12-28T00:30:00+08:00', '2026-12-27T16:30:00Z'):
+            hits = store.search_scored('昨天发生了什么？', as_of=at)
+            assert [(a.id, v['temporal_bonus']) for a, v in hits] == [('a', .2)]
+            assert [a.id for a in store.search('上周一发生了什么？', as_of=at)] == ['c']
+
+
+def test_stem_cache_skips_long_and_non_ascii_tokens():
+    from kylinmemory.retrieval.tokenizer import _cached_stem, _stem_en
+    _cached_stem.cache_clear()
+    assert _stem_en('x' * 70 + 'ies') == 'x' * 70 + 'y'
+    assert _stem_en('长字符串示例') == '长字符串示例'
+    assert _cached_stem.cache_info().currsize == 0
+    assert _stem_en('studied') == _stem_en('studied') == 'study'
+    assert _cached_stem.cache_info().hits == 1
+    assert _cached_stem.cache_info().maxsize == 8192

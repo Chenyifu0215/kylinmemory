@@ -12,7 +12,7 @@ from kylinmemory.atom.models import ALLOWED_METADATA, ATOM_TYPES, Atom, distinct
 from kylinmemory.common.config import get_hermes_home
 from kylinmemory.common.scope import SCOPE_SQL, ensure_scope
 from kylinmemory.common.sqlite import apply_wal_with_fallback
-from kylinmemory.common.timestamps import utc_iso
+from kylinmemory.common.timestamps import calendar_zone, event_calendar_date, utc_iso
 from kylinmemory.retrieval import graph as memory_graph
 from kylinmemory.retrieval.engine import RetrievalEngine
 from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, needs_reindex
@@ -33,8 +33,9 @@ class AtomStore:
 
     def __init__(self, root: str | Path | None = None, *, db_name: str = "memory.db",
                  embedding: Mapping[str, Any] | None = None,
-                 l0_db=None, extra_channels=(), assist_fn=None, main_runtime=None,
+                 l0_db=None, extra_channels=(), assist_fn=None, main_runtime=None, timezone_name=None,
                  retrieval: Mapping[str, Any] | None = None):
+        self.calendar_zone = calendar_zone(timezone_name)
         self.retrieval = retrieval if retrieval is not None else {}
         self.root = Path(root or get_hermes_home())
         self.root.mkdir(parents=True, exist_ok=True)
@@ -43,6 +44,9 @@ class AtomStore:
         self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        zone = self.calendar_zone
+        self._conn.create_function("event_day", 1, lambda stamp: event_calendar_date(stamp, zone),
+                                   deterministic=True)
         self._conn.execute("PRAGMA foreign_keys=ON")
         if apply_wal_with_fallback(self._conn, db_label=self.db_path.name) == "wal":
             # L1 sorts and graph reads only. Keep the existing durability level.
@@ -68,6 +72,10 @@ class AtomStore:
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS l1_sources (
           atom_id TEXT, message_id INTEGER, PRIMARY KEY(atom_id,message_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS l1_hidden_sources (
+          message_id INTEGER NOT NULL, scope_id INTEGER NOT NULL REFERENCES l1_scopes(scope_id),
+          PRIMARY KEY(scope_id, message_id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_l1_sources_msg ON l1_sources(message_id);
         CREATE INDEX IF NOT EXISTS idx_l1_valid_start ON l1_records(coalesce(valid_from,created_time));
@@ -138,7 +146,8 @@ class AtomStore:
             DELETE FROM l1_scopes WHERE scope_id=?
             AND NOT EXISTS (SELECT 1 FROM l1_records WHERE scope_id=?)
             AND NOT EXISTS (SELECT 1 FROM sessions WHERE scope_id=?)
-        """, (scope_id, scope_id, scope_id))
+            AND NOT EXISTS (SELECT 1 FROM l1_hidden_sources WHERE scope_id=?)
+        """, (scope_id, scope_id, scope_id, scope_id))
 
     def _changed(self, scope):
         # Track only scopes that have been read. Eviction creates a fresh revision.
@@ -656,6 +665,13 @@ class AtomStore:
 
     def _delete_record(self, record_id):
         """Called inside the writer transaction by delete and bulk maintenance."""
+        # Keep the minimal exclusion after sources disappear, including for
+        # bulk deletion. Re-indexing an existing atom does not come through here.
+        self._conn.execute("""
+            INSERT OR IGNORE INTO l1_hidden_sources(message_id,scope_id)
+            SELECT s.message_id,r.scope_id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
+            WHERE r.id=?
+        """, (record_id,))
         scope_id = self._remove_fts_and_sources(record_id)
         if scope_id is None:
             return False

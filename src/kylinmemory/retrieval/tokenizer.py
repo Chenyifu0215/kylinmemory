@@ -1,5 +1,6 @@
 """A common, bounded query language for the three SQLite indexes."""
 from collections import Counter
+from functools import lru_cache
 from math import log
 import re
 import unicodedata
@@ -22,6 +23,13 @@ def needs_reindex(db, layer, *, revision=2):
 
 
 def _stem_en(word):
+    # Do not retain arbitrary input or long identifiers in the process cache.
+    if 4 <= len(word) <= 64 and word.isascii() and word.isalpha():
+        return _cached_stem(word)
+    return _stem_uncached(word)
+
+
+def _stem_uncached(word):
     if len(word) < 4 or not word.isascii() or not word.isalpha():
         return word
     if len(word) > 4 and word.endswith(("ied", "ies")):
@@ -37,6 +45,9 @@ def _stem_en(word):
                 root = root[:-1]
             return root
     return word
+
+
+_cached_stem = lru_cache(maxsize=8192)(_stem_uncached)
 
 
 def _tokens(text, *, stem=True):
@@ -109,19 +120,21 @@ def _span_matches(atom, roots):
     if not remaining:
         return [roots]
     matches = set()
-    probes = [w[:-1] if w.endswith("y") else w for w in remaining]
+    probes = [(w, w[:-1] if w.endswith("y") else w) for w in remaining]
     long_text = len(atom.content) > 512
     for sentence in _SENTENCE.split(atom.content):
         if long_text:
             text = sentence if sentence.isascii() else unicodedata.normalize("NFKC", sentence)
             text = text.casefold()
-            # A partial match can still affect df, even if a longer span exists.
-            if not any(w in text for w in probes):
-                if not any(c in text for c in "_/#-"):
-                    continue
-                joined = text.translate(_JOINED)
-                if not any(w in joined for w in probes):
-                    continue
+            # Stems are prefixes except for -ied/-ies -> y. Compound tokens
+            # may match both individual parts and their joined form.
+            if any(c in text for c in "._/#-"):
+                text += " " + text.translate(_JOINED)
+            upper = {w for w, prefix in probes if prefix in text}
+            # Only a single already verified span can dominate this sentence.
+            # Its subsets cannot change either document frequency or max score.
+            if not upper or any(upper <= match for match in matches):
+                continue
         found = remaining.intersection(_tokens(sentence))
         if found == remaining:
             return [roots]
