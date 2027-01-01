@@ -187,3 +187,46 @@ def test_chinese_retrieval_and_scene_links(tmp_path):
         files = pipeline.consolidate(**scope)['changed']
         groups = [sorted(a.id for a in pipeline.scoped_scene_sources(f, **scope)[1]) for f in files]
         assert sorted(groups) == [['first', 'next'], ['other']]
+
+
+def test_chinese_compounds_and_contextual_boundaries():
+    for name in ('新加坡', '颐和园', '加州牛肉面', '和牛', '通用汽车公司', '实用工具', '应用开发', '专用键盘'):
+        atom, = extract(f'我喜欢{name}', item('用户偏好记录'))
+        assert atom.keywords == [name]
+    for source, summary, expected in [
+        ('键盘首选红轴', '键盘偏好', '红轴'),
+        ('我喜欢办公室专用键盘', '用户偏好设备', '专用键盘'),
+        ('中午我喜欢去吃公司楼下的重庆火锅', '用户偏好美食', '重庆火锅'),
+        ('我喜欢乌龙茶，下午泡着喝', '用户偏好茶饮', '乌龙茶'),
+        ('我喜欢周末专门去颐和园', '用户偏好旅行', '颐和园'),
+    ]:
+        atom, = extract(source, item(summary))
+        assert atom.keywords == [expected]
+
+
+def test_previous_state_does_not_hide_current_state_or_history():
+    for source, summary, expected in [
+        ('我以前住朝阳区，现在住海淀区', '用户居住在北京', '海淀区'),
+        ('以前用青轴，现在换成红轴', '用户键盘偏好', '红轴'),
+        ('我曾经去过青城山', '用户有登山经历', '青城山'),
+    ]:
+        atom, = extract(source, item(summary))
+        assert atom.keywords == [expected]
+    atom, = extract('以前住朝阳区', item('以前住在北京'))
+    assert not atom.keywords
+
+
+def test_paraphrased_chinese_lists_and_mixed_facts():
+    atom, = extract('下午在公司楼下，我喜欢乌龙茶、普洱茶', item('用户偏好饮品'))
+    assert set(atom.keywords) == {'乌龙茶', '普洱茶'}
+    for source in ('我喜欢乌龙茶，键盘用红轴', '键盘用红轴，我喜欢乌龙茶'):
+        anchored, = extract(source, item('用户喜欢茶饮'))
+        assert anchored.keywords == ['乌龙茶']
+        unanchored, = extract(source, item('用户偏好饮品'))
+        assert not unanchored.keywords
+    a, b = extract('下午，我喜欢乌龙茶、普洱茶', item('用户偏好饮品'), item('用户爱喝茶'))
+    assert not a.keywords and not b.keywords
+    source = '我喜欢' + '乌龙茶、' * 10 + '龙井绿茶叶'
+    assert len(source) == 48
+    assert extract(source, item('用户偏好饮品'))[0].keywords
+    assert not extract('我' + source, item('用户偏好饮品'))[0].keywords
