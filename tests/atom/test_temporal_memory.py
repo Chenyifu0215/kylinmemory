@@ -80,7 +80,9 @@ def test_request_router_skips_recall_and_scopes_scene_summaries(tmp_path, monkey
         assert system.context('谢谢！')['request_context'] == ''
         assert not calls
         query = '帮我回顾称呼'
-        assert '称呼.md: 用户称呼' in system.context(query)['request_context']
+        event, = system.scenes()
+        assert event['name'] == '称呼'
+        assert f"{event['filename']}: 称呼" in system.context(query)['request_context']
         scope = dict(team_id=system.team_id, agent_id=system.agent_id,
                      user_id=provider.user_key, task_id=system.task_id)
         assert pipeline.recall_scene_summaries(query, **scope)

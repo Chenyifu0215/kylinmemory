@@ -34,14 +34,14 @@ def create_server(system):
     def memory_search(query: str, types: list[str] | None = None, limit: int = 5,
                       as_of: str | None = None, include_superseded: bool = False,
                       multi_hop: bool = False) -> dict:
-        """Search Atoms in the current scope."""
+        """Search facts and event directory in scope."""
         return invoke('memory_search', query=query, types=types, limit=limit,
                       as_of=as_of, include_superseded=include_superseded, multi_hop=multi_hop)
 
     @server.tool()
-    def memory_read_scene(filename: str) -> dict:
-        """Read a listed scene backed by in-scope evidence."""
-        return invoke('memory_read_scene', filename=filename)
+    def memory_read_scene(filename: str, offset: int = 0) -> dict:
+        """Read a listed event. Continue with next_offset for long events."""
+        return invoke('memory_read_scene', filename=filename, offset=offset)
 
     @server.tool()
     def memory_trace_evidence(atom_id: str) -> dict:

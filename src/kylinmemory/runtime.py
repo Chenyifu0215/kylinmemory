@@ -425,7 +425,8 @@ class MemorySystem:
         if first.get('success') is False:
             return first
         return pipeline.run_l2(self.provider._scheduler_key(self.session_id), source='manual',
-            session_id=self.session_id, team_id=self.team_id, agent_id=self.agent_id, user_id=self.provider.user_key)
+            session_id=self.session_id, team_id=self.team_id, agent_id=self.agent_id, user_id=self.provider.user_key,
+            task_id=self.task_id)
 
     @scoped
     def sleep_consolidate(self, *, retention_days: int = 30):

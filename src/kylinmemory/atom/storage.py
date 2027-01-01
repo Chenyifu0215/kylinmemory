@@ -16,6 +16,7 @@ from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.retrieval import graph as memory_graph
 from kylinmemory.retrieval.engine import RetrievalEngine
 from kylinmemory.retrieval.tokenizer import bigrams, index_text, jaccard_similarity, needs_reindex
+from kylinmemory.scene import links as event_links
 from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 
@@ -76,7 +77,7 @@ class AtomStore:
         CREATE INDEX IF NOT EXISTS idx_l1_updated ON l1_records(updated_time, id);
         CREATE INDEX IF NOT EXISTS idx_l1_scope ON l1_records(scope_id,updated_time);
         """)
-        self._conn.executescript(memory_graph.SCHEMA)
+        self._conn.executescript(memory_graph.SCHEMA + event_links.SCHEMA)
         self._conn.commit()
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -215,6 +216,8 @@ class AtomStore:
                 return False
             with self._conn:
                 expired = self._expire(record_id, utc_iso(), None)
+                if expired:
+                    event_links.relink(self._conn, record_id)
         if expired:
             self._notify_change(forgotten=[record_id])
         return expired
@@ -326,9 +329,10 @@ class AtomStore:
                         for old in self.get_many(targets))
                     if not redundant:
                         groups.add(profile_group)
-                for mid in targets:
-                    self._expire(mid, utc_iso(), atom.id)
+                replaced = [mid for mid in targets if self._expire(mid, utc_iso(), atom.id)]
                 edited = self._index_atom(atom, relations, groups)
+                for mid in replaced:
+                    event_links.relink(self._conn, mid, atom.id)
         if targets or edited:
             self._notify_change(replaced=targets, changed=[atom.id] if edited else ())
         return atom
@@ -349,6 +353,8 @@ class AtomStore:
         if moved:
             self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (atom.id, atom.id))
         memory_graph.associate(self._conn, atom, relations, scope_id)
+        if prior and (moved or prior.scene_name != atom.scene_name):
+            event_links.relink(self._conn, atom.id, None if moved else atom.id)
         if moved:
             self._prune_scope(previous)
         self._project(rowid, atom)
@@ -655,6 +661,7 @@ class AtomStore:
             return False
         self._conn.execute("DELETE FROM l1_entities WHERE atom_id=?", (record_id,))
         self._conn.execute("DELETE FROM l1_edges WHERE src_id=? OR dst_id=?", (record_id, record_id))
+        event_links.relink(self._conn, record_id)
         self._conn.execute("DELETE FROM l1_records WHERE id=?", (record_id,))
         self._prune_scope(scope_id)
         return True

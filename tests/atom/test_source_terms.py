@@ -117,3 +117,73 @@ def test_short_nouns_and_meaningful_ing_terms():
                     item('Hobbies'))
     assert {'piano', 'hiking', 'camping', 'swimming', 'ramen'} <= set(atom.keywords)
     assert {'playing', 'include'}.isdisjoint(atom.keywords)
+
+
+def test_chinese_fragments_preserve_names_without_repeating_known_words():
+    for text, summary, expected in [
+        ('我不喝美式，早上通勤必点瑞幸的生椰拿铁少冰', '用户偏好冰咖啡', {'瑞幸', '生椰拿铁少冰'}),
+        ('晚上不吃米饭，基本自己煎鸡胸肉', '用户晚餐偏好高蛋白', {'鸡胸肉'}),
+        ('我周末经常去青城山徒步，平时喜欢吃重庆火锅。', '用户喜欢登山和吃火锅', {'青城山徒步', '重庆火锅'}),
+        ('我去宽窄巷子吃了老妈蹄花', '用户吃了成都小吃', {'宽窄巷子', '老妈蹄花'}),
+        ('我平时只看硬科幻', '用户喜欢科幻作品', {'硬科幻'}),
+        ('我爱喝乌龙茶', '用户偏好茶饮', {'乌龙茶'}),
+        ('我晚上吃褪黑素', '用户晚上服用助眠补剂', {'褪黑素'}),
+    ]:
+        atom, = extract(text, item(summary))
+        assert set(atom.keywords) == expected
+
+
+def test_chinese_negative_clauses_do_not_supply_terms():
+    for clause in ('我不喝美式', '不吃米饭', '不爱奶茶', '不用青轴', '不碰短线题材股',
+                   '不想买红轴', '不喜欢清酒', '不太喜欢咖啡', '受不了前排仰头',
+                   '美式喝不了', '青轴太吵了办公室用不了', '我不再吃布洛芬', '不要香菜', '不是拿铁'):
+        atom, = extract(f'{clause}，我喜欢重庆火锅', item(f'{clause[:2]} 喜欢美食'))
+        assert atom.keywords == ['重庆火锅']
+
+
+def test_chinese_scope_retraction_and_cap():
+    a, b = extract('相机用佳能，键盘用红轴', item('相机设备'), item('键盘设备'))
+    assert a.keywords == ['佳能'] and b.keywords == ['红轴']
+    for text in ('忘掉青城山。我喜欢青城山徒步。', '我喜欢青城山徒步。忘记青城山。'):
+        atom, = extract(text, item('用户喜欢登山'))
+        assert not atom.keywords
+    atom, = extract('我喜欢青城山。验证码123456', item('用户喜欢登山'))
+    assert not atom.keywords
+    atom, = extract('我喜欢青城山、都江堰、九寨沟、峨眉山、乐山大佛、成都。', item('用户喜欢旅游', keywords=['成都']))
+    assert atom.keywords[0] == '成都' and len(atom.keywords) == 5
+
+
+def test_unquoted_chinese_ambiguous_or_unrelated_sources_are_skipped():
+    a, b = extract('我喜欢青城山', item('用户喜欢旅行'), item('用户喜欢徒步'))
+    assert not a.keywords and not b.keywords
+    atom, = extract('我喜欢青城山。相机用佳能。', item('相机设备'))
+    assert atom.keywords == ['佳能']
+    atom, = extract('不喝美式，喜欢拿铁', item('用户不喝咖啡'))
+    assert not atom.keywords
+    atom, = extract('我喜欢青城山', item('用户喜欢旅行', profile_group='basic'))
+    assert not atom.keywords
+
+
+def test_chinese_retrieval_and_scene_links(tmp_path):
+    from contextlib import closing
+
+    from kylinmemory.atom.models import Atom
+    from kylinmemory.pipeline.manager import MemoryPipelineManager
+
+    scope = dict(team_id='t', user_id='u', agent_id='a', task_id='')
+    rows = []
+    for uid, source, summary in [
+        ('first', '键盘不用青轴，键盘用红轴', '键盘装配'),
+        ('next', '键盘选红轴', '键盘测试'),
+        ('other', '键盘用青轴', '键盘维修'),
+    ]:
+        candidate, = extract(source, item(summary))
+        rows.append(Atom.from_mapping(dict(id=uid, content=summary, type='fact', priority=75,
+            teamId='t', userId='u', agentId='a', scene_name='机械键盘', keywords=candidate.keywords)))
+    with closing(MemoryPipelineManager(tmp_path)) as pipeline:
+        pipeline.atoms.upsert_many(rows)
+        assert {a.id for a in pipeline.atoms.search('红轴', **scope)} == {'first', 'next'}
+        assert {a.id for a in pipeline.atoms.search('青轴', **scope)} == {'other'}
+        files = pipeline.consolidate(**scope)['changed']
+        groups = [sorted(a.id for a in pipeline.scoped_scene_sources(f, **scope)[1]) for f in files]
+        assert sorted(groups) == [['first', 'next'], ['other']]

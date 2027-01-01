@@ -414,7 +414,7 @@ class SchedulingMixin:
                 if self.l1_warmup and state.get("warmup_threshold", 0):
                     next_threshold = int(state["warmup_threshold"]) * 2
                     state["warmup_threshold"] = 0 if next_threshold >= self.l1_threshold else next_threshold
-                state["l2_pending"] = 1
+                state["l2_pending"] = int(self.events.enabled)
                 # notify_conversation replaces the context, even for same-tick notifications.
                 if state["context"] is snapshot["context"]:
                     state["context"] = context
@@ -425,9 +425,8 @@ class SchedulingMixin:
                             self._reconcile_l0_scheduler_state(session_ref, state)
                         except Exception:
                             logger.warning("L0 refresh failed after concurrent notification", exc_info=True)
-                # MemoryCore advances L2 after every successful L1 run.  The L2
-                # reader itself decides whether there are any rows past its cursor.
-                self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
+                if self.events.enabled:
+                    self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
                 self._persist_scheduler_state(session_ref)
                 if has_full_backlog:
                     self._schedule_idle_flush(session_ref, delay=0, **context)
@@ -483,17 +482,6 @@ class SchedulingMixin:
             written.extend(str(value) for value in result.get("written", ()))
         return {"success": True, "written": written, "skipped": not bool(written)}
 
-    def request_scene_refresh(self, session_ref, **context):
-        """Use the existing L2 timer and checkpoint for corrections outside L1 extraction."""
-        with self._scheduler_guard:
-            if self._closed or self._closing:
-                return
-            state = self._scheduler_state.setdefault(session_ref, self._new_scheduler_state())
-            state["l2_pending"] = 1
-            state["context"] = {**state["context"], **context}
-            self._schedule_l2_flush(session_ref, source="delay-after-l1", **context)
-            self._persist_scheduler_state(session_ref)
-
     def _schedule_l2_flush(self, session_ref: int | str, *, source: str, **kwargs: Any) -> None:
         with self._scheduler_guard:
             if self._closing or self._closed or (self.l2_max_interval_seconds <= 0 and source == "max-interval"):
@@ -547,7 +535,7 @@ class SchedulingMixin:
         )
         with self._scheduler_guard:
             if result.get("deferred") or not result.get("success"):
-                # Keep the checkpoint for a later session with a consolidator.
+                # Retry a failed transaction without losing the pending session.
                 state["l2_pending"] = 1
             elif result.get("success"):
                 state["l2_pending"] = 0
@@ -558,8 +546,8 @@ class SchedulingMixin:
             if self._timer_key("l2", session_ref) not in self._scheduler_timers:
                 state["l2_fire_at"] = 0.0
                 state["l2_source"] = ""
-            # No periodic polling while this runtime has no consolidator.
-            if not result.get("deferred"):
+            # Custom document writers can defer processing until a later run.
+            if self.events.enabled and not result.get("deferred"):
                 self._schedule_l2_flush(session_ref, source="max-interval", **state["context"])
             self._persist_scheduler_state(session_ref)
         return result
@@ -639,7 +627,9 @@ class SchedulingMixin:
                 self._schedule_idle_flush(key, delay=delay, **context)
             elif callable(self.l0_reader) and state.get("l1_backlog_pending"):
                 self._schedule_idle_flush(key, delay=self.l1_idle_seconds, **context)
-            if state.get("l2_pending") or state.get("l2_fire_at"):
+            if not self.events.enabled:
+                state.update(l2_pending=0, l2_fire_at=0., l2_source="")
+            elif state.get("l2_pending") or state.get("l2_fire_at"):
                 source = str(state.get("l2_source") or "delay-after-l1")
                 if source == "max-interval":
                     delay = max(0.0, float(state.get("l2_fire_at") or 0.0) - time.time())
