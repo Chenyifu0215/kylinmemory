@@ -513,7 +513,10 @@ class AtomMemoryProvider(MemoryProvider):
             evidence = self._l0_recorder.database.read_user_evidence(atom) if self._l0_recorder else []
             if not managing:
                 fields = ("id", "content", "timestamp")
-                return response(atom_id=atom.id, evidence=[{key: row[key] for key in fields} for row in evidence])
+                hidden = store.engine.hidden_source_ids([row["id"] for row in evidence],
+                                                        dict(scope, valid_at=utc_iso()))
+                return response(atom_id=atom.id, evidence=[{key: row[key] for key in fields}
+                                                           for row in evidence if row["id"] not in hidden])
             if action != "correct" or not atom.active_at(utc_iso()):
                 return response(error="invalid_action_or_inactive_atom")
             # Corrections need the actual user turn supporting the new fact,
@@ -798,6 +801,7 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         timeout=float(aux.get("timeout", 120) or 120),
         extra_body=aux.get("extra_body") if isinstance(aux.get("extra_body"), dict) else {},
         main_runtime=main_runtime,
+        timezone_name=cfg.get("timezone"),
         checkpoint_dir=pipeline._scheduler_dir / "l1_batches",
         max_input_chars=int(cfg.get("max_input_chars", 24000)),
         max_memories=min(12, int(cfg.get("max_memories_per_job", 20))),

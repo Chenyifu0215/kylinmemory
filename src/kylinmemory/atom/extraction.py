@@ -8,13 +8,14 @@ import logging
 import re
 import threading
 import unicodedata
+from datetime import timezone
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from kylinmemory.common.files import atomic_write_text
-from kylinmemory.common.timestamps import normalize_event_span
+from kylinmemory.common.timestamps import calendar_zone, message_utc, normalize_event_span
 from kylinmemory.atom.event_dates import fill_event_dates
 from kylinmemory.atom.models import ATOM_TYPES, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
@@ -704,7 +705,9 @@ class OpenAICompatibleAtomExtractor:
         precheck_enabled: bool = False,
         previous_scene_name: str = "",
         checkpoint_dir: Path | None = None,
+        timezone_name: str | None = None,
     ):
+        self.calendar_zone = calendar_zone(timezone_name)
         self.checkpoint_dir = checkpoint_dir
         self.model = model
         self.provider = provider
@@ -793,6 +796,13 @@ class OpenAICompatibleAtomExtractor:
         previous_scene_name: str = "",
     ) -> ExtractionBatch:
         prepared = preprocess_messages(messages, max_chars=self.max_input_chars)
+        # Use the same local instant in the prompt, batch budget, checkpoint
+        # digest and deterministic fallback. Never rewrite the original L0 time.
+        if self.calendar_zone is not timezone.utc:
+            for message in prepared:
+                stamp = message_utc(message["time"])
+                if stamp:
+                    message["calendar_time"] = stamp.astimezone(self.calendar_zone).isoformat(timespec="milliseconds")
         if not any(m["role"] == "user" for m in prepared):
             logger.info("L1 semantic extraction skipped: no_user_messages")
             return ExtractionBatch()

@@ -38,6 +38,7 @@ def test_plugin_active_tools_after_registration(tmp_path, monkeypatch):
         assert invoke('manage', **args, user_authorized=True)['error'] == 'authorization_required'
         assert json.loads(manager.handle_tool_call('memory_manage', args, user_authorized=True))['ok']
         assert not system.recall('小王')
+        assert invoke('trace_evidence', atom_id=atom['id'])['evidence'] == []
         assert system.recall('小王', include_superseded=True)
         system.config['plugins']['layered_memory']['expose_tools'] = False
         assert not manager.has_tool('memory_search')

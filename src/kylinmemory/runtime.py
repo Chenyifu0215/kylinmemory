@@ -104,6 +104,7 @@ class MemorySystem:
                 from kylinmemory.memory.layered import create_atom_memory_provider
                 self.provider = create_atom_memory_provider(self.agent, {
                     **atom_config,
+                    "timezone": self.config.get("timezone"),
                     "profile_queue_enabled": self.config["user_profile"].get("enabled", True)
                     or atom_config.get("host_manages_profile", False),
                 })

@@ -151,3 +151,68 @@ def test_qa_detailed_cases_keep_open_domain_temporal_and_preference():
     rows = [dict(haystack_dates=[], haystack_sessions=[], question_type=cat,
                  question_id='qa', question='Q', answer='A') for cat in categories]
     assert [c.category for c in load_cases(rows, 'longmemeval', detailed=True)] == categories
+
+
+def test_qa_neighbors_follow_scoped_user_time_and_respect_deletion(tmp_path):
+    from contextlib import closing
+    from tests.benchmarks.retrieval_eval import TENANT, SCOPE, AtomStore, MemoryDB, L0Recorder, parse
+
+    def fact(mid, **kwargs):
+        return parse(dict(id=str(mid), content=f'Mercury{mid}', source_message_ids=[mid],
+                          valid_from='2020-01-01T00:00:00Z', type='fact', priority=75,
+                          teamId='t1', userId='u1', agentId='a1', **kwargs))
+
+    with closing(MemoryDB(tmp_path / 'memory.db')) as db:
+        rec = L0Recorder(tmp_path, plugin_start_ms=0, database=db)
+        for mid, sid, second, role, other in [
+            (2, 's', 1, 'user', {}), (7, 's', 4, 'assistant', {}),
+            (8, 's', 5, 'user', {}), (9, 'other', 6, 'user', {}),
+            (10, 's', 6, 'user', {'user_id': 'u2'}), (11, 's', 6, 'user', {'task_id': 't'}),
+            (12, 's', 7, 'user', {}), (19, 's', 4, 'user', {}), (21, 's', 8, 'user', {}),
+        ]:
+            rec.capture(sid, [dict(id=mid, role=role, content=f'detail{mid}', timestamp=1700000000+second)],
+                        session_id=sid, **dict(TENANT, **other))
+
+        def evidence(**options):
+            return [h.message_id for h in store.engine.qa_bundle('Mercury8', **TENANT, **options)[1]]
+
+        with closing(AtomStore(tmp_path, l0_db=db)) as store:
+            store.upsert_many([fact(8), fact(12), fact(19)])
+            assert evidence() == [8, 19, 12]
+            assert evidence(context_window=0) == [8]
+            assert evidence(as_of='2023-11-14T22:13:25Z') == [8, 19]
+            assert not evidence(as_of='2023-11-14T22:13:23Z')
+            assert store.expire('12')
+            assert evidence() == [8, 19]
+            assert store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+            assert store.delete('19')
+            assert evidence() == [8]
+            assert not store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+        with closing(AtomStore(tmp_path, l0_db=db)) as store:
+            assert evidence() == [8]
+            assert not store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+            assert db.read_user_evidence(fact(19))[0]['content'] == 'detail19'
+
+
+def test_historical_qa_replays_source_time_and_excludes_future_turns():
+    from tests.benchmarks.evaluate import load_cases, evaluate
+    from tests.helpers import Model, config
+    from kylinmemory import MemorySystem
+
+    cases = load_cases([dict(question_id='q', question_type='single-session-user',
+        haystack_dates=['2023-03-01T23:59:00+08:00', '2023-03-02T00:01:00+08:00'],
+        haystack_sessions=[[dict(role='user', content=text)] for text in ('以后叫我小王。', '未来消息')],
+        question_date='2023-03-01T16:00:00Z', question='小王', answer='yes')], 'longmemeval', detailed=True)
+    case, = cases
+    assert len(case.sessions) == 1
+    assert case.as_of == '2023-03-01T16:00:00+00:00'
+
+    def make_memory(home, session_id):
+        cfg = config()
+        cfg['user_profile']['enabled'] = False
+        return MemorySystem(home, session_id=session_id, user_id='qa', config=cfg, client=Model())
+
+    backend = SimpleNamespace(make_memory=make_memory, count_tokens=len,
+                              answer=lambda _, c: 'yes' if 'L1 atoms' in c and '小王' in c else 'no')
+    result = evaluate([case], backend, qa=True, backfill=False)
+    assert result['runs']['multi_hop_off']['accuracy'] == 1

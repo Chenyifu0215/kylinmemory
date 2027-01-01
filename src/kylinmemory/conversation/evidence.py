@@ -190,6 +190,32 @@ class MemoryDB(SessionDB):
             return []
         return [dict(row) for row in rows]
 
+    def read_adjacent_user_evidence(self, anchors, *, team_id, user_id, agent_id, task_id,
+                                    cutoff_ms=None):
+        """One captured user message on each side, ordered by session time then ID."""
+        rows = []
+        with self._lock:
+            if self._conn is None:
+                return []
+            for mid in dict.fromkeys(anchors):
+                for op, order in (("<", "DESC"), (">", "ASC")):
+                    # Anchor scope is checked here too. session_ref already fixes
+                    # the tenant, task and session for both indexed range scans.
+                    row = self._conn.execute(f"""
+                        SELECT n.id, a.session_id, n.role, coalesce(n.memory_content,n.content) AS content,
+                               CAST(round(n.timestamp*1000) AS INTEGER) AS timestamp
+                        FROM l0_conversations a JOIN messages m ON m.id=a.message_id
+                        JOIN messages n ON n.session_ref=a.session_ref
+                        WHERE a.message_id=? AND a.role='user' AND a.team_id=? AND a.user_id=?
+                          AND a.agent_id=? AND a.task_id=? AND n.role='user' AND n.recorded_at_ms IS NOT NULL
+                          AND (n.timestamp,n.id) {op} (m.timestamp,m.id)
+                        ORDER BY n.timestamp {order}, n.id {order} LIMIT 1
+                    """, (mid, team_id, user_id, agent_id, task_id)).fetchone()
+                    if row and (cutoff_ms is None or row["timestamp"] <= cutoff_ms):
+                        rows.append(L0Hit(row["id"], row["session_id"], "user",
+                                          row["content"], row["timestamp"], 0.))
+        return rows
+
     def read_skill_confirmations(self, atom, refs: list[dict]) -> list[dict]:
         """Resolve explicit confirmation references only inside the Atom's scope."""
         pairs = set()

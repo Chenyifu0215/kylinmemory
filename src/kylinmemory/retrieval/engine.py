@@ -127,19 +127,33 @@ class RetrievalEngine:
 
     def _current_evidence(self, hits, scope):
         """Do not reintroduce forgotten or replaced facts through their source text."""
-        if not hits or not scope['valid_at']:
-            return hits
-        where, args = _filters({k: v for k, v in scope.items() if k not in ('valid_at', 'session_atoms')})
-        marks = ','.join('?' for _ in hits)
+        hidden = self.hidden_source_ids([h.message_id for h in hits], scope)
+        return [h for h in hits if h.message_id not in hidden]
+
+    def hidden_source_ids(self, message_ids, scope):
+        if not message_ids:
+            return set()
+        where, args = _filters({k: scope.get(k) for k in (*_FIELDS, 'exact_scope')})
+        ids = json.dumps(message_ids)
         with self.store._lock:
             if self.store._closed:
-                return []
-            hidden = {row[0] for row in self.store._conn.execute(f"""
+                return set(message_ids)
+            return {row[0] for row in self.store._conn.execute(f"""
+                WITH requested AS (SELECT value AS mid FROM json_each(?))
                 SELECT s.message_id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
-                WHERE s.message_id IN ({marks}) AND {where}
-                AND julianday(r.valid_until)<=julianday(?)""",
-                (*[h.message_id for h in hits], *args, scope['valid_at']))}
-        return [h for h in hits if h.message_id not in hidden]
+                WHERE s.message_id IN requested AND {where}
+                AND (r.forgotten=1 OR julianday(r.valid_until)<=julianday(?))
+                UNION ALL
+                SELECT r.message_id FROM l1_hidden_sources r
+                WHERE r.message_id IN requested AND {where}
+            """, (ids, *args, scope['valid_at'], *args))}
+
+    def _has_persona(self, scope):
+        where, args = _filters(scope)
+        with self.store._lock:
+            return not self.store._closed and self.store._conn.execute(
+                f"SELECT 1 FROM l1_records r WHERE r.type='persona' AND {where} LIMIT 1", args
+            ).fetchone() is not None
 
     def hints(self, scope):
         where, args = _filters(scope)
@@ -163,6 +177,7 @@ class RetrievalEngine:
         cfg = self.store.retrieval
         now = datetime.now(timezone.utc)
         at = normalize_validity_time(as_of) if as_of else None
+        reference = (datetime.fromisoformat(at) if at else now).astimezone(self.store.calendar_zone)
         scope = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
                      session_id=session_id, types=tuple(types or ()), exact_scope=exact_scope,
                      valid_at=at or (None if include_superseded else utc_iso(now)))
@@ -179,7 +194,7 @@ class RetrievalEngine:
         raw = raw and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
         key = (query, team_id, user_id, agent_id, task_id, session_id, scope['types'], exact_scope,
                size, local, multi_hop, at, include_superseded, threshold, raw, include_l0, l0_limit,
-               now.date(), repr(cfg))
+               reference.date(), repr(cfg))
         cacheable = not (self.channels or use_assist) and len(query) <= 4096
         session_filter = session_id is not None
         if cacheable:
@@ -211,7 +226,6 @@ class RetrievalEngine:
                 load_evidence()
             else:
                 deferred = load_evidence
-        reference = datetime.fromisoformat(at) if at else now
         hits = self._rank(query, scope, evidence, size, pool, local, multi_hop, threshold, reference,
                           deferred=deferred)
         if use_assist and not (verbatim and _answered_by_source(query, evidence)):
@@ -223,7 +237,8 @@ class RetrievalEngine:
                 )
                 prefer = (not low and assist.get('preference_fallback') is True
                           and not scope['types'] and _PREF_INTENT.search(query)
-                          and not any(atom.type == 'persona' for atom, _ in hits))
+                          and not any(atom.type == 'persona' for atom, _ in hits)
+                          and self._has_persona(scope))
                 terms = []
                 if low or prefer:
                     # Only custom adapters consume the scoped vocabulary.
@@ -266,31 +281,41 @@ class RetrievalEngine:
         return hits, evidence
 
     def qa_bundle(self, query, *, team_id, user_id, agent_id, task_id, multi_hop=False,
-                  limit=10, allow_assist=False, backfill=True):
-        """Synchronous QA retrieval. Only current, exact-scope user sources may be quoted."""
+                  limit=10, allow_assist=False, backfill=True, context_window=1, as_of=None):
+        """Return up to five user sources. Neighbors fill only unused slots."""
         if not all((team_id, user_id, agent_id)) or task_id is None:
             raise ValueError("QA requires a complete scope")
-        scope = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
-                     exact_scope=True)
-        hits, raw = self.search_bundle(query, **scope, limit=limit, multi_hop=multi_hop,
-                                       allow_assist=allow_assist, allow_learning=False, l0_limit=5)
+        if context_window not in (0, 1):
+            raise ValueError("context_window must be 0 or 1")
+        tenant = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id)
+        at = normalize_validity_time(as_of)
+        cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
+        hits, raw = self.search_bundle(query, **tenant, exact_scope=True, limit=limit, multi_hop=multi_hop,
+                                       allow_assist=allow_assist, allow_learning=False, l0_limit=5, as_of=at)
         sources = []
-        if backfill and self.store.l0_db is not None:
+        db = self.store.l0_db
+        if backfill and db is not None:
             for atom, _ in hits[:3]:
-                for row in self.store.l0_db.read_user_evidence(atom):
-                    sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
-                                         row['timestamp'], 0.))
-        # A shared message can also support a replaced or explicitly forgotten fact.
-        current = self._current_evidence(sources, dict(scope, valid_at=utc_iso()))
-        evidence, seen = [], set()
-        for hit in [*current, *raw]:
-            if hit.role != 'user' or hit.content in seen:
-                continue
-            seen.add(hit.content)
-            evidence.append(hit)
-            if len(evidence) == 5:
-                break
-        return hits, evidence
+                for row in db.read_user_evidence(atom):
+                    if cutoff is None or row['timestamp'] <= cutoff:
+                        sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
+                                             row['timestamp'], 0.))
+        scope = dict(tenant, exact_scope=True, valid_at=at or utc_iso())
+        current = self._current_evidence(sources, scope)
+        evidence = {}
+
+        def add(rows):
+            for hit in rows:
+                if hit.role == 'user' and len(evidence) < 5:
+                    evidence.setdefault(hit.content, hit)
+
+        add(current)
+        add(raw)
+        if context_window and current and len(evidence) < 5:
+            neighbors = db.read_adjacent_user_evidence(
+                [h.message_id for h in current[:3]], **tenant, cutoff_ms=cutoff)
+            add(self._current_evidence(neighbors, scope))
+        return hits, list(evidence.values())
 
     def _learn(self, query, atom):
         """Persist only short original terms from a successful zero-hit rewrite."""
@@ -395,9 +420,12 @@ class RetrievalEngine:
             # ISO timestamps sharing a date prefix form a contiguous text interval.
             # Keep windows separate: an event in February must not match Jan OR Mar.
             windows, params = [], []
+            start, end = 'r.event_start', 'r.event_end'
+            if store.calendar_zone is not timezone.utc:
+                start, end = 'event_day(r.event_start)', 'event_day(r.event_end)'
             for low, high in intervals:
-                windows.append("""(r.event_start<? AND (COALESCE(r.event_end,r.event_start)>=?
-                    OR ? LIKE r.event_end || '%'))""")
+                windows.append(f"""({start}<? AND (COALESCE({end},{start})>=?
+                    OR ? LIKE {end} || '%'))""")
                 params.extend((high + '\uffff', low, low))
             sql = f"""SELECT r.id FROM l1_records r WHERE ({" OR ".join(windows)}) AND {where}
                       ORDER BY r.priority DESC,r.updated_time DESC,r.id LIMIT ?"""

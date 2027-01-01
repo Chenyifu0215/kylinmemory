@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -52,3 +53,19 @@ def test_event_time_preserves_dates_and_checks_attribution():
         assert extract(text, candidate(), stamp=stamp)[0].event_start is None
     assert extract(text, candidate(), stamp=1709251200000)[0].event_start == '2024-02-29'
     assert extract(text, candidate(), stamp='2024-03-02T00:30:00+08:00')[0].event_start == '2024-02-29'
+
+
+@pytest.mark.parametrize('zone,stamp,expected', [
+    ('Asia/Shanghai', '2026-12-27T16:30:00Z', '2026-12-27'),
+    ('America/New_York', '2026-07-02T04:30:00Z', '2026-07-01'),
+    ('America/New_York', '2026-01-02T04:30:00Z', '2025-12-31'),
+])
+def test_event_date_and_prompt_share_the_configured_calendar(zone, stamp, expected):
+    from kylinmemory.atom.prompts import format_extraction_prompt
+
+    extractor = OpenAICompatibleAtomExtractor(timezone_name=zone)
+    with patch.object(extractor, '_request', return_value=[candidate()]) as request:
+        result = extractor.extract([dict(id=1, role='user', content='昨天我搬家了。', timestamp=stamp)])
+    assert result.memories[0].event_start == expected
+    today = date.fromisoformat(expected) + timedelta(days=1)
+    assert today.isoformat() in format_extraction_prompt(request.call_args.args[0])

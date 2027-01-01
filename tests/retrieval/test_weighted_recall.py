@@ -81,3 +81,17 @@ def test_ordinary_rewrite_keeps_local_top_and_deduplicates(tmp_path):
         rewrite.assert_called_once()
         assert db.search('weekend', limit=1)[0].id == 'a'
         assert db.search('summit', limit=1)[0].id == 'b'
+
+
+def test_persona_gate_checks_scope_and_validity_without_suppressing_empty_rewrite(tmp_path):
+    rewrite = Mock(return_value=[])
+    config = dict(enabled=True, preference_fallback=True)
+    with closing(AtomStore(tmp_path, retrieval={'llm_assist': config}, assist_fn=rewrite)) as db:
+        db.upsert_many([record('a', 'weekend events', 'fact', 75, userId='me'),
+                        record('b', 'hiking', 'persona', 75, userId='other'),
+                        record('c', 'cycling', 'persona', 75, userId='me', valid_until='2026-02-01T00:00:00Z')])
+        opts = dict(user_id='me', limit=1, as_of='2026-04-01T00:00:00Z')
+        assert db.search('recommend weekend events', **opts)
+        rewrite.assert_not_called()
+        assert not db.search('unrelatedxyz', **opts)
+        rewrite.assert_called_once()

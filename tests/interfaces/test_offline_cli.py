@@ -34,6 +34,8 @@ def test_queries_read_existing_memory_without_processing_offline_turn(tmp_path, 
         before = query('status')
         assert before['l0'] == 2 and before['l1'] == 1
         assert '小王' in query('recall', '小王')[0]['content']
+        assert query('recall', '小王', '--as-of', '2000-01-01T08:00:00+08:00') == []
+        assert query('recall', '小王', '--as-of', '2099-01-01T00:00:00Z')
         assert query('scenes')[0]['filename'] == filename
         assert '小王' in query('read-scene', filename)
         context = query('context', '小王')

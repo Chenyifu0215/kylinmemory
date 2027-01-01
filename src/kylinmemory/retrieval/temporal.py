@@ -3,6 +3,8 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
+from kylinmemory.common.timestamps import event_calendar_date
+
 
 _EN = "january february march april may june july august september october november december".split()
 _MONTH = {key: n for n, name in enumerate(_EN, 1) for key in (name, name[:3])}
@@ -23,7 +25,7 @@ _AGO = re.compile(
     re.I,
 )
 _RELATIVE = re.compile(
-    r"昨天|今天|上周|上个月|过去一个月|最?近一个月|最近|近期|"
+    r"昨天|今天|上周[一二三四五六日天]?|上个月|过去一个月|最?近一个月|最近|近期|"
     r"\b(?:yesterday|today|last week|last month|past month|recent(?:ly)?)\b", re.I,
 )
 _OPEN_EVENT = re.compile(
@@ -59,6 +61,10 @@ def relative_window(relative, today):
             weeks = amount
     elif relative in ('昨天', 'yesterday'):
         today -= day
+    elif relative.startswith('上周') and len(relative) == 3:
+        weekday = '一二三四五六日'.index(relative[-1].replace('天', '日'))
+        stamp = (today - (7 + today.weekday() - weekday) * day).isoformat()
+        return stamp, stamp
     elif relative in ('上周', 'last week'):
         weeks = 1
     elif relative in ('上个月', 'last month'):
@@ -126,7 +132,9 @@ def parse_temporal_cue(query):
 def temporal_match_bonus(atom, cue, now=None):
     if not cue.active:
         return 0.0
-    first, last = atom.event_start, atom.event_end
+    zone = now.tzinfo if now and now.tzinfo else timezone.utc
+    first = event_calendar_date(atom.event_start, zone)
+    last = event_calendar_date(atom.event_end, zone)
 
     def overlaps(low, high):
         if not first or first[:len(high)] > high:
