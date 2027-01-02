@@ -49,7 +49,7 @@ def test_source_links_are_batched_and_replaced(tmp_path):
         store.upsert(first)
         assert store.get(first.id).source_message_ids == [22]
         assert store.delete(first.id)
-        assert [tuple(r) for r in db.execute("SELECT * FROM l1_sources")] == [(second.id, 12)]
+        assert [tuple(r) for r in db.execute("SELECT * FROM l1_sources")] == [(second.id, 12, None)]
 
 
 def test_index_rebuild_preserves_source_links(tmp_path):

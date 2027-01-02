@@ -109,11 +109,15 @@ def _align_replay_clock(memory, home):
         store._conn.execute("BEGIN IMMEDIATE")
         store._conn.execute("""
             WITH observed AS (
-                SELECT s.atom_id, strftime('%Y-%m-%dT%H:%M:%fZ', max(l.timestamp)/1000.0, 'unixepoch') AS stamp
+                SELECT s.atom_id,
+                       strftime('%Y-%m-%dT%H:%M:%fZ',
+                                coalesce(max(l.timestamp) FILTER (WHERE s.link_kind IS NULL),
+                                         max(l.timestamp))/1000.0, 'unixepoch') AS stamp,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', max(l.timestamp)/1000.0, 'unixepoch') AS latest
                 FROM l1_sources s JOIN l0_conversations l ON l.message_id=s.message_id
                 GROUP BY s.atom_id
             )
-            UPDATE l1_records AS r SET created_time=o.stamp, updated_time=o.stamp
+            UPDATE l1_records AS r SET created_time=o.stamp, updated_time=o.latest
             FROM observed o WHERE r.id=o.atom_id AND o.stamp IS NOT NULL
         """)
         store._conn.execute("""
@@ -143,7 +147,8 @@ def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10,
     # Keep the informational fence intact and shrink the evidence and facts
     # together using the answer backend's tokenizer, including static content.
     def render(chars):
-        packed = pack_context(hits, l0_hits=evidence, max_context_chars=chars, query=query)
+        packed = pack_context(hits, l0_hits=evidence, max_context_chars=chars, query=query,
+                              calendar_zone=store.calendar_zone)
         block = build_memory_context_block(packed, authority='informational')
         return '\n\n'.join(filter(None, (static, block)))
 

@@ -83,11 +83,12 @@ def test_recent_scene_filters_before_limit_and_deduplicates(tmp_path, l0_db, lin
             link_source(item, "chat")
         excluded.append(link_source(fact("散步"), "other"))
         pipeline.atoms.upsert_many([old, *excluded])
-        for query in ("步行", "骑车"):
+        assert not pipeline._conflict_candidates(fact("步行"), session_id="chat")
+        for query in ("因为下雨改步行", "骑车"):
             assert [a.id for a in pipeline._conflict_candidates(fact(query), session_id="chat")] == [old.id]
         assert not pipeline._conflict_candidates(old, session_id="chat")
         pipeline.conflict_scene_recent_k = 0
-        assert not pipeline._conflict_candidates(fact("步行"), session_id="chat")
+        assert not pipeline._conflict_candidates(fact("因为下雨改步行"), session_id="chat")
 
 
 def test_navigation_cap_does_not_mutate_index(tmp_path):

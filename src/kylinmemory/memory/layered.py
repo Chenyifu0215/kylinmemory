@@ -383,6 +383,7 @@ class AtomMemoryProvider(MemoryProvider):
                     return ""
             config = self._pipeline.retrieval
             rendered = pack_context(hits, query=query, l0_hits=evidence, scenes=scenes,
+                                    calendar_zone=self._pipeline.atoms.calendar_zone,
                                     max_context_chars=config.get("max_context_chars", self.max_context_chars),
                                     max_context_tokens=config.get("max_context_tokens"))
             try:

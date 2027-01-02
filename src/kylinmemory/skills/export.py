@@ -19,6 +19,10 @@ def candidate(database, filename, scene_content, atoms, atom_id):
     if not atom or atom.type != 'method' or atom.superseded_by or not atom.active_at(now):
         raise ValueError('An active method from this scene is required')
     sources = database.read_user_evidence(atom)
+    # The export contract names one source session. Never attribute later
+    # confirmations or evidence from another session to that session.
+    extra = {mid for mid, _ in getattr(atom, "_source_links", ())}
+    sources = [row for row in sources if row["id"] not in extra]
     if not sources:
         raise ValueError('The work method has no verifiable user evidence')
     return atom, {

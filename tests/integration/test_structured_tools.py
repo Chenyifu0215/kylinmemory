@@ -600,7 +600,7 @@ def test_conflict_mixed_batch_remaps_edges_and_rejects_foreign_ids(tmp_path):
         assert [d["action"] for d in fallback] == ["skip", "store", "store", "store"]
 
 
-def test_conflict_only_prunes_unrelated_scene_neighbors(tmp_path):
+def test_unrelated_pairs_need_independent_support_even_for_lexical_candidates(tmp_path):
     from contextlib import closing
     from dataclasses import replace
 
@@ -610,8 +610,10 @@ def test_conflict_only_prunes_unrelated_scene_neighbors(tmp_path):
         with patch.object(manager.atoms, "list_recent_by_scene", return_value=[old]), \
              patch.object(manager.atoms.engine, "search_local", return_value=([], [])) as search:
             assert manager._conflict_candidates(new) == []
-            assert manager._conflict_candidates(replace(new, entities=[])) == [old]
-            assert manager._conflict_candidates(replace(new, content="用户改喝茶")) == [old]
-            assert manager._conflict_candidates(replace(new, entities=["数据库"])) == [old]
+            assert manager._conflict_candidates(replace(new, entities=[])) == []
+            assert manager._conflict_candidates(replace(new, content="用户改喝茶")) == []
+            assert manager._conflict_candidates(replace(new, entities=["数据库"])) == []
             search.return_value = ([(old, {})], [])
-            assert manager._conflict_candidates(new) == [old]
+            assert manager._conflict_candidates(new) == []
+            linked = replace(new, content="因为文档变更，团队需要重新部署。")
+            assert manager._conflict_candidates(linked) == [old]

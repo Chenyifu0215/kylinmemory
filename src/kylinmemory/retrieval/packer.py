@@ -1,7 +1,9 @@
 """Bound prompt size and avoid repeating evidence already covered by facts."""
 import re
+from datetime import timezone
 from functools import cached_property
 
+from kylinmemory.common.timestamps import message_utc
 from kylinmemory.security.redact import redact_sensitive_text
 from .tokenizer import bigrams, jaccard_similarity
 
@@ -10,6 +12,17 @@ from .tokenizer import bigrams, jaccard_similarity
 RAW_CUE = re.compile(
     r"[/\\_#]|(?<![a-z])[a-z]+-[a-z0-9]+|(?<!\d)\d+[a-z]+|原话|报错|错误码|取件码|验证码|密码|日志"
     r"|\b(?:logs?|verbatim|error code|tracking number)\b", re.I | re.ASCII)
+
+REPLY_CUE = re.compile(
+    r"(?:上次|之前|刚才|前面|先前).{0,15}(?:你|助手|回答|回复|建议|推荐)|"
+    r"(?:你|助手).{0,12}(?:回答过|回复过|说过|推荐过|建议过|上次|之前|刚才|当时)|"
+    r"\b(?:previous (?:chat|conversation|answer|reply)|your (?:previous|last|earlier) (?:reply|answer|message)|"
+    r"you (?:previously |once |had )?(?:recommended|told|provided|suggested|said|mentioned|gave|wrote)|"
+    r"did you (?:recommend|suggest|say|mention|call|write)|we (?:discussed|talked about)|last time we)\b", re.I)
+LAST_REPLY = re.compile(
+    r"(?:(?:你(?:上次|刚才|之前)|(?:上次|刚才|之前)你)(?:是怎么回答的|说了?什么|回复了?什么)|"
+    r"what did you (?:just )?say(?: last time)?|what was your (?:last|previous) (?:answer|reply|message))"
+    r"[？?。.!！]*", re.I)
 
 _EVIDENCE_QUERY = re.compile(
     r"原文|原句|逐字|引用|证据|出处|来源|怎么(?:说|描述|写)|哪(?:条|次)消息|"
@@ -79,7 +92,7 @@ def deduplicate_atoms(ranked, threshold=0.9):
 
 
 def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_context_tokens=None,
-                 dedup_threshold=0.9, query=""):
+                 dedup_threshold=0.9, query="", calendar_zone=timezone.utc):
     budget = max(0, int(max_context_chars))
     if max_context_tokens is not None:
         budget = min(budget, max(0, int(max_context_tokens))*2)
@@ -97,7 +110,7 @@ def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_con
                 for mid in atom.source_message_ids:
                     sources.setdefault(mid, []).append(atom.content)
     query = query.strip()
-    explicit = RAW_CUE.search(query) or _EVIDENCE_QUERY.search(query)
+    explicit = RAW_CUE.search(query) or _EVIDENCE_QUERY.search(query) or REPLY_CUE.search(query)
     evidence, included = [], set()
     for h in l0_hits:
         if h.role not in ("user", "assistant"):
@@ -114,7 +127,9 @@ def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_con
             if key in included:
                 continue
             included.add(key)
-        evidence.append(f"[{h.role} #{h.message_id}] {redact_sensitive_text(h.content, force=True)}")
+        stamp = message_utc(getattr(h, "timestamp", None))
+        sent = f"[sent {stamp.astimezone(calendar_zone).date()}] " if stamp else ""
+        evidence.append(f"{sent}[{h.role} #{h.message_id}] {redact_sensitive_text(h.content, force=True)}")
     weights = []
     for name, lines in [('L1 atoms', facts), ('L0 evidence', evidence), ('L2 scenes', scenes)]:
         if lines:

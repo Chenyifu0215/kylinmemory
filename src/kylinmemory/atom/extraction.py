@@ -529,14 +529,16 @@ def _deduplicate_and_select_candidates(
         if existing is None:
             deduplicated[key] = (candidate, position)
             continue
-        group = candidate.profile_group or existing[0].profile_group
-        if _candidate_quality_key(candidate) < _candidate_quality_key(existing[0]):
-            # Preserve the group's first occurrence as the stable final
-            # tie-break even when a later chunk supplies the better version.
-            deduplicated[key] = (candidate, existing[1])
-        best, index = deduplicated[key]
-        if group and not best.profile_group:
-            deduplicated[key] = (best.model_copy(update={"profile_group": group}), index)
+        best, other = sorted((existing[0], candidate), key=_candidate_quality_key)
+        # The winning classification must not erase evidence from a second
+        # extraction of the very same statement within this session.
+        entities = list(dict.fromkeys([*best.entities, *other.entities]))[:5]
+        deduplicated[key] = (best.model_copy(update={
+            "profile_group": best.profile_group or other.profile_group,
+            "source_message_ids": sorted(set(best.source_message_ids) | set(other.source_message_ids)),
+            "entities": entities,
+            "keywords": distinct_keywords([*best.keywords, *other.keywords], entities),
+        }), existing[1])
 
     ranked = sorted(
         deduplicated.values(),

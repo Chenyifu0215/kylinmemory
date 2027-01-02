@@ -11,7 +11,7 @@ from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph, single_hop
 from .assist import expand_query_with_llm, is_low_confidence
 from .channels import L0Hit
-from .packer import RAW_CUE, deduplicate_atoms
+from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
 from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
 
@@ -37,6 +37,29 @@ def _answered_by_source(query, evidence):
         row.role == 'user' and 4 * len(terms.intersection(index_text(row.content, stem=False).split())) >= 3 * len(terms)
         for row in evidence
     )
+
+
+def _paired_evidence(rows, turns, limit, history):
+    """Reserve a whole turn for a matching answer, then fill spare user slots."""
+    result = {}
+    order = [h.message_id for h in rows]
+    if history:
+        order.extend(turns)
+    for mid in dict.fromkeys(order):
+        if mid not in turns:
+            continue
+        question, answer = turns[mid]
+        if limit == 1:
+            return [answer]
+        if len(result.keys() | {question.message_id, answer.message_id}) <= limit:
+            result[question.message_id] = question
+            result[answer.message_id] = answer
+        if not history:
+            break
+    for row in rows:
+        if len(result) < limit and row.role == "user":
+            result.setdefault(row.message_id, row)
+    return list(result.values())
 
 
 def _filters(scope):
@@ -83,7 +106,7 @@ def _copy_hits(hits):
         if atom.metadata:
             fields['metadata'] = deepcopy(atom.metadata)
         scores = {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in info.items()}
-        result.append((type(atom)(**fields), scores))
+        result.append((type(atom)(**fields, _source_links=atom._source_links), scores))
     return result
 
 
@@ -130,6 +153,16 @@ class RetrievalEngine:
         hidden = self.hidden_source_ids([h.message_id for h in hits], scope)
         return [h for h in hits if h.message_id not in hidden]
 
+    def _reply_turns(self, ids, scope, *, latest=False):
+        """Only expose a reply if both sides are visible at the requested time."""
+        at = scope.get("valid_at")
+        cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
+        turns = self.store.l0_db.read_qa_turns(
+            ids, **{k: scope[k] for k in _FIELDS}, session_id=scope.get("session_id"),
+            cutoff_ms=cutoff, latest=latest)
+        hidden = self.hidden_source_ids([h.message_id for pair in turns.values() for h in pair], scope)
+        return {mid: pair for mid, pair in turns.items() if not any(h.message_id in hidden for h in pair)}
+
     def hidden_source_ids(self, message_ids, scope):
         if not message_ids:
             return set()
@@ -142,7 +175,11 @@ class RetrievalEngine:
                 WITH requested AS (SELECT value AS mid FROM json_each(?))
                 SELECT s.message_id FROM l1_sources s JOIN l1_records r ON r.id=s.atom_id
                 WHERE s.message_id IN requested AND {where}
-                AND (r.forgotten=1 OR julianday(r.valid_until)<=julianday(?))
+                AND (r.forgotten=1 OR (julianday(r.valid_until)<=julianday(?) AND NOT EXISTS (
+                    SELECT 1 FROM l1_sources carried JOIN l1_records n ON n.id=carried.atom_id
+                    WHERE carried.atom_id=r.superseded_by AND carried.message_id=s.message_id
+                      AND n.scope_id=r.scope_id AND carried.link_kind='merge'
+                )))
                 UNION ALL
                 SELECT r.message_id FROM l1_hidden_sources r
                 WHERE r.message_id IN requested AND {where}
@@ -174,7 +211,8 @@ class RetrievalEngine:
                       types=None, exact_scope=False, limit=None, multi_hop=False, as_of=None,
                       include_superseded=False, score_threshold=None, allow_assist=True,
                       l0_limit=3, allow_learning=True, _supplement=True):
-        quality = dict(top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0)
+        quality = dict(top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,
+                       strict_evaluated=False, span_evaluated=False)
         if self.store._closed or not query or not query.strip():
             return [], [], quality
         if session_id == '':
@@ -211,14 +249,23 @@ class RetrievalEngine:
             scope['session_atoms'] = self.store.session_atom_ids(session_id)
         evidence = []
 
-        verbatim = bool(RAW_CUE.search(query))
+        latest = bool(LAST_REPLY.fullmatch(query.strip()))
+        history = latest or bool(REPLY_CUE.search(query))
+        verbatim = history or bool(RAW_CUE.search(query))
         sampled = []
+        turns = {}
 
         def load_evidence():
-            rows = self.store.l0_db.search_l0_scoped(
+            rows = [] if latest else self.store.l0_db.search_l0_scoped(
                 query, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
                 session_id=session_id, limit=min(50, l0_limit if verbatim else 3 * l0_limit), as_of=at)
-            sampled.extend(self._current_evidence(rows, scope))
+            anchors = [h.message_id for h in rows if history or h.role == 'assistant']
+            if anchors or latest:
+                turns.update(self._reply_turns(anchors, scope, latest=latest))
+                if latest:
+                    rows = [answer for _, answer in turns.values()]
+            sampled.extend(h for h in self._current_evidence(rows, scope)
+                           if h.role == "user" or h.message_id in turns)
             # Extra rows are for evidence diversity only, never extra RRF votes.
             evidence.extend(sampled[:l0_limit])
 
@@ -230,6 +277,13 @@ class RetrievalEngine:
                 deferred = load_evidence
         hits = self._rank(query, scope, evidence, size, pool, channels, multi_hop, threshold, reference,
                           deferred=deferred, quality=quality, supplement=_supplement)
+        # Keep the diagnostics on the original query scale. A rewritten
+        # query's coverage is measured against a different set of terms.
+        if hits:
+            quality['top_score'] = hits[0][1]['final_score']
+            spans = [info['span_coverage'] for _, info in hits if 'span_coverage' in info]
+            quality['span_evaluated'] = bool(spans)
+            quality['span_coverage'] = max(spans, default=0.)
         if use_assist and not (verbatim and _answered_by_source(query, evidence)):
             try:
                 low = is_low_confidence(
@@ -259,14 +313,19 @@ class RetrievalEngine:
                     hits = (head + more + [h for h in hits[len(head):] if h[0].id not in seen])[:size]
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
-        if hits:
-            quality['top_score'] = hits[0][1]['final_score']
-            quality['span_coverage'] = max(info.get('span_coverage', 0.) for _, info in hits)
         if hits and sampled and not verbatim:
             covered = {mid for atom, _ in hits for mid in atom.source_message_ids}
             if covered:
                 sampled.sort(key=lambda row: row.message_id in covered)
                 evidence = sampled[:l0_limit]
+        if raw and history and not latest and not turns and hits:
+            # A topic can match an L1 paraphrase but neither verbatim message.
+            anchors = [mid for atom, _ in hits[:3] for mid in atom.source_message_ids[:3]]
+            if anchors:
+                turns.update(self._reply_turns(anchors, scope))
+        if turns:
+            # Paired context is presentation-only. It never adds lexical votes.
+            evidence = _paired_evidence(evidence, turns, l0_limit, history)
         if cacheable:
             with self.store._lock:
                 if self.store._closed or version != self.cache_version(bucket, include_l0=raw or session_filter):
@@ -281,7 +340,7 @@ class RetrievalEngine:
 
     def qa_bundle(self, query, *, team_id, user_id, agent_id, task_id, multi_hop=False,
                   limit=10, allow_assist=False, as_of=None):
-        """Return up to five user sources. Neighbors fill only unused slots."""
+        """Bound direct sources, matching replies and spare user neighbors to five rows."""
         if not all((team_id, user_id, agent_id)) or task_id is None:
             raise ValueError("QA requires a complete scope")
         tenant = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id)
@@ -303,11 +362,13 @@ class RetrievalEngine:
 
         def add(rows):
             for hit in rows:
-                if hit.role == 'user' and len(evidence) < 5:
-                    evidence.setdefault(hit.content, hit)
+                if hit.role in ('user', 'assistant') and len(evidence) < 5:
+                    evidence.setdefault((hit.role, hit.content), hit)
 
-        add(current)
+        if not (REPLY_CUE.search(query) or LAST_REPLY.fullmatch(query.strip())):
+            add(current[:3] if any(h.role == 'assistant' for h in raw) else current)
         add(raw)
+        add(current)
         if current and len(evidence) < 5:
             neighbors = db.read_adjacent_user_evidence(
                 [h.message_id for h in current[:3]], **tenant, cutoff_ms=cutoff)
@@ -346,7 +407,8 @@ class RetrievalEngine:
                              [build_fts_match(words, require_all=strict)],
                              'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
 
-            strict_hits = lexical(True) if 2 <= len(terms) <= 6 else []
+            quality["strict_evaluated"] = 2 <= len(terms) <= 6
+            strict_hits = lexical(True) if quality["strict_evaluated"] else []
             quality["strict_hit_count"] = len(strict_hits)
             fts = strict_hits
             if len(fts) < pool:

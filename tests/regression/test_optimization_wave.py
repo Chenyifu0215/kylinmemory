@@ -272,8 +272,11 @@ def test_resume_after_eighth_batch_timeout(tmp_path):
         pipeline = provider._pipeline
         key = provider._scheduler_key(system.session_id)
         with patch.object(provider._extractor, "_request", side_effect=respond):
-            system.ingest([dict(role="user", content=f"项目编号 {n}", timestamp=1000+n)
-                           for n in range(100)], backfill=True)
+            # This test drives both attempts explicitly. A first-turn warmup
+            # could otherwise resume batch eight before the checkpoint check.
+            with patch.object(pipeline, "_schedule_idle_flush"):
+                system.ingest([dict(role="user", content=f"项目编号 {n}", timestamp=1000+n)
+                               for n in range(100)], backfill=True)
             assert not pipeline.flush_conversation(key)["success"]
             assert pipeline._scheduler_state[key]["last_l1_cursor"] == 0
             assert system.status()["l1"] == 0

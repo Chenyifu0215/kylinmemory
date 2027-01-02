@@ -11,7 +11,8 @@ def test_conflict_search_across_sessions(tmp_path, enabled, action):
     def resolve(matches, **kwargs):
         atom, candidates = matches[0]
         seen.extend(item.id for item in candidates)
-        return [{"record_id": atom.id, "action": action, "target_ids": [item.id for item in candidates]}]
+        return [{"record_id": atom.id, "action": action, "target_ids": [item.id for item in candidates],
+                 "merged_content": atom.content}]
 
     pipeline = MemoryPipelineManager(tmp_path, config={"cross_session_conflict_detection": enabled}, deduper=resolve)
     try:
@@ -24,7 +25,7 @@ def test_conflict_search_across_sessions(tmp_path, enabled, action):
             )["written"][0]
 
         store("other", "Beijing", task="other")
-        old_id = store("old", "Shenzhen")
+        old_id = store("old", "Shenzhen" if action == "update" else "Chengdu")
         new = pipeline.atoms.get(store("new", "Chengdu"))
         assert seen == ([old_id] if enabled else [])
         assert "merged_session_ids" not in new.metadata
@@ -37,7 +38,7 @@ def test_conflict_search_across_sessions(tmp_path, enabled, action):
         pipeline.close()
 
 
-def test_reconfirmation_refreshes_only_latest_time(tmp_path, monkeypatch):
+def test_reconfirmation_refreshes_latest_time_and_adds_only_new_evidence(tmp_path, monkeypatch):
     from kylinmemory.atom import storage
 
     pipeline = MemoryPipelineManager(tmp_path)
@@ -71,7 +72,8 @@ def test_reconfirmation_refreshes_only_latest_time(tmp_path, monkeypatch):
             monkeypatch.setattr(storage, "utc_iso", lambda: now)
             assert not remember(f"next-{i}")
             current = store.get(key)
-            assert current.as_dict() == {**initial.as_dict(), "updatedAt": now}
+            assert current.as_dict() == {**initial.as_dict(), "updatedAt": now,
+                                         "source_message_ids": list(range(1, i + 2))}
             assert store._conn.execute(
                 "SELECT updated_time FROM l1_records WHERE id=?", (key,)
             ).fetchone()[0] == now

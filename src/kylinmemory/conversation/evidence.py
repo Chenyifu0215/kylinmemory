@@ -1,5 +1,6 @@
 """SQLite L0 evidence, capture checkpoints and scoped queries for L1."""
 
+import json
 import time
 from datetime import datetime
 from pathlib import Path
@@ -171,12 +172,34 @@ class MemoryDB(SessionDB):
             """, (team_id, user_id, agent_id, task_id, *ids))
             return {row[0] for row in rows}
 
-    def read_user_evidence(self, atom, *, limit: int = 50) -> list[dict]:
-        ids = sorted(set(atom.source_message_ids))[:limit]
+    def valid_source_group(self, atom, message_ids) -> bool:
+        """A new provenance group must be one scoped turn batch with a user source."""
+        ids = set(message_ids)
         if not ids:
+            return True
+        with self._lock:
+            if self._conn is None:
+                return False
+            row = self._conn.execute("""
+                SELECT count(*),count(DISTINCT session_ref),max(role='user')
+                FROM l0_conversations WHERE team_id=? AND task_id=? AND user_id=? AND agent_id=?
+                  AND message_id IN (SELECT value FROM json_each(?))
+            """, (atom.teamId, atom.taskId, atom.userId, atom.agentId, json.dumps(sorted(ids)))).fetchone()
+        return tuple(row) == (len(ids), 1, 1)
+
+    def read_user_evidence(self, atom, *, limit: int = 50) -> list[dict]:
+        ids = set(atom.source_message_ids)
+        if not ids or limit <= 0:
             return []
+        extra = {mid for mid, kind in getattr(atom, "_source_links", ()) if kind in ("merge", "confirm")}
+        # Retain primary proof first and favor recent confirmations over old
+        # ones when a frequently confirmed fact exceeds the reading budget.
+        direct = sorted(ids - extra)[:limit]
+        ids = direct + sorted(ids & extra, reverse=True)[:limit - len(direct)]
         placeholders = ",".join("?" for _ in ids)
         with self._lock:
+            if self._conn is None:
+                return []
             rows = self._conn.execute(
                 f"""SELECT message_id AS id, role, message_text AS content, timestamp,
                            session_id, team_id, task_id, user_id, agent_id
@@ -186,7 +209,9 @@ class MemoryDB(SessionDB):
                     ORDER BY timestamp,message_id""",
                 (atom.teamId, atom.taskId, atom.userId, atom.agentId, *ids),
             ).fetchall()
-        if len({row["session_id"] for row in rows}) > 1:
+        # A single extraction must belong to one session. A verified merge or
+        # later confirmation may contribute evidence from another session.
+        if len({row["session_id"] for row in rows if row["id"] not in extra}) > 1:
             return []
         return [dict(row) for row in rows]
 
@@ -215,6 +240,55 @@ class MemoryDB(SessionDB):
                         rows.append(L0Hit(row["id"], row["session_id"], "user",
                                           row["content"], row["timestamp"], 0.))
         return rows
+
+    def read_qa_turns(self, anchors, *, team_id, user_id, agent_id, task_id,
+                      session_id=None, cutoff_ms=None, latest=False):
+        """Pair direct L0 hits with the other side of their captured Q&A turn."""
+        # Resolve the boundary against the complete history, including uncaptured
+        # user turns. Only the final, memory-safe projection may supply text.
+        tenant = (team_id, user_id, agent_id, task_id)
+        if not all(tenant[:3]) or task_id is None:
+            return {}
+        with self._lock:
+            if self._conn is None:
+                return {}
+            if latest:
+                row = self._conn.execute("""
+                    SELECT message_id FROM l0_conversations
+                    WHERE team_id=? AND user_id=? AND agent_id=? AND task_id=? AND role='assistant'
+                      AND (? IS NULL OR session_id=?) AND (? IS NULL OR timestamp<=?)
+                    ORDER BY timestamp DESC,message_id DESC LIMIT 1
+                """, (*tenant, session_id, session_id, cutoff_ms, cutoff_ms)).fetchone()
+                anchors = [row[0]] if row else []
+            ids = list(dict.fromkeys(anchors))[:15]
+            if not ids:
+                return {}
+            marks = ",".join("?" for _ in ids)
+            rows = self._conn.execute(f"""
+                SELECT a.message_id,a.session_id,a.role,a.message_text,a.timestamp,
+                       b.message_id,b.role,b.message_text,b.timestamp
+                FROM l0_conversations a JOIN messages m ON m.id=a.message_id
+                JOIN l0_conversations b ON b.session_ref=a.session_ref AND b.message_id=CASE a.role
+                  WHEN 'assistant' THEN (
+                    SELECT u.id FROM messages u WHERE u.session_ref=m.session_ref AND u.role='user'
+                    AND (u.timestamp,u.id)<(m.timestamp,m.id)
+                    ORDER BY u.timestamp DESC,u.id DESC LIMIT 1)
+                  WHEN 'user' THEN (
+                    SELECT r.id FROM messages r WHERE r.session_ref=m.session_ref
+                    AND (r.timestamp,r.id)>(m.timestamp,m.id)
+                    AND (r.role='user' OR (r.role='assistant' AND r.recorded_at_ms IS NOT NULL))
+                    ORDER BY r.timestamp,r.id LIMIT 1)
+                END
+                WHERE a.message_id IN ({marks}) AND a.team_id=? AND a.user_id=?
+                  AND a.agent_id=? AND a.task_id=? AND (? IS NULL OR a.session_id=?)
+                  AND a.role<>b.role AND (? IS NULL OR max(a.timestamp,b.timestamp)<=?)
+            """, (*ids, *tenant, session_id, session_id, cutoff_ms, cutoff_ms)).fetchall()
+        turns = {}
+        for mid, sid, role, text, stamp, other_id, other_role, other_text, other_stamp in rows:
+            anchor = L0Hit(mid, sid, role, text, stamp, 0.)
+            other = L0Hit(other_id, sid, other_role, other_text, other_stamp, 0.)
+            turns[mid] = (anchor, other) if role == "user" else (other, anchor)
+        return turns
 
     def read_skill_confirmations(self, atom, refs: list[dict]) -> list[dict]:
         """Resolve explicit confirmation references only inside the Atom's scope."""

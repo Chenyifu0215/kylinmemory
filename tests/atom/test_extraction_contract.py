@@ -154,6 +154,15 @@ def test_same_statement_with_multiple_types_competes_once():
     assert _deduplicate_and_select_candidates(candidates, limit=3) == candidates[1:]
 
 
+def test_identical_chunk_results_preserve_both_proofs_and_entities():
+    base = dict(type="fact", content="Caroline started counseling", scene_name="Career", metadata={})
+    first = AtomCandidate(**base, priority=75, source_message_ids=[11], entities=["Caroline"], keywords=["therapy"])
+    second = AtomCandidate(**base, priority=80, source_message_ids=[12], entities=["counseling"], keywords=["Caroline"])
+    merged, = _deduplicate_and_select_candidates([first, second], limit=2)
+    assert merged.priority == 80 and merged.source_message_ids == [11, 12]
+    assert merged.entities == ["counseling", "Caroline"] and merged.keywords == ["therapy"]
+
+
 def test_invalid_candidate_cannot_displace_valid_fact():
     base = dict(content="项目使用 SQLite", scene_name="项目开发",
                 source_message_ids=[7])
