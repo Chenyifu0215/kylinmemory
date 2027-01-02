@@ -108,6 +108,19 @@ def search_terms(text):
     return (focused or words)[:24]
 
 
+def independent_terms(query, terms, common):
+    """Omit subwords contributed only by a common entity (e.g. Make in CMake)."""
+    rest = [t for t in terms if t not in common]
+    if not any(t in name for name in common for t in rest):
+        return rest
+    # Re-tokenize only on a possible collision. Keep a subword if it also
+    # occurs on its own or as part of another term in the question.
+    text = unicodedata.normalize("NFKC", query[:4096])
+    text = _WORD.sub(lambda m: ' ' if m[0].casefold().translate(_JOINED) in common else m[0], text)
+    remaining = set(_tokens(text, stem=False))
+    return [t for t in rest if t in remaining]
+
+
 def span_terms(terms):
     return {_stem_en(term) for term in terms}
 

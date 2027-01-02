@@ -12,7 +12,7 @@ from . import graph, single_hop
 from .assist import expand_query_with_llm, is_low_confidence, weak_query_evidence
 from .channels import L0Hit
 from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
-from .qa_evidence import prioritize_sources
+from .qa_evidence import prioritize_sources, quoted_detail
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
 from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
 
@@ -391,14 +391,24 @@ class RetrievalEngine:
         sources = {r['id']: L0Hit(r['id'], r['session_id'], 'user', r['content'], r['timestamp'], 0.)
                    for group in groups for r in group if cutoff is None or r['timestamp'] <= cutoff}
         visible = {h.message_id: h for h in self._current_evidence(sources.values(), scope)}
-        current = prioritize_sources(
-            query, atoms, [[visible[r['id']] for r in group if r['id'] in visible] for group in groups],
-            calendar_zone=self.store.calendar_zone)
+        grouped = [[visible[r['id']] for r in group if r['id'] in visible] for group in groups]
+        current = prioritize_sources(query, atoms, grouped, calendar_zone=self.store.calendar_zone)
         selected = _select_evidence(rows, turns, limit, history, sources=current)
-        if current and len(selected) < limit:
+        if not current or len(selected) >= limit:
+            return selected
+        seen = {h.content for h in selected if h.role == 'user'}
+        detail = quoted_detail(query, atoms, grouped, seen)
+        if detail:
+            selected.append(detail)
+            seen.add(detail.content)
+        if len(selected) < limit:
+            # In a transcript two successive user rows can be different speakers.
+            # Only give a question's immediate follow-up priority in spare slots.
+            questions = [row.message_id for group in grouped for row in group
+                         if '?' in row.content or '？' in row.content]
             neighbors = db.read_adjacent_user_evidence(
-                [h.message_id for h in current[:3]], **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
-            seen = {h.content for h in selected if h.role == 'user'}
+                [h.message_id for h in current[:3]], questions=questions,
+                **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
             for row in self._current_evidence(neighbors, scope):
                 if row.content not in seen:
                     selected.append(row)
@@ -423,7 +433,7 @@ class RetrievalEngine:
         except Exception:
             logger.debug("Skipping optional retrieval keyword update")
 
-    def _candidates(self, query, terms, scope, cue, pool, size, multi, now, quality):
+    def _candidates(self, query, terms, scope, cue, pool, size, multi, now, quality, supplement):
         store = self.store
         where, args = _filters(scope)
 
@@ -498,8 +508,19 @@ class RetrievalEngine:
                 quality['has_distinctive_entity'] = any(
                     degree <= _DISTINCTIVE_ENTITY_MAX
                     for mentions in matches.values() for degree, _ in mentions)
+                common, topical = 0, []
+                if hub and supplement and not multi and len(fts) == pool:
+                    common, topic = single_hop.topic_terms(query, terms, matches, pool)
+                    if topic:
+                        topical = strict_hits if len(strict_hits) == pool else lexical(False, topic)
+                        yield 'topic', 1., topical
                 if quality['matched_entity_count'] >= 2:
                     joint = single_hop.intersection(store._conn, matches, (where, args), terms, fts, pool)
+                    # If the query has an exact hit, a saturated pair of common
+                    # names alone must not crowd out the subject of the question.
+                    if common >= 2 and topical and strict_hits and len(joint) == pool:
+                        supported = set(topical).union(strict_hits)
+                        joint = [uid for uid in joint if uid in supported]
                     yield 'intersection', .85, joint
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
                 neighbors = single_hop.shared_entity_neighbors(
@@ -581,12 +602,15 @@ class RetrievalEngine:
                 info['channel_ranks'][name] = rank
                 if name == 'fts':
                     info['lexical_rank'] = rank
+                elif name == 'topic' and info['lexical_rank']:
+                    # One BM25 vote per atom. Agreement is a rerank signal.
+                    continue
                 info['final_score'] += weight / (60 + rank)
 
         with self.store._lock:
             if self.store._closed:
                 return []
-            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now, quality):
+            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now, quality, supplement):
                 vote(*channel)
             if evidence:
                 vote('source', .8, self._sources(evidence, scope, pool))
@@ -616,7 +640,7 @@ class RetrievalEngine:
                         loaded[atom.id] = atom
             candidates = {uid: loaded.get(uid) if uid in local_ids else external.get(uid)
                           for uid in selected}
-            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms)
+            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms, query)
 
         hits = finish()
         if deferred and len(hits) < size:
@@ -725,7 +749,7 @@ class RetrievalEngine:
                     hits.append(proposal)
                     return
 
-    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms):
+    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms, query):
         ranked = []
         coverage = span_scores(candidates, span_terms(terms))
         for uid, atom in candidates.items():
@@ -745,8 +769,15 @@ class RetrievalEngine:
                 info['pre_span_score'] = info['final_score']
                 info['span_coverage'] = coverage[uid]
                 info['final_score'] *= 1 + .25 * info['span_coverage']
+            # Both searches use the same index. Agreement earns a fixed
+            # fraction of a first-place RRF vote, outside assist confidence.
+            if info['lexical_rank'] and 'topic' in info['channel_ranks']:
+                info.setdefault('pre_span_score', info['final_score'])
+                info['final_score'] += .20 / 61
             ranked.append((atom, info))
         ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))
+        if not multi:
+            single_hop.spread_scenes(ranked, query, size, self.store.calendar_zone)
         threshold = float(self.store.retrieval.get('dedup_threshold', .9))
         hits = []
         for candidate in deduplicate_atoms(ranked, threshold):

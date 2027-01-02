@@ -1,11 +1,57 @@
-"""Bounded local graph probes for a single retrieval pass."""
+"""Bounded entity, topic and scene evidence for a single retrieval pass."""
 from collections import defaultdict
+from datetime import timezone
 from math import log2
 import json
+import re
 
 from kylinmemory.scene.timing import compatible_periods, event_period, event_times
 from .graph import _relevance
-from .tokenizer import build_fts_match, search_terms
+from .tokenizer import build_fts_match, independent_terms, search_terms
+
+
+_COLLECTION = re.compile(
+    r"\b(?:both|how many|where (?:has|have)|what are|(?:what|which) (?!does\b)[a-z]{3,}s)\b"
+    r"|哪些|哪几|分别|各自|列出|多少种|都(?:有|去过|做过|用过|参加过)", re.I)
+
+
+def topic_terms(query, terms, matches, pool):
+    """Keep the subject of a question even when its reply omits the speaker."""
+    if len(matches) != 1:
+        return 0, []
+    mentions = next(iter(matches.values()))
+    common = {name for degree, name in mentions if degree >= max(32, pool) and name in terms}
+    if not common:
+        return 0, []
+    return len(common), independent_terms(query, terms, common)
+
+
+def spread_scenes(ranked, query, size, calendar_zone=timezone.utc):
+    """Let comparable evidence from distinct events compete for collection questions."""
+    if size < 3 or len(ranked) < 3 or not _COLLECTION.search(query):
+        return
+    seen = {}
+    distinct = 0
+    repeats = []
+    for pos, (atom, info) in enumerate(ranked):
+        if not atom.scene_name or 'topic' not in info['channel_ranks']:
+            continue
+        scene = atom.teamId, atom.userId, atom.agentId, atom.taskId, atom.scene_name
+        period = event_period(atom.event_start, atom.event_end, calendar_zone)
+        # Different recorded dates can describe different outings under
+        # one scene name. Without dates fall back to the scene itself.
+        if scene not in seen or (period and seen[scene] and period not in seen[scene]):
+            distinct += 1
+        elif pos >= 2:
+            repeats.append(info)
+        dates = seen.setdefault(scene, set())
+        if period:
+            dates.add(period)
+    if not repeats or distinct < 2:
+        return
+    for info in repeats:
+        info['final_score'] *= .90
+    ranked.sort(key=lambda pair: (-pair[1]['final_score'], pair[0].id))
 
 
 def explicit_neighbors(conn, seeds, at, filters, limit):

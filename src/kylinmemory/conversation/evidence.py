@@ -248,30 +248,40 @@ class MemoryDB(SessionDB):
         return results
 
     def read_adjacent_user_evidence(self, anchors, *, team_id, user_id, agent_id, task_id,
-                                    cutoff_ms=None):
-        """One captured user message on each side, ordered by session time then ID."""
-        rows = []
+                                    cutoff_ms=None, questions=()):
+        """Prefer immediate follow-ups, then the captured user rows beside each anchor."""
+        requests = [(mid, "reply") for mid in list(dict.fromkeys(questions))[:10]]
+        requests.extend((mid, side) for mid in dict.fromkeys(anchors) for side in ("before", "after"))
         with self._lock:
-            if self._conn is None:
+            if self._conn is None or not requests:
                 return []
-            for mid in dict.fromkeys(anchors):
-                for op, order in (("<", "DESC"), (">", "ASC")):
-                    # Anchor scope is checked here too. session_ref already fixes
-                    # the tenant, task and session for both indexed range scans.
-                    row = self._conn.execute(f"""
-                        SELECT n.id, a.session_id, n.role, coalesce(n.memory_content,n.content) AS content,
-                               CAST(round(n.timestamp*1000) AS INTEGER) AS timestamp
-                        FROM l0_conversations a JOIN messages m ON m.id=a.message_id
-                        JOIN messages n ON n.session_ref=a.session_ref
-                        WHERE a.message_id=? AND a.role='user' AND a.team_id=? AND a.user_id=?
-                          AND a.agent_id=? AND a.task_id=? AND n.role='user' AND n.recorded_at_ms IS NOT NULL
-                          AND (n.timestamp,n.id) {op} (m.timestamp,m.id)
-                        ORDER BY n.timestamp {order}, n.id {order} LIMIT 1
-                    """, (mid, team_id, user_id, agent_id, task_id)).fetchone()
-                    if row and (cutoff_ms is None or row["timestamp"] <= cutoff_ms):
-                        rows.append(L0Hit(row["id"], row["session_id"], "user",
-                                          row["content"], row["timestamp"], 0.))
-        return rows
+            # Resolve replies against the complete history. An intervening
+            # assistant or uncaptured row must not turn the next user into a reply.
+            rows = self._conn.execute("""
+                SELECT n.message_id,n.session_id,n.message_text,n.timestamp
+                FROM json_each(?) q
+                CROSS JOIN l0_conversations a ON a.message_id=json_extract(q.value,'$[0]')
+                CROSS JOIN messages m ON m.id=a.message_id
+                CROSS JOIN l0_conversations n ON n.message_id=CASE json_extract(q.value,'$[1]')
+                  WHEN 'reply' THEN (
+                    SELECT id FROM messages WHERE session_ref=m.session_ref
+                      AND (timestamp,id)>(m.timestamp,m.id)
+                    ORDER BY timestamp,id LIMIT 1)
+                  WHEN 'before' THEN (
+                    SELECT id FROM messages WHERE session_ref=m.session_ref
+                      AND role='user' AND recorded_at_ms IS NOT NULL AND (timestamp,id)<(m.timestamp,m.id)
+                    ORDER BY timestamp DESC,id DESC LIMIT 1)
+                  ELSE (
+                    SELECT id FROM messages WHERE session_ref=m.session_ref
+                      AND role='user' AND recorded_at_ms IS NOT NULL AND (timestamp,id)>(m.timestamp,m.id)
+                    ORDER BY timestamp,id LIMIT 1)
+                END
+                WHERE a.team_id=? AND a.user_id=? AND a.agent_id=? AND a.task_id=?
+                  AND a.role='user' AND n.role='user' AND n.session_ref=a.session_ref
+                ORDER BY q.key
+            """, (json.dumps(requests), team_id, user_id, agent_id, task_id)).fetchall()
+        return [L0Hit(mid, sid, "user", text, stamp, 0.) for mid, sid, text, stamp in rows
+                if cutoff_ms is None or stamp <= cutoff_ms]
 
     def read_qa_turns(self, anchors, *, team_id, user_id, agent_id, task_id,
                       session_id=None, cutoff_ms=None, latest=False):
