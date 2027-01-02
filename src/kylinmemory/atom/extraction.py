@@ -18,7 +18,6 @@ from kylinmemory.common.files import atomic_write_text
 from kylinmemory.common.timestamps import calendar_zone, message_utc, normalize_event_span
 from kylinmemory.atom.event_dates import fill_event_dates
 from kylinmemory.atom.models import ATOM_TYPES, PRIORITY_MIN, distinct_keywords, keyword_key, validate_classification
-from kylinmemory.atom.preprocessing import adjacent_sources
 from kylinmemory.pipeline.retry import request_with_retry
 from kylinmemory.retrieval.graph import RELATIONS
 from kylinmemory.retrieval.tokenizer import search_terms, span_terms
@@ -132,7 +131,7 @@ _L1_MEMORY_PROPERTIES = {
         "type": "array",
         "items": {"type": "integer"},
         "minItems": 1,
-        "description": "All supporting new IDs, at least one user message ID. If a later reply names the object or gives a number, cite that ID too. Assistant IDs for context only.",
+        "description": "All new message IDs directly supporting this memory, including every contributing reply. Cite at least one user message ID. Assistant IDs are context only.",
     },
     "metadata": {"type": "object"},
     "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
@@ -907,7 +906,6 @@ class OpenAICompatibleAtomExtractor:
             logger.info("L1 semantic extraction skipped: no_user_messages")
             return ExtractionBatch()
         previous = previous_scene_name or self._previous_scene(session_id)
-        adjacent = adjacent_sources(messages) if len(prepared) >= 3 else set()
         candidates = []
         batches = 0
         progress = None
@@ -933,12 +931,9 @@ class OpenAICompatibleAtomExtractor:
             if progress and more and not cached:
                 progress.save(batches, accepted)
             if accepted:
-                from kylinmemory.atom.source_terms import link_answer_sources, preserve_source_terms
+                from kylinmemory.atom.source_terms import preserve_source_terms
 
-                # The reply grounds the fact and its event date. Do not
-                # import additional keyword candidates from the follow-up.
                 preserve_source_terms(accepted, batch)
-                link_answer_sources(accepted, batch, adjacent)
                 _ground_links(accepted, batch)
                 fill_event_dates(accepted, batch)
                 previous = accepted[-1].scene_name

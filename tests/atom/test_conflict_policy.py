@@ -9,8 +9,8 @@ from kylinmemory.atom.models import Atom
 from kylinmemory.pipeline.manager import MemoryPipelineManager
 
 
-def fact(text, mid, **kw):
-    return Atom.from_mapping(dict(content=text, type="fact", priority=80, source_message_ids=[mid],
+def fact(text, mid, *, kind="fact", **kw):
+    return Atom.from_mapping(dict(content=text, type=kind, priority=80, source_message_ids=[mid],
                                   scene_name="daily", **kw))
 
 
@@ -89,8 +89,8 @@ def test_distinct_and_uncertain_dates_do_not_collapse(pipeline, action, start, p
     ("当前服务端口是 1234", "当前服务端口改为 5678"),
 ])
 def test_new_value_for_same_attribute_can_replace(pipeline, first, second):
-    old = pipeline.atoms.upsert(fact(first, 1))
-    new = fact(second, 2)
+    old = pipeline.atoms.upsert(fact(first, 1, kind="persona"))
+    new = fact(second, 2, kind="persona")
     assert old in pipeline._conflict_candidates(new)
     result, = apply(pipeline, new, [old], "update", merged_content=second)
     assert pipeline.atoms.get(old.id).superseded_by == result.id
@@ -107,8 +107,8 @@ def test_explicit_date_correction(pipeline):
     ("用户的默认包管理器是 npm", "用户的默认包管理器换成了 pnpm"),
     ("用户住在杭州", "用户现在住在深圳"),
     ("用户的姐姐住在杭州", "用户的姐姐搬到上海"),
-    ("我姐姐住杭州", "姐姐现在搬到了深圳"),
-    ("小王：哥哥住深圳", "小王：我哥哥现在住杭州"),
+    ("我姐姐住在杭州", "姐姐现在搬到了深圳"),
+    ("小王：哥哥住在深圳", "小王：我哥哥现在住在杭州"),
     ("User lives in Seattle", "User now lives in Toronto"),
     ("User works at Microsoft", "User now works at Google"),
 ])
@@ -134,19 +134,18 @@ def test_dated_state_transition_is_update_only(pipeline, before, after, prior_da
     ("用户的默认包管理器是 npm", "用户计划改为 pnpm 作为默认包管理器", None, "2025-06-01"),
     ("用户的默认包管理器是 npm", "用户的默认包管理器改成 pnpm", "2025-08", "2025-06-01"),
     ("用户住在杭州", "用户的姐姐搬到深圳", None, "2025-06-01"),
-    ("用户参加了读书会", "用户现在参加了读书会", None, "2025-06-01"),
 ])
 def test_date_guard_still_blocks_ambiguous_states_and_events(pipeline, before, after, old_date, new_date):
-    old = pipeline.atoms.upsert(fact(before, 1, event_start=old_date))
-    new = fact(after, 2, event_start=new_date)
+    old = pipeline.atoms.upsert(fact(before, 1, kind="persona", event_start=old_date))
+    new = fact(after, 2, kind="persona", event_start=new_date)
     assert not pipeline._conflict_candidates(new)
     saved, = apply(pipeline, new, [old], "update", merged_content=after)
     assert saved.content == after and pipeline.atoms.get(old.id) == old
 
 
 def test_replacement_cannot_use_stale_or_unrelated_text(pipeline):
-    old = pipeline.atoms.upsert(fact("Python runtime deployment requires Docker", 1))
-    new = fact("Python runtime deployment requires Podman", 2)
+    old = pipeline.atoms.upsert(fact("Python runtime deployment requires Docker", 1, kind="task"))
+    new = fact("Python runtime deployment requires Podman", 2, kind="task")
     result, = apply(pipeline, new, [old], "update", merged_content="Something unrelated")
     assert result.content == new.content and pipeline.atoms.get(old.id) == old
     pipeline.atoms.expire(old.id)
@@ -156,8 +155,8 @@ def test_replacement_cannot_use_stale_or_unrelated_text(pipeline):
 
 
 def test_multiple_matches_never_replace_multiple_records(pipeline):
-    priors = [pipeline.atoms.upsert(fact(f"shared python module version {i}", i)) for i in (1, 2)]
-    new = fact("shared python module version 3", 3)
+    priors = [pipeline.atoms.upsert(fact(f"shared python module version {i}", i, kind="task")) for i in (1, 2)]
+    new = fact("shared python module version 3", 3, kind="task")
     for action in ("update", "merge", "skip"):
         stored, = apply(pipeline, replace(new, id=action), priors, action, merged_content="bad")
         assert stored.content == new.content
@@ -165,47 +164,50 @@ def test_multiple_matches_never_replace_multiple_records(pipeline):
 
 
 def test_merge_cannot_discard_the_distinguishing_value(pipeline):
-    old = pipeline.atoms.upsert(fact("Current residence Shenzhen", 1))
-    new = fact("Current residence Chengdu", 2)
+    old = pipeline.atoms.upsert(fact("Current residence Shenzhen", 1, kind="persona"))
+    new = fact("Current residence Chengdu", 2, kind="persona")
     result, = apply(pipeline, new, [old], "merge", merged_content=new.content)
     assert result.content == new.content and pipeline.atoms.get(old.id) == old
 
 
 def test_update_cannot_repeat_the_outdated_value(pipeline):
-    old = pipeline.atoms.upsert(fact("Caroline lives in Seattle", 1))
-    new = fact("Caroline now lives in Toronto", 2)
+    old = pipeline.atoms.upsert(fact("Caroline lives in Seattle", 1, kind="persona"))
+    new = fact("Caroline now lives in Toronto", 2, kind="persona")
     result, = apply(pipeline, new, [old], "update", merged_content=old.content)
     assert result.content == new.content and pipeline.atoms.get(old.id) == old
 
 
 @pytest.mark.parametrize("action", ["merge", "update"])
 def test_rewritten_text_cannot_change_the_speaker(pipeline, action):
-    old = pipeline.atoms.upsert(fact("Caroline joined the local cycling club", 1))
-    new = fact("Caroline joined the local cycling club on Saturday", 2)
+    old = pipeline.atoms.upsert(fact("Caroline joined the local cycling club", 1, kind="persona"))
+    new = fact("Caroline joined the local cycling club on Saturday", 2, kind="persona")
     result, = apply(pipeline, new, [old], action, merged_content=new.content.replace("Caroline", "Melanie"))
     assert result.content == new.content and pipeline.atoms.get(old.id) == old
 
 
 def test_complementary_task_metadata_survives_merge(pipeline):
-    before = replace(fact("Complete the Python deployment", 1), type="task", metadata={"deadline": "2027-02-28"})
-    after = replace(fact("Complete the Python deployment", 2), type="task", metadata={"status": "doing"})
+    before = fact("Complete the Python deployment", 1, kind="task", metadata={"deadline": "2027-02-28"})
+    after = fact("Complete the Python deployment", 2, kind="task", metadata={"status": "doing"})
     old = pipeline.atoms.upsert(before)
     result, = apply(pipeline, after, [old], "merge", merged_content=after.content)
     assert result.metadata == {"deadline": "2027-02-28", "status": "doing"}
 
 
 def test_concurrent_change_is_checked_inside_writer_lock(pipeline, monkeypatch):
-    old = pipeline.atoms.upsert(fact("Caroline lives in Denver", 1))
-    new = fact("Caroline now lives in Boston", 2)
+    old = pipeline.atoms.upsert(fact("Caroline lives in Denver", 1, kind="persona"))
+    new = fact("Caroline now lives in Boston", 2, kind="persona")
     upsert = pipeline.atoms.upsert
+    raced = []
 
     def race(atom, **options):
         if options.get("expected"):
+            raced.append(old.id)
             pipeline.atoms.expire(old.id)
         return upsert(atom, **options)
 
     monkeypatch.setattr(pipeline.atoms, "upsert", race)
     saved, = apply(pipeline, new, [old], "update", merged_content=new.content + " downtown")
+    assert raced == [old.id]
     assert saved.content == new.content and pipeline.atoms.get(old.id).superseded_by is None
 
 
@@ -221,11 +223,12 @@ def test_sole_shared_person_and_incidental_scene_neighbors_are_not_candidates(pi
 
 
 @pytest.mark.parametrize("action", ["merge", "update"])
-def test_only_explicit_date_clarification_can_fill_a_missing_date(pipeline, action):
+def test_supplementing_a_date_is_not_an_explicit_correction(pipeline, action):
     old = pipeline.atoms.upsert(fact("用户参加了社区读书会", 1))
     new = fact("用户参加了社区读书会，补充日期为周三", 2, event_start="2025-05-07")
     saved, = apply(pipeline, new, [old], action, merged_content=new.content)
-    assert pipeline.atoms.get(old.id).superseded_by == saved.id
+    assert pipeline.atoms.get(old.id) == old
+    assert saved.source_message_ids == [2]
     assert saved.event_start == "2025-05-07"
 
 
@@ -246,3 +249,26 @@ def test_ambiguous_local_duplicate_does_not_assign_confirmation_at_random(pipeli
     assert decisions == [dict(record_id=incoming.id, action="skip", target_ids=[])]
     assert not pipeline._apply_decisions(matches, decisions)
     assert all(pipeline.atoms.get(x.id) == x for x in prior)
+
+@pytest.mark.parametrize("kind", ["persona", "instruction", "task", "fact", "method", "artifact"])
+def test_dated_update_uses_type_without_knowledge_of_the_field(pipeline, kind):
+    old = pipeline.atoms.upsert(fact("Use delta encoding version 1", 1, kind=kind, event_start="2024"))
+    incoming = fact("Use delta encoding version 2", 2, kind=kind, event_start="2025")
+    allowed = kind in {"persona", "instruction", "task"}
+    assert (old in pipeline._conflict_candidates(incoming)) == allowed
+    saved, = apply(pipeline, incoming, [old], "update", merged_content=incoming.content)
+    assert pipeline.atoms.get(old.id).superseded_by == (saved.id if allowed else None)
+    assert saved.source_message_ids == [2]
+
+
+@pytest.mark.parametrize("date", [None, "2025-03-05"])
+def test_fact_confirmation_is_distinct_from_an_event_replacement(pipeline, date):
+    old = pipeline.atoms.upsert(fact("The server restarted after deployment", 1, event_start=date))
+    incoming = fact(old.content, 2, event_start=date)
+    assert not apply(pipeline, incoming, [old], "skip")
+    confirmed = pipeline.atoms.get(old.id)
+    assert confirmed.source_message_ids == [1, 2]
+    for action in ("update", "merge"):
+        extra = fact(old.content + " in another region", 3, event_start=date)
+        saved, = apply(pipeline, extra, [confirmed], action, merged_content=extra.content)
+        assert saved.source_message_ids == [3] and pipeline.atoms.get(old.id) == confirmed

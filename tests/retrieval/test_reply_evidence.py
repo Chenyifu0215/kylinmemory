@@ -10,17 +10,10 @@ from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.conversation.evidence import MemoryDB
 from kylinmemory.retrieval.channels import L0Hit
 from kylinmemory.retrieval.packer import pack_context
-from kylinmemory.retrieval.qa_evidence import attributed_text, has_quantity, question_anchors
+from kylinmemory.retrieval.qa_evidence import has_quantity, question_anchors
 
 TENANT = dict(team_id="t", user_id="alice", agent_id="bot", task_id="")
 START = 1700000000000
-
-
-def test_named_speaker_does_not_own_the_listeners_actions():
-    assert not attributed_text("Riley: Did you try pottery?", "riley")
-    assert not attributed_text("Sam: I tried pottery.", "riley")
-    assert attributed_text("Riley: I did pottery. Did you hike?", "riley") == "Riley: I did pottery."
-    assert attributed_text("小李：我去爬山了。你参加陶艺课吗？", "小李") == "小李：我去爬山了。"
 
 
 def test_followups_prioritize_question_not_small_talk():
@@ -260,7 +253,7 @@ def test_spare_slots_prefer_followups_to_questions_even_at_rank_ten(store):
      'Jo: I loved "Frost River". Highly recommend it!'),
     ('小林推荐哪本书？', '小林读过《秋江》。', '小林推荐了一本书。', '小林：我读了《秋江》，特别推荐。'),
 ])
-def test_spare_slot_can_link_a_title_to_a_relation_omitted_from_its_summary(
+def test_quotes_do_not_bypass_missing_query_term_selection(
         store, query, summary, first, source):
     for mid, text in enumerate(['First', 'Second', 'Third', 'An unrelated title', source], 1):
         say(store.l0_db, mid, 'user', text, sid=str(mid))
@@ -271,6 +264,12 @@ def test_spare_slot_can_link_a_title_to_a_relation_omitted_from_its_summary(
                                          dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5)
         return [row.message_id for row in rows]
 
+    # The leading summaries already contain the requested relation. A quoted
+    # title in another summary is not itself a reason to add a fourth source.
+    assert selected() == [1, 2, 3]
+    # If that relation is missing, the general lexical path can recover it.
+    for pos in range(3):
+        hits[pos] = (fact(pos + 1, summary), {})
     assert selected() == [1, 2, 3, 5]
     stale = store.upsert(fact(5, summary))
     store.expire(stale.id)

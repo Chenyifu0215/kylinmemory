@@ -198,9 +198,9 @@ def test_confirmed_endpoint_and_merge_keep_direction(tmp_path):
 ])
 def test_reference_to_duplicate_follows_only_a_same_batch_merge(tmp_path, action, content):
     with closing(MemoryPipelineManager(tmp_path)) as p:
-        old = p.atoms.upsert(Atom.from_mapping(fact("Caroline lives in Seattle")))
+        old = p.atoms.upsert(replace(Atom.from_mapping(fact("Caroline lives in Seattle")), type="persona"))
         duplicate = replace(old, id="duplicate")
-        change = Atom.from_mapping(fact(content, 2))
+        change = replace(Atom.from_mapping(fact(content, 2)), type="persona")
         first = Atom.from_mapping(fact("Earlier context", 3))
         second = Atom.from_mapping(fact("Later context", 4))
         p._apply_decisions([(duplicate, [old]), (change, [old]), (first, []), (second, [])], [

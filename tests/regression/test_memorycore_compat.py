@@ -109,7 +109,7 @@ def test_l1_store_and_skip_actions(pipeline, action, expected_delta):
 def test_l1_update_keeps_new_identity_and_evidence_without_version(pipeline):
     first = _persist(
         pipeline,
-        _candidate("Python runtime deployment baseline", 1),
+        _candidate("Python runtime deployment baseline", 1, atom_type="task"),
         _message(1, "Python runtime deployment baseline"),
     )
     old = pipeline.atoms.get(first["written"][0])
@@ -126,7 +126,7 @@ def test_l1_update_keeps_new_identity_and_evidence_without_version(pipeline):
 
     result = _persist(
         pipeline,
-        _candidate("Python runtime deployment container update", 2),
+        _candidate("Python runtime deployment container update", 2, atom_type="task"),
         _message(2, "Python runtime deployment container update"),
     )
     current = pipeline.atoms.get(result["written"][0])

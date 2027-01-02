@@ -15,30 +15,6 @@ def split_speaker(text: str) -> tuple[str, str]:
     return (label[1], text[label.end():]) if label else ('', text)
 
 
-def adjacent_sources(messages) -> set[tuple[int, int]]:
-    """Original transcript order, before filtering away tools or empty rows."""
-    pairs = set()
-    seen = set()
-    previous = None
-    for row in messages:
-        if not isinstance(row, dict):
-            previous = None
-            continue
-        try:
-            mid = int(row.get('id', row.get('message_id')))
-        except (TypeError, ValueError):
-            previous = None
-            continue
-        if mid in seen:
-            return set()  # No unambiguous position for this batch's references.
-        seen.add(mid)
-        scope = tuple(row.get(k) for k in ('team_id', 'user_id', 'agent_id', 'task_id', 'session_id'))
-        if previous and previous[1] == scope:
-            pairs.add((previous[0], mid))
-        previous = mid, scope
-    return pairs
-
-
 def sanitize_l0_text(value: Any) -> str:
     if isinstance(value, list):
         value = "\n".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in value)
