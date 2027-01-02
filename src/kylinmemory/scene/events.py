@@ -93,6 +93,8 @@ class EventArchive:
                 db.execute('INSERT INTO l2_event_atoms VALUES (?,?)', (eid, atom.id))
                 candidates.add(eid, new)
                 changed[f'E{eid}'] = None
+            if changed:
+                store._changed(owner)
         return dict(success=True, skipped=False, changed=list(changed))
 
     def directory(self, owner, query=None, limit=None, linked_ids=()):

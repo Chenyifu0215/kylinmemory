@@ -695,6 +695,9 @@ class AtomStore:
     def search_bundle(self, query, **options):
         return self.engine.search_bundle(query, **options)
 
+    def search_with_quality(self, query, **options):
+        return self.engine.search_with_quality(query, **options)
+
     def scope_vocabulary_hints(self, **scope):
         return self.engine.hints(scope)
 

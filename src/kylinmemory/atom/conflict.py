@@ -182,7 +182,7 @@ class ConflictResolutionMixin:
         )
         hits, _ = self.atoms.engine.search_local(
             atom.content, limit=self.conflict_recall_top_k, **scope,
-            exact_scope=True, l0_limit=0,
+            exact_scope=True, l0_limit=0, _supplement=False,
         )
         candidates = [item for item, _ in hits]
         scene = atom.scene_name.strip()

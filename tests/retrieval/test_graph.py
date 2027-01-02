@@ -24,10 +24,12 @@ def test_cross_session_bridge_is_scoped_and_current(tmp_path, l0_db, link_source
         assert set(row[0] for row in store._conn.execute('SELECT relation FROM l1_edges')) == {'CAUSES', 'PART_OF'}
         assert not store._conn.execute('SELECT 1 FROM l1_edges WHERE dst_id=?', (other.id,)).fetchone()
         query = 'mercury neptune'
-        assert {x.id for x in store.search(query)} == {a.id, c.id}
+        assert {x.id for x in store.search(query, limit=3)} == {a.id, b.id, c.id}
+        assert {x.id for x in store.search(query, session_id='first')} == {a.id}
         assert b.id in {x.id for x in store.search(query, multi_hop=True)}
         assert {x.id for x in store.search(query, multi_hop=True, session_id='first')} == {a.id}
         store.expire(b.id)
+        assert b.id not in {x.id for x in store.search(query)}
         assert b.id not in {x.id for x in store.search(query, multi_hop=True)}
     finally:
         store.close()
@@ -43,14 +45,14 @@ def test_context_does_not_reuse_default_prefetch_for_multi_hop(tmp_path):
 
         def atom(content):
             return Atom.from_mapping(dict(scope, content=content,
-                                          type='fact', priority=70))
+                                          type='fact', priority=70, entities=['flight']))
 
         a = atom('mercury launch')
         b = atom('relay station')
         c = atom('neptune landing')
         store.upsert(a)
-        store.upsert(b, relations=[(a.id, 'CAUSES')])
-        store.upsert(c, relations=[(b.id, 'PART_OF')])
+        store.upsert(b)
+        store.upsert(c)
         query = 'mercury neptune'
         memory.provider.queue_prefetch(query, session_id=memory.session_id)
         assert 'relay station' not in memory.context(query)['request_context']

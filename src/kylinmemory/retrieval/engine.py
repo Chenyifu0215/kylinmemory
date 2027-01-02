@@ -8,7 +8,7 @@ import re
 from threading import Lock
 
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
-from . import graph
+from . import graph, single_hop
 from .assist import expand_query_with_llm, is_low_confidence
 from .channels import L0Hit
 from .packer import RAW_CUE, deduplicate_atoms
@@ -160,18 +160,23 @@ class RetrievalEngine:
                         entity_hints=popular('e.entity', 'JOIN l1_entities e ON e.atom_id=r.id'))
 
     def search_bundle(self, query, **options):
+        return self.search_with_quality(query, **options)[:2]
+
+    def search_with_quality(self, query, **options):
+        """Return (facts, evidence, diagnostics), including on a complete miss."""
         return self._search_bundle(query, self.channels, **options)
 
     def search_local(self, query, **options):
         """Conflict checks and timeout recovery must never contact external services."""
-        return self._search_bundle(query, (), allow_assist=False, **options)
+        return self._search_bundle(query, (), allow_assist=False, **options)[:2]
 
     def _search_bundle(self, query, channels, /, *, team_id='', user_id='', agent_id='', task_id='', session_id=None,
                       types=None, exact_scope=False, limit=None, multi_hop=False, as_of=None,
                       include_superseded=False, score_threshold=None, allow_assist=True,
-                      l0_limit=3, allow_learning=True):
+                      l0_limit=3, allow_learning=True, _supplement=True):
+        quality = dict(top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0)
         if self.store._closed or not query or not query.strip():
-            return [], []
+            return [], [], quality
         if session_id == '':
             session_id = None
         cfg = self.store.retrieval
@@ -191,7 +196,7 @@ class RetrievalEngine:
         # L0 is never searched across tenants or tasks, even in a wildcard L1 query.
         raw = l0_limit > 0 and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
         key = (query, team_id, user_id, agent_id, task_id, session_id, scope['types'], exact_scope,
-               size, multi_hop, at, include_superseded, threshold, raw, l0_limit,
+               size, multi_hop, at, include_superseded, threshold, raw, l0_limit, _supplement,
                reference.date(), repr(cfg))
         cacheable = not (channels or use_assist) and len(query) <= 4096
         session_filter = session_id is not None
@@ -201,7 +206,7 @@ class RetrievalEngine:
             version = self.cache_version(bucket, include_l0=raw or session_filter)
             cached = self._cached(key, version, utc_iso(now))
             if cached is not None:
-                return _copy_hits(cached[0]), list(cached[1])
+                return _copy_hits(cached[0]), list(cached[1]), cached[2].copy()
         if session_filter:
             scope['session_atoms'] = self.store.session_atom_ids(session_id)
         evidence = []
@@ -224,7 +229,7 @@ class RetrievalEngine:
             else:
                 deferred = load_evidence
         hits = self._rank(query, scope, evidence, size, pool, channels, multi_hop, threshold, reference,
-                          deferred=deferred)
+                          deferred=deferred, quality=quality, supplement=_supplement)
         if use_assist and not (verbatim and _answered_by_source(query, evidence)):
             try:
                 low = is_low_confidence(
@@ -254,6 +259,9 @@ class RetrievalEngine:
                     hits = (head + more + [h for h in hits[len(head):] if h[0].id not in seen])[:size]
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
+        if hits:
+            quality['top_score'] = hits[0][1]['final_score']
+            quality['span_coverage'] = max(info.get('span_coverage', 0.) for _, info in hits)
         if hits and sampled and not verbatim:
             covered = {mid for atom, _ in hits for mid in atom.source_message_ids}
             if covered:
@@ -262,14 +270,14 @@ class RetrievalEngine:
         if cacheable:
             with self.store._lock:
                 if self.store._closed or version != self.cache_version(bucket, include_l0=raw or session_filter):
-                    return hits, evidence
+                    return hits, evidence, quality
                 expires = self._next_boundary(utc_iso(now))
                 with self._guard:
-                    self._cache[key] = version, expires, _copy_hits(hits), tuple(evidence)
+                    self._cache[key] = version, expires, _copy_hits(hits), tuple(evidence), quality.copy()
                     self._cache.move_to_end(key)
                     if len(self._cache) > 128:
                         self._cache.popitem(last=False)
-        return hits, evidence
+        return hits, evidence, quality
 
     def qa_bundle(self, query, *, team_id, user_id, agent_id, task_id, multi_hop=False,
                   limit=10, allow_assist=False, as_of=None):
@@ -322,7 +330,7 @@ class RetrievalEngine:
         except Exception:
             logger.debug("Skipping optional retrieval keyword update")
 
-    def _candidates(self, query, terms, scope, cue, pool, size, multi, now):
+    def _candidates(self, query, terms, scope, cue, pool, size, multi, now, quality):
         store = self.store
         where, args = _filters(scope)
 
@@ -339,6 +347,7 @@ class RetrievalEngine:
                              'bm25(l1_fts,4.0,3.2,1.5,1.0),r.priority DESC,r.updated_time DESC,r.id')
 
             strict_hits = lexical(True) if 2 <= len(terms) <= 6 else []
+            quality["strict_hit_count"] = len(strict_hits)
             fts = strict_hits
             if len(fts) < pool:
                 fts = list(dict.fromkeys(fts + lexical(False)))[:pool]
@@ -390,15 +399,14 @@ class RetrievalEngine:
                     entities.sort(key=lambda uid: positions.get(uid, pool))
                 weight = 1.15 if direct else (.02 if hub else .85)
                 yield 'entity', weight, entities
+                matches = single_hop.entity_matches(store._conn, names, (where, args), scope)
+                quality['matched_entity_count'] = max(map(len, matches.values()), default=0)
+                if quality['matched_entity_count'] >= 2:
+                    joint = single_hop.intersection(store._conn, matches, (where, args), terms, fts, pool)
+                    yield 'intersection', .85, joint
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
-                support = {}
-                for _, rows in graph.neighbors(store._conn, seeds, scope['valid_at'] or utc_iso(),
-                                               filters=(where, args), terms=terms, cue=cue, now=now):
-                    for row, weight in rows:
-                        uid = row['id']
-                        if uid not in seeds:
-                            support[uid] = support.get(uid, 0) + weight
-                neighbors = sorted(support, key=lambda uid: (-support[uid], uid))[:pool]
+                neighbors = single_hop.shared_entity_neighbors(
+                    store._conn, seeds, (where, args), terms, cue, now, pool)
                 yield 'neighbor', .06 if hub else .22, neighbors
         intervals = [(prefix, prefix) for prefix in cue.explicit_dates]
         if not multi and open_time_query(query, cue):
@@ -460,10 +468,13 @@ class RetrievalEngine:
                   and (a.teamId, a.userId, a.agentId, a.taskId) in tenants}
         return [(loaded[uid], score) for uid, score in winners.items() if uid in loaded]
 
-    def _rank(self, query, scope, evidence, size, pool, channels, multi, threshold, now, *, deferred=None):
+    def _rank(self, query, scope, evidence, size, pool, channels, multi, threshold, now, *,
+              deferred=None, quality=None, supplement=True):
         cue = parse_temporal_cue(query)
         terms = search_terms(query)
         scores, external = {}, {}
+        if quality is None:
+            quality = {}
 
         def vote(name, weight, ids):
             for rank, uid in enumerate(ids, 1):
@@ -478,7 +489,7 @@ class RetrievalEngine:
         with self.store._lock:
             if self.store._closed:
                 return []
-            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now):
+            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now, quality):
                 vote(*channel)
             if evidence:
                 vote('source', .8, self._sources(evidence, scope, pool))
@@ -522,11 +533,70 @@ class RetrievalEngine:
                     local_ids.update(linked)
                     vote('source', .8, linked)
                     hits = finish()
+        if supplement and not multi and hits and size > 1:
+            self._supplement(hits, scope, size, pool, quality, loaded, terms)
         if multi and 0 < len(hits) < size and not any('graph_score' in info for _, info in hits):
             with self.store._lock:
                 if not self.store._closed:
                     self._bridge(hits, terms, scope)
         return hits
+
+    def _supplement(self, hits, scope, size, pool, quality, loaded, terms):
+        """Expand direct local seeds once. Protect the winner and avoid reranking the full pool."""
+        seeds = [a.id for a, info in hits[:2] if a.id in loaded
+                 and info['channel_ranks'].keys() - {'neighbor'}]
+        if not seeds:
+            return
+        filters = _filters(scope)
+        coverage = max(info.get('span_coverage', 0.) for _, info in hits)
+        complete = (quality.get('strict_hit_count') and coverage >= 1
+                    and quality.get('matched_entity_count', 0) < 2)
+        full = len(hits) >= size
+        with self.store._lock:
+            if self.store._closed:
+                return
+            db = self.store._conn
+            links = single_hop.explicit_neighbors(db, seeds, scope['valid_at'] or utc_iso(), filters, pool)
+            strong = {uid for pos, uid, relation in links
+                      if seeds[pos] == hits[0][0].id and relation in ('CAUSES', 'PART_OF')}
+            if full and hits[-1][0].id in strong:
+                return
+            skip_scene = full and (complete or hits[-1][1].get('span_coverage', 0.) >= 1)
+            nearby = [] if skip_scene else single_hop.scene_neighbors(db, seeds, filters)
+
+        # Only strong links from the winner and complementary scene facts can
+        # replace a tail result. Never chain through a newly added fact.
+        choices = {uid: 'explicit_neighbor' for _, uid, _ in links if not full or uid in strong}
+        for uid in nearby:
+            choices.setdefault(uid, 'scene')
+        for atom, _ in hits:
+            choices.pop(atom.id, None)
+        if not choices:
+            return
+        missing = [uid for uid in choices if uid not in loaded]
+        if missing:
+            loaded.update((a.id, a) for a in self.store.get_many(missing))
+        candidates = {uid: loaded[uid] for uid in choices if uid in loaded and _allowed(loaded[uid], scope)}
+        # Stable ties retain temporal proximity within the scene.
+        spans = span_scores(candidates, span_terms(terms))
+        ordered = sorted(candidates, key=lambda uid: (uid not in strong, -spans.get(uid, 0.)))
+        extra = []
+        for i, uid in enumerate(ordered, 1):
+            channel = choices[uid]
+            weight = .20 if channel == 'scene' else .28
+            info = dict(lexical_rank=None, channel_ranks={channel: i}, temporal_bonus=0.,
+                        final_score=weight / (60 + i))
+            extra.append((candidates[uid], info))
+        threshold = float(self.store.retrieval.get('dedup_threshold', .9))
+        for pair in deduplicate_atoms(hits + extra, threshold):
+            if pair[0].id not in choices:
+                continue
+            if full:
+                hits[-1] = pair
+                break
+            hits.append(pair)
+            if len(hits) == size:
+                break
 
     def _bridge(self, hits, terms, scope):
         """Fill empty slots only, using two shared non-query terms from one seed."""
