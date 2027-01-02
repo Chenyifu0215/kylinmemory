@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 from kylinmemory.atom.models import ALLOWED_METADATA, ATOM_TYPES, Atom
-from kylinmemory.retrieval.tokenizer import query_terms
+from kylinmemory.atom.conflict_policy import allows, comparable
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +48,8 @@ def _l1_conflict_tool() -> dict[str, Any]:
                                 "target_ids": {
                                     "type": "array",
                                     "items": {"type": "integer"},
-                                    "description": "Candidate IDs only. store: none. skip: zero or one. update/merge: all replaced IDs.",
+                                    "maxItems": 1,
+                                    "description": "store: none. skip: zero or one. update/merge: one matching ID.",
                                 },
                                 "merged_content": {
                                     "type": "string",
@@ -90,30 +90,12 @@ def _l1_conflict_tool() -> dict[str, Any]:
 _L1_CONFLICT_TOOL = _l1_conflict_tool()
 
 
-_CHANGE = re.compile(
-    r"更正|纠正|改|换|从|之前|原来|现在|不再|取消|取代|删除|忘记|变更|因为|导致|属于|"
-    r"\b(?:change|changed|instead|now|previously|replace|correct|forget|delete|because)\b", re.I
-)
-
-
-def _unrelated_scene_pair(new: Atom, old: Atom) -> bool:
-    """Only prune incidental scene neighbors, never lexical hits or ambiguous changes."""
-    if "persona" not in {new.type, old.type} or not {new.type, old.type} & {"artifact", "task"}:
-        return False
-    if not new.entities or not old.entities or _CHANGE.search(new.content) or _CHANGE.search(old.content):
-        return False
-
-    def terms(atom):
-        text = " ".join([atom.content, *atom.entities, *atom.keywords])
-        return set(query_terms(text, limit=4096)) | {e.casefold() for e in atom.entities}
-
-    return terms(new).isdisjoint(terms(old))
-
-
 def _same_memory(new: Atom, old: Atom) -> bool:
     # Compare all semantic fields, including validity, scope, metadata and event time.
+    if set(new.entities) != set(old.entities):
+        return False
     return replace(new, id=old.id, source_message_ids=old.source_message_ids,
-                   createdAt=old.createdAt, updatedAt=old.updatedAt) == old
+                   entities=old.entities, createdAt=old.createdAt, updatedAt=old.updatedAt) == old
 
 
 def _restore_ids(items, aliases):
@@ -190,17 +172,18 @@ class ConflictResolutionMixin:
             recent = self.atoms.list_recent_by_scene(
                 scene_name=scene, limit=self.conflict_scene_recent_k, **scope,
             )
-            if not callable(self.deduper):
-                recent = [old for old in recent if not _unrelated_scene_pair(atom, old)]
-            candidates = [*candidates, *recent]
+            candidates.extend(recent)
 
         # Preserve lexical rank and recheck empty scope fields before sending to the model.
         unique = {}
         for item in candidates:
-            if (item.id != atom.id
+            if (item.id != atom.id and item.id not in unique
                     and (item.teamId, item.userId, item.agentId, item.taskId)
-                    == (atom.teamId, atom.userId, atom.agentId, atom.taskId)):
-                unique.setdefault(item.id, item)
+                    == (atom.teamId, atom.userId, atom.agentId, atom.taskId)
+                    and comparable(atom, item, same_scene=bool(scene and scene == item.scene_name))):
+                unique[item.id] = item
+                if len(unique) >= self.conflict_recall_top_k:
+                    break
         return list(unique.values())
 
     def _resolve_conflicts(
@@ -219,8 +202,10 @@ class ConflictResolutionMixin:
             for atom, candidates in matches:
                 if not candidates:
                     continue
-                if len(candidates) == 1 and _same_memory(atom, candidates[0]):
-                    defaults[atom.id].update(action="skip", target_ids=[candidates[0].id])
+                duplicates = [old.id for old in candidates if _same_memory(atom, old)]
+                if duplicates:
+                    # An ambiguous duplicate cannot prove which occurrence was confirmed.
+                    defaults[atom.id].update(action="skip", target_ids=duplicates if len(duplicates) == 1 else [])
                 else:
                     pending.append((atom, candidates))
             matches = pending
@@ -321,9 +306,10 @@ class ConflictResolutionMixin:
                 action = str(item.get("action") or "store").lower()
                 if action not in valid_actions:
                     action = "store"
-                if aliases and any(x not in allowed[record_id] for x in item["target_ids"]):
+                targets = item.get("target_ids", [])
+                if not isinstance(targets, list) or len(targets) > 1 or any(
+                        not isinstance(x, str) or x not in allowed[record_id] for x in targets):
                     continue
-                targets = [str(x) for x in (item.get("target_ids") or []) if str(x) in allowed[record_id]]
                 if action in {"update", "merge"} and not targets:
                     action = "store"
                 decision = {"record_id": record_id, "action": action, "target_ids": targets}
@@ -374,6 +360,8 @@ class ConflictResolutionMixin:
         decisions: Sequence[Mapping[str, Any]],
         profile_groups=None,
     ) -> list[Atom]:
+        from kylinmemory.atom.storage import StaleCandidate
+        from kylinmemory.common.timestamps import utc_iso
         from kylinmemory.user_profile.schema import PROFILE_GROUPS
         by_id = {atom.id: atom for atom, _ in matches}
         candidates_by_new = {
@@ -388,52 +376,41 @@ class ConflictResolutionMixin:
             group = (profile_groups or {}).get(atom.id)
             group = group if isinstance(group, str) and group in PROFILE_GROUPS else ""
             action = str(decision.get("action") or "store")
-            targets = [
-                str(x) for x in (decision.get("target_ids") or [])
-                if str(x) in candidates_by_new.get(atom.id, {})
-            ]
-            # Distinct dated occurrences must not be merged into a fictitious span.
-            dated = {(item.event_start, item.event_end) for item in
-                     (candidates_by_new[atom.id][target] for target in targets) if item.event_start}
-            if atom.event_start:
-                dated.add((atom.event_start, atom.event_end))
-            if action in {"skip", "merge"} and len(dated) > 1:
-                action, targets = "store", []
+            candidates = candidates_by_new[atom.id]
+            targets = decision.get("target_ids", [])
+            if not isinstance(targets, list):
+                targets = []
+            prior = (candidates.get(targets[0]) if len(targets) == 1
+                     and isinstance(targets[0], str) else None)
+            content = decision.get("merged_content") or atom.content
+            # A bad target must not discard the incoming evidence or copy an
+            # untrusted merged text into an independent store.
+            if action == "skip" and not targets:
+                if any(allows("skip", atom, old) and self.atoms.matches_active(old, utc_iso())
+                       for old in candidates.values()):
+                    continue
+                action = "store"
+            if action in {"update", "merge", "skip"}:
+                if (prior is None or not isinstance(content, str)
+                        or not allows(action, atom, prior, content)):
+                    action = "store"
             if action == "skip":
-                if len(targets) == 1:
-                    prior = candidates_by_new[atom.id][targets[0]]
-                    # Replaying the original evidence is not a new confirmation.
-                    if set(atom.source_message_ids) - set(prior.source_message_ids):
-                        self.atoms.confirm(prior, profile_group=group)
-                continue
+                if self.atoms.confirm(prior, profile_group=group, source_message_ids=atom.source_message_ids):
+                    continue
+                action = "store"
             final_value = atom.as_dict()
-            for field in ("valid_from", "valid_until", "is_ephemeral"):
-                if field in decision:
-                    final_value[field] = decision[field]
-            if action in {"update", "merge"} and targets:
-                if not atom.event_start and len(dated) == 1:
-                    final_value["event_start"], final_value["event_end"] = next(iter(dated))
-                existing = [self.atoms.get(target) for target in targets]
-                existing = [item for item in existing if item is not None]
-                # Keep the replacement's own ID and evidence, and combine keywords.
-                final_value["keywords"] = list(dict.fromkeys(
-                    tag for item in [atom, *existing] for tag in item.keywords))
-                final_value["content"] = decision.get("merged_content", atom.content)
+            if action in {"update", "merge"}:
+                if action == "update":
+                    for field in ("valid_from", "valid_until", "is_ephemeral"):
+                        if field in decision:
+                            final_value[field] = decision[field]
+                final_value["content"] = content
                 merged_type = decision.get("merged_type", atom.type)
                 final_value["type"] = merged_type
                 final_value["priority"] = decision.get("merged_priority", atom.priority)
-                # The conflict tool intentionally has no metadata argument, so
-                # the new record's metadata carries over.  A cross-type merge
-                # (which the prompt encourages) would then fail the per-type
-                # metadata allowlist and silently drop the whole decision, so
-                # narrow it to the keys the merged type actually permits.
-                if merged_type != atom.type:
-                    permitted = ALLOWED_METADATA.get(merged_type, set())
-                    final_value["metadata"] = {
-                        key: value
-                        for key, value in (final_value.get("metadata") or {}).items()
-                        if key in permitted
-                    }
+                metadata = {**prior.metadata, **atom.metadata} if action == "merge" else atom.metadata
+                permitted = ALLOWED_METADATA.get(merged_type, set())
+                final_value["metadata"] = {k: v for k, v in metadata.items() if k in permitted}
             # Re-run the complete Atom protocol validation after applying an
             # LLM decision.  A malformed merged field must never delete the
             # candidate targets; fail this one record closed and continue the
@@ -444,11 +421,19 @@ class ConflictResolutionMixin:
                 final_atom = Atom.from_mapping(final_value, new_id=False)
             except (TypeError, ValueError):
                 logger.warning("Rejected invalid L1 %s decision for %s", action, atom.id)
-                continue
-            self.atoms.upsert(
-                final_atom, profile_group=group,
-                replace_ids=targets if action in {"update", "merge"} else (),
-                relations=self._candidate_relations(decision.get("relations"), candidates_by_new[atom.id]),
-            )
+                if action not in {"update", "merge"}:
+                    continue
+                action, final_atom = "store", atom
+            replacing = action in {"update", "merge"}
+            relations = self._candidate_relations(decision.get("relations"), candidates)
+            try:
+                final_atom = self.atoms.upsert(
+                    final_atom, profile_group=group,
+                    replace_ids=targets if replacing else (),
+                    expected=prior if replacing else None, merge=action == "merge",
+                    relations=[edge for edge in relations if not replacing or edge[0] != prior.id],
+                )
+            except StaleCandidate:
+                final_atom = self.atoms.upsert(atom, profile_group=group)
             written.append(final_atom)
         return written

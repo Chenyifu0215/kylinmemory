@@ -69,6 +69,21 @@ def associate(conn, atom, targets, scope_id):
     )
 
 
+def inherit_edges(conn, previous, current, at):
+    """Copy only live same-scope links in their original direction on a true merge."""
+    for endpoint, other in (("src_id", "dst_id"), ("dst_id", "src_id")):
+        conn.execute(f"""
+            INSERT OR IGNORE INTO l1_edges({endpoint},{other},relation,weight,created_time)
+            SELECT n.id,p.id,e.relation,e.weight,?
+            FROM l1_edges e JOIN l1_records p ON p.id=e.{other}
+            JOIN l1_records n ON n.id=? AND n.scope_id=p.scope_id
+            WHERE e.{endpoint}=? AND e.created_time<=? AND p.id NOT IN (?,?)
+              AND p.superseded_by IS NULL AND p.forgotten IS NOT 1
+              AND julianday(coalesce(p.valid_from,p.created_time))<=julianday(?)
+              AND (p.valid_until IS NULL OR julianday(p.valid_until)>julianday(?))
+        """, (at, current, previous, at, previous, current, at, at))
+
+
 def _relevance(row, terms, characters, cue, now):
     text = row['content'].casefold()
     matches = sum(term in text for term in terms)

@@ -55,6 +55,7 @@ def test_queue_reconfirmation_with_new_evidence_only(tmp_path):
         old = manager.atoms.upsert(fact(1))
         for n in (1, 2):
             incoming = fact(n)
+            incoming.content = old.content
             manager._apply_decisions([(incoming, [old])],
                                      [dict(record_id=incoming.id, action="skip", target_ids=[old.id])],
                                      {incoming.id: "life"})

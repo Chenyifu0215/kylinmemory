@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -21,6 +22,10 @@ from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 
 _SQLITE_IN_CHUNK = 500
+
+
+class StaleCandidate(RuntimeError):
+    """A conflict target changed while the model was deciding what to do."""
 
 
 def _validity_clause(table: str, at: str) -> tuple[str, tuple[str, str]]:
@@ -71,7 +76,7 @@ class AtomStore:
           profile_group TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS l1_sources (
-          atom_id TEXT, message_id INTEGER, PRIMARY KEY(atom_id,message_id)
+          atom_id TEXT, message_id INTEGER, link_kind TEXT, PRIMARY KEY(atom_id,message_id)
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS l1_hidden_sources (
           message_id INTEGER NOT NULL, scope_id INTEGER NOT NULL REFERENCES l1_scopes(scope_id),
@@ -93,6 +98,8 @@ class AtomStore:
                 self._conn.execute("ALTER TABLE l3_pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
             if not any(row["name"] == "forgotten" for row in self._conn.execute("PRAGMA table_info(l1_records)")):
                 self._conn.execute("ALTER TABLE l1_records ADD COLUMN forgotten INTEGER")
+            if not any(row["name"] == "link_kind" for row in self._conn.execute("PRAGMA table_info(l1_sources)")):
+                self._conn.execute("ALTER TABLE l1_sources ADD COLUMN link_kind TEXT")
             memory_graph.backfill_entity_stats(self._conn)
             self._migrate_search()
         self._scope_versions = {}
@@ -201,8 +208,9 @@ class AtomStore:
             atom.valid_from, atom.valid_until, atom.superseded_by, int(atom.is_ephemeral), json.dumps(atom.keywords, ensure_ascii=False) if atom.keywords else None,
         ))
         self._changed((atom.teamId, atom.userId, atom.agentId, atom.taskId))
-        self._conn.executemany("INSERT OR IGNORE INTO l1_sources(atom_id,message_id) VALUES (?,?)",
-                               ((atom.id, mid) for mid in atom.source_message_ids))
+        links = dict(atom._source_links)
+        self._conn.executemany("INSERT OR IGNORE INTO l1_sources(atom_id,message_id,link_kind) VALUES (?,?,?)",
+                               ((atom.id, mid, links.get(mid)) for mid in atom.source_message_ids))
         return inserted.lastrowid
 
     def _expire(self, record_id: str, at: str, replacement: str | None) -> bool:
@@ -318,7 +326,25 @@ class AtomStore:
                 if mid in failed and removed.rowcount:
                     logging.getLogger(__name__).warning("L3 retry limit reached for atom %s; L1 retained", mid)
 
-    def upsert(self, atom: Atom, *, profile_group: str = "", replace_ids: Sequence[str] = (), relations: Sequence[tuple[str, str]] = (), reason: str = "") -> Atom:
+    def matches_active(self, expected: Atom, at: str) -> bool:
+        # Both indexes return sorted, unique values. Normalize newly written
+        # snapshots too so an ordering difference cannot invalidate the match.
+        return (not expected.superseded_by and expected.active_at(at)
+                and self.get(expected.id) == replace(expected, entities=sorted(set(expected.entities)),
+                                                    source_message_ids=sorted(set(expected.source_message_ids))))
+
+    def upsert(self, atom: Atom, *, profile_group: str = "", replace_ids: Sequence[str] = (),
+               relations: Sequence[tuple[str, str]] = (), reason: str = "",
+               expected: Atom | None = None, merge: bool = False) -> Atom:
+        if merge and expected is None:
+            raise ValueError("Merging evidence requires a single verified predecessor")
+        if merge and self.l0_db:
+            direct = set(expected.source_message_ids) - {mid for mid, _ in expected._source_links}
+            if not (self.l0_db.valid_source_group(expected, direct)
+                    and self.l0_db.valid_source_group(atom, atom.source_message_ids)):
+                # Never turn an ambiguous legacy extraction into trusted
+                # cross-session evidence. Read L0 before taking the write lock.
+                raise StaleCandidate(expected.id)
         targets = [mid for mid in replace_ids if mid != atom.id]
         routed = isinstance(profile_group, str) and profile_group in PROFILE_GROUPS
         snapshot = (self.profile_owner.group_snapshot(atom.userId)
@@ -327,6 +353,13 @@ class AtomStore:
             self._require_open()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
+                now = utc_iso()
+                if expected is not None and (
+                    targets != [expected.id] or not self.matches_active(expected, now)
+                    or (atom.teamId, atom.userId, atom.agentId, atom.taskId) !=
+                       (expected.teamId, expected.userId, expected.agentId, expected.taskId)
+                ):
+                    raise StaleCandidate(expected.id)
                 groups = self._pending_groups(atom, replace_ids)
                 if routed:
                     # Only a metadata check under the writer lock. Stale snapshots
@@ -338,10 +371,23 @@ class AtomStore:
                         for old in self.get_many(targets))
                     if not redundant:
                         groups.add(profile_group)
-                replaced = [mid for mid in targets if self._expire(mid, utc_iso(), atom.id)]
+                replaced = [mid for mid in targets if self._expire(mid, now, atom.id)]
+                if expected is not None and not replaced:
+                    raise StaleCandidate(expected.id)
+                if merge:
+                    # The model's five-entity extraction budget applies per
+                    # input, not to the union of two already validated sets.
+                    atom = replace(atom,
+                        entities=sorted(set(atom.entities) | set(expected.entities)),
+                        keywords=[*atom.keywords, *expected.keywords],
+                        source_message_ids=sorted(set(atom.source_message_ids) | set(expected.source_message_ids)),
+                        _source_links=tuple((mid, "merge") for mid in sorted(set(expected.source_message_ids))),
+                    )
                 edited = self._index_atom(atom, relations, groups)
                 for mid in replaced:
                     event_links.relink(self._conn, mid, atom.id)
+                    if merge:
+                        memory_graph.inherit_edges(self._conn, mid, atom.id, now)
         if targets or edited:
             self._notify_change(replaced=targets, changed=[atom.id] if edited else ())
         return atom
@@ -494,16 +540,16 @@ class AtomStore:
                 entities_by_id.setdefault(atom_id, []).append(entity)
         return entities_by_id
 
-    def _load_sources_map(self, ids: Sequence[str]) -> dict[str, list[int]]:
-        sources: dict[str, list[int]] = {}
+    def _load_sources_map(self, ids: Sequence[str]) -> dict[str, list[tuple[int, str | None]]]:
+        sources: dict[str, list[tuple[int, str | None]]] = {}
         for start in range(0, len(ids), _SQLITE_IN_CHUNK):
             chunk = ids[start : start + _SQLITE_IN_CHUNK]
             marks = ",".join("?" for _ in chunk)
-            for atom_id, mid in self._conn.execute(
-                f"SELECT atom_id,message_id FROM l1_sources WHERE atom_id IN ({marks}) "
+            for atom_id, mid, kind in self._conn.execute(
+                f"SELECT atom_id,message_id,link_kind FROM l1_sources WHERE atom_id IN ({marks}) "
                 "ORDER BY atom_id,message_id", chunk
             ):
-                sources.setdefault(atom_id, []).append(mid)
+                sources.setdefault(atom_id, []).append((mid, kind))
         return sources
 
     def _rows(self, rows: Sequence[sqlite3.Row]) -> list[Atom]:
@@ -511,16 +557,18 @@ class AtomStore:
         entities = self._load_entities_map(ids)
         sources = self._load_sources_map(ids)
         return [self._row(row, entities=entities.get(row["id"], []),
-                          source_ids=sources.get(row["id"], [])) for row in rows]
+                          sources=sources.get(row["id"], [])) for row in rows]
 
     def _row(self, row: sqlite3.Row, *, entities: list[str] | None = None,
-             source_ids: list[int] | None = None) -> Atom:
-        if source_ids is None:
-            source_ids = self._load_sources_map([row["id"]]).get(row["id"], [])
+             sources: list[tuple[int, str | None]] | None = None) -> Atom:
+        if sources is None:
+            sources = self._load_sources_map([row["id"]]).get(row["id"], [])
         if entities is None:
             entities = self._load_entities_map([row["id"]]).get(row["id"], [])
         return Atom(id=row["id"], entities=entities, content=row["content"], type=row["type"], priority=row["priority"], scene_name=row["scene_name"] or "",
-                    keywords=json.loads(row["keywords_json"] or "[]"), source_message_ids=source_ids, metadata=json.loads(row["metadata_json"] or "{}"),
+                    keywords=json.loads(row["keywords_json"] or "[]"), metadata=json.loads(row["metadata_json"] or "{}"),
+                    source_message_ids=[mid for mid, _ in sources],
+                    _source_links=tuple((mid, kind) for mid, kind in sources if kind),
                     event_start=row["event_start"], event_end=row["event_end"],
                     createdAt=row["created_time"], updatedAt=row["updated_time"],
                     taskId=row["task_id"] or "", teamId=row["team_id"] or "", userId=row["user_id"] or "", agentId=row["agent_id"] or "",
@@ -737,17 +785,28 @@ class AtomStore:
                 self._project(row["record_rowid"], current)
                 return True
 
-    def confirm(self, expected: Atom, *, profile_group: str = "") -> bool:
+    def confirm(self, expected: Atom, *, profile_group: str = "",
+                source_message_ids: Sequence[int] | None = None) -> bool:
         """Refresh one unchanged, active candidate without creating another version."""
+        if source_message_ids and self.l0_db and not self.l0_db.valid_source_group(expected, source_message_ids):
+            return False
         snapshot = (self.profile_owner.group_snapshot(expected.userId)
                     if profile_group and self.profile_owner else None)
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            current = self.get(expected.id)
             now = utc_iso()
-            if (current is None or current != expected or current.superseded_by
-                    or not current.active_at(now) or current.updatedAt >= now):
+            if not self.matches_active(expected, now):
                 return False
+            current = expected
+            extra = set(source_message_ids or ()) - set(current.source_message_ids)
+            if source_message_ids is not None and not extra:
+                return True
+            if current.updatedAt >= now:
+                return False
+            if extra:
+                self._conn.executemany(
+                    "INSERT INTO l1_sources(atom_id,message_id,link_kind) VALUES (?,?,'confirm')",
+                    ((current.id, mid) for mid in sorted(extra)))
             self._conn.execute("UPDATE l1_records SET updated_time=? WHERE id=?", (now, current.id))
             self._changed((current.teamId, current.userId, current.agentId, current.taskId))
             groups = self._pending_groups(current, [current.id])
@@ -773,6 +832,8 @@ class AtomStore:
         if provenance:
             value['metadata'] = {k: v for k, v in value['metadata'].items() if k not in provenance}
         atom = Atom.from_mapping(value, new_id=False)
+        if "entities" not in patch:
+            atom.entities = current.entities.copy()
         atom.metadata.update(provenance)
         with self._lock:
             self._require_open()

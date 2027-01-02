@@ -98,8 +98,8 @@ def test_l1_store_and_skip_actions(pipeline, action, expected_delta):
 
     result = _persist(
         pipeline,
-        _candidate("Python runtime deployment baseline revised", 2),
-        _message(2, "Python runtime deployment baseline revised"),
+        _candidate("Python runtime deployment baseline", 2),
+        _message(2, "Python runtime deployment baseline"),
     )
 
     assert len(result["written"]) == expected_delta
@@ -141,7 +141,7 @@ def test_l1_update_keeps_new_identity_and_evidence_without_version(pipeline):
     assert "timestamps" not in current.as_dict()
 
 
-def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
+def test_l1_merge_rejects_multiple_targets_without_changing_originals(pipeline):
     first = _persist(
         pipeline,
         _candidate("Python runtime deployment uses asyncio", 1),
@@ -170,9 +170,10 @@ def test_l1_merge_replaces_multiple_targets_and_supports_cross_type(pipeline):
     )
     merged = pipeline.atoms.get(result["written"][0])
 
-    assert pipeline.atoms.get(first).superseded_by == merged.id
-    assert pipeline.atoms.get(second).superseded_by == merged.id
-    assert merged.type == "method"
+    assert pipeline.atoms.get(first).superseded_by is None
+    assert pipeline.atoms.get(second).superseded_by is None
+    assert merged.type == "fact"
+    assert merged.content == "Python runtime deployment combines asyncio containers"
     assert "version" not in merged.as_dict()
     assert merged.source_message_ids == [3]
 

@@ -154,7 +154,19 @@ def test_joint_query_covers_any_pair_and_large_groups_require_topic(store):
 
 def test_quality_on_miss(store):
     assert store.search_with_quality('quasar', **SCOPE) == ([], [], dict(
-        top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0))
+        top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,
+        strict_evaluated=False, span_evaluated=False))
+
+
+def test_quality_distinguishes_not_measured_from_an_actual_zero(store):
+    store.upsert(fact('Cobalt compiler'))
+    for query, strict, span in (
+        ('cobalt', False, False), ('quasar pulsar', True, False),
+        ('cobalt pulsar', True, True), ('cobalt alpha bravo delta solar omega pulsar', False, True),
+    ):
+        _, _, q = store.search_with_quality(query, **SCOPE)
+        assert q['strict_hit_count'] == 0
+        assert q['strict_evaluated'] is strict and q['span_evaluated'] is span
 
 
 def test_date_windows_reject_gaps_and_preserve_distinct_occurrences(store):

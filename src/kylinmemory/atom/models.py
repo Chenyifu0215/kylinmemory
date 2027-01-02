@@ -84,6 +84,8 @@ class Atom:
     superseded_by: str | None = None
     is_ephemeral: bool = False
     keywords: list[str] = field(default_factory=list)
+    # Storage-only provenance. Never accepted from a tool or emitted in as_dict.
+    _source_links: tuple[tuple[int, str], ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.keywords:

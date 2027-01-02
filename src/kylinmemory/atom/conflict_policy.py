@@ -1,0 +1,174 @@
+"""Local checks for destructive L1 decisions. A search hit alone proves no identity."""
+from __future__ import annotations
+
+import re
+
+from kylinmemory.retrieval.tokenizer import search_terms, span_terms
+from .models import Atom, keyword_key
+
+
+_CORRECTION = re.compile(
+    r"更正|纠正|说错|改口|改为|改成|改名|不是.{1,30}而是|"
+    r"\b(?:correction|corrected|actually\b.{1,40}\bnot|instead of|meant to say|was wrong|renamed)\b", re.I)
+_RELATION = re.compile(r"因为|因此|导致|属于|引起|\b(?:because|resulted in|caused|part of|due to)\b", re.I)
+_REPEATED = re.compile(r"又一次|再次|另外一次|另一次|\b(?:another|again|second time)\b", re.I)
+_DATE_DETAIL = re.compile(r"补充(?:日期|时间)|那次.{0,24}(?:日期|时间|是在)|"
+                          r"\b(?:the date (?:was|of)|that (?:trip|visit|event) was)\b", re.I)
+_SPEAKER = re.compile(r"^([\w. -]{1,40})[:：](?!\d)\s*")
+_NAME = re.compile(r"^([A-Z][a-z]+)(?=(?:['’]s)?\s+[a-z])")
+_ZH_NAME = re.compile(r"^([\u3400-\u9fff]{2,4}?)(?=(?:昨天|今天|上周|去年|目前|现在)?(?:住在|喜欢|去了|参加|买了|计划|打算))")
+_POSSESSIVE = re.compile(
+    r"^(?:用户|我)的?(?:母亲|父亲|妈妈|爸爸|丈夫|妻子|女儿|儿子|朋友|猫|狗|宠物)"
+    r"|^(?:(?:the )?\w+['’]s|my) (?:mother|father|mom|dad|wife|husband|daughter|son|friend|cat|dog|pet)\b",
+    re.I)
+_PROJECT = re.compile(
+    r"^(?:(?:项目|工单)\s*#?\s*([a-z0-9_-]+|[\u3400-\u9fff]{2,10}?(?=的|需要|已|要|将|计划|准备|[，, ]))"
+    r"|(?:project|ticket)\s+#?([\w-]+))", re.I)
+_GENERIC = frozenset("the this that project current new today yesterday last my i we 昨天 今天 上周 去年 目前 现在".split())
+_FRAME = re.compile(r"用户|现在|目前|喜欢|偏好|已经|希望|计划|正在|经常|曾经|仍然|依然")
+_FILLER = frozenset("user now currently like love prefer want plan recently also really just still".split())
+_ACTIVITY = frozenset("visit attend join buy bought go went take took".split())
+_NUMBER = re.compile(r"\d+(?:[.:/-]\d+)*")
+_STATE = re.compile(
+    r"(?P<residence>住在|居住地|现居|搬到|\b(?:residence|lives? in|based in|moved to)\b)"
+    r"|(?P<address>称呼|姓名|昵称|叫[我他她]|\b(?:preferred name|nickname|call me)\b)"
+    r"|(?P<email>邮箱|\bemail\b)", re.I)
+_PET_NAME = re.compile(
+    r"(猫|狗|宠物)(?:名?叫|改名)|\b(pet|dog|cat) named\b|\brenamed (?:his|her|their|my) (pet|dog|cat)\b",
+    re.I)
+_NEGATION = re.compile(r"不再|不喜欢|没有|禁止|拒绝|不[吃喝用爱]|未完成|\b(?:not|never|no longer)\b|n['’]t\b", re.I)
+
+
+def _subject(text: str) -> str:
+    """Only use a leading name as a veto. A shared name is never enough to merge."""
+    text = text.strip()
+    speaker = _SPEAKER.match(text)
+    if speaker:
+        return keyword_key(speaker[1])
+    if owner := _POSSESSIVE.match(text):
+        return keyword_key(owner[0])
+    if project := _PROJECT.match(text):
+        return keyword_key(project[0])
+    if text.startswith("用户") or re.match(r"^(?:the )?user\b", text, re.I):
+        return "user"
+    name = _NAME.match(text) or _ZH_NAME.match(text)
+    if name and name[1].casefold() not in _GENERIC:
+        return name[1].casefold()
+    return ""
+
+
+def _terms(text: str) -> set[str]:
+    return span_terms(search_terms(_FRAME.sub(" ", text))) - _FILLER
+
+
+def _slot(text: str) -> str | None:
+    if name := _PET_NAME.search(text):
+        return next(part for part in name.groups() if part).casefold()
+    states = {m.lastgroup for m in _STATE.finditer(text)}
+    return states.pop() if len(states) == 1 else None
+
+
+def _same_object(new: Atom, old: Atom) -> bool:
+    a, b = _subject(new.content), _subject(old.content)
+    if a and b and a != b:
+        return False
+    if new.type == old.type == "artifact":
+        left, right = (x.metadata.get("artifact_ref") for x in (new, old))
+        if left and right:
+            return left == right
+    if keyword_key(new.content) == keyword_key(old.content):
+        return True
+    new_slot, old_slot = _slot(new.content), _slot(old.content)
+    if new_slot and old_slot:
+        return a == b and new_slot == old_slot
+    before, after = _terms(old.content) - {a, b}, _terms(new.content) - {a, b}
+    independent = new.type == old.type == "fact" and not _CORRECTION.search(new.content)
+    if independent:
+        before -= _ACTIVITY
+        after -= _ACTIVITY
+    shared = before & after
+    if not shared:
+        return False
+    # The shorter description may be a concise restatement. Incidental shared
+    # words, derived keywords and the scene label cannot establish identity.
+    shorter = min(len(before), len(after))
+    if independent:
+        return len(shared) >= 2 and 3 * len(shared) >= 2 * shorter
+    if len(shared) >= 2 and (2 * len(shared) >= shorter or
+                            (len(shared) >= 4 and new.scene_name and new.scene_name == old.scene_name)):
+        return True
+    return shorter == 1 and (new.type == old.type == "persona" or
+                             bool(_CORRECTION.search(new.content)))
+
+
+def _event_compatible(new: Atom, old: Atom, action: str | None = None) -> bool:
+    correction = _CORRECTION.search(new.content)
+    if new.event_fields() != old.event_fields():
+        # A date can only change through a correction, or a clarification
+        # of an existing undated event. A related event may still get an edge.
+        return bool(new.event_start and (
+            (action in (None, "update") and correction)
+            or (action != "skip" and not old.event_start and _DATE_DETAIL.search(new.content))))
+    if new.type == old.type == "fact" and _REPEATED.search(new.content) and not correction:
+        return bool(new.source_message_ids and set(new.source_message_ids) <= set(old.source_message_ids))
+    return True
+
+
+def comparable(new: Atom, old: Atom, *, same_scene: bool) -> bool:
+    """Keep explicit relationship opportunities separate from replacement rights."""
+    if _event_compatible(new, old) and _same_object(new, old):
+        return True
+    if _RELATION.search(new.content):
+        return same_scene or bool(set(new.entities) & set(old.entities))
+    return False
+
+
+def allows(action: str, new: Atom, old: Atom, replacement: str = "") -> bool:
+    if (new.teamId, new.userId, new.agentId, new.taskId) != (old.teamId, old.userId, old.agentId, old.taskId):
+        return False
+    if not _event_compatible(new, old, action) or not _same_object(new, old):
+        return False
+    correction = bool(_CORRECTION.search(new.content))
+    left, right = _terms(old.content), _terms(new.content)
+    merged = _terms(replacement)
+    if action != "skip":
+        subject, result = _subject(new.content), _subject(replacement)
+        if subject and result and subject != result:
+            return False
+    if action == "update":
+        # An update may change the value, but the result must still reflect
+        # the new assertion. In particular do not replace it with another ID's text.
+        # A paraphrase can introduce new wording ("containerized"). Reject
+        # a result made exclusively of the old assertion's terms.
+        if right - left and merged <= left:
+            return False
+        return _same_object_text(new, replacement)
+    if (new.valid_from, new.valid_until, new.is_ephemeral) != (old.valid_from, old.valid_until, old.is_ephemeral):
+        return False
+    if bool(_NEGATION.search(new.content)) != bool(_NEGATION.search(old.content)):
+        return False
+    if action == "skip":
+        return (new.type == old.type and new.metadata == old.metadata
+                and (right or keyword_key(new.content) == keyword_key(old.content))
+                and right <= left
+                and set(_NUMBER.findall(new.content)) <= set(_NUMBER.findall(old.content))
+                and (not correction or keyword_key(new.content) == keyword_key(old.content)))
+    if not replacement or correction:
+        return False
+    if _slot(new.content) and left - right and right - left:
+        return False
+    if old.type == new.type and any(new.metadata.get(k, v) != v for k, v in old.metadata.items()):
+        return False
+    if any(diff and not diff & merged for diff in (left - right, right - left)):
+        return False
+    # A model may accidentally return just the latest clause, or even the
+    # content of an unrelated neighbor. A merge must still describe both inputs.
+    return all(_same_object_text(atom, replacement) for atom in (new, old))
+
+
+def _same_object_text(atom: Atom, replacement: str) -> bool:
+    source = _terms(atom.content)
+    if not source:
+        return keyword_key(atom.content) in keyword_key(replacement)
+    return (2 * len(source & _terms(replacement)) >= len(source)
+            and set(_NUMBER.findall(atom.content)) <= set(_NUMBER.findall(replacement)))
