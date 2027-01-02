@@ -116,6 +116,93 @@ def test_date_follows_only_the_matching_event():
     assert extract(source, club)[0].event_start is None
 
 
+@pytest.mark.parametrize('source,fact,expected', [
+    ('Nora: I went to the pottery fair last Friday and it was great.',
+     'Nora attended the pottery fair.', '2026-04-10'),
+    ('小林：我昨天去了摄影展。', '小林参加了摄影展。', '2026-04-14'),
+    ('Nora: Hi Max! Last night was amazing! We celebrated my daughter’s birthday with a concert.',
+     'Nora celebrated her daughter’s birthday at a concert.', '2026-04-14'),
+    ('小林：昨晚太棒了！我参加了合唱团演出。', '小林参加了合唱团演出。', '2026-04-14'),
+])
+def test_shared_dates_survive_close_paraphrases_and_short_lead_ins(source, fact, expected):
+    # One turn can also be cited for a discussion with no dated event.
+    assert dated_turns([source], [(fact, [1]), ('Nora and Max discussed a recent experience', [1])]) == [
+        (expected, None), (None, None)]
+
+
+@pytest.mark.parametrize('source,fact', [
+    ('Nora: I went to a music festival yesterday.', 'Nora attended a food festival.'),
+    ('Nora: I went to a music festival yesterday.', 'Max attended a music festival with Nora.'),
+    ('Nora: I went to a music festival yesterday.', 'Nora planned to attend a music festival.'),
+    ('Nora: I went to a music festival yesterday.', 'Nora never attended a music festival.'),
+    ('Mel: I attended the concert yesterday.', 'Melanie attended the concert.'),
+    ('Nora: Yesterday was wonderful! I attended a concert.', 'Nora attended the workshop.'),
+    ('Nora: Yesterday was wonderful! Max attended a concert.', 'Nora attended a concert.'),
+    ('Nora: Yesterday was wonderful! I attended a concert.', 'Max attended a concert with Nora.'),
+    ('昨天太棒了！我参加了摄影展。', '用户去了绘画展。'),
+])
+def test_shared_dates_need_same_speaker_action_and_object(source, fact):
+    assert all(not start for start, _ in dated_turns([source], [
+        (fact, [1]), ('A separate undated discussion', [1])]))
+
+
+@pytest.mark.parametrize('text', [
+    'Yesterday was amazing! I might have attended a concert.',
+    'Yesterday was amazing! We never attended the concert.',
+    'Yesterday was amazing! I heard we attended the concert.',
+    'Yesterday was amazing! Did I attend the concert?',
+    'Yesterday was amazing! I attended the concert last week.',
+    'Yesterday was amazing! I attended a concert on April 5.',
+    'Yesterday was amazing! I attended a concert. I also visited the museum.',
+    'Yesterday was amazing! Great food! I attended a concert.',
+    'I heard yesterday was amazing! I attended a concert.',
+    'Yesterday was amazing? I attended a concert.',
+    'Yesterday was amazing! "I attended a concert."',
+    'Yesterday was amazing! I was planning to attend the concert.',
+])
+def test_date_lead_in_does_not_follow_uncertain_or_other_events(text):
+    assert dated_turns([text], [('The user attended a concert', [1])]) == [(None, None)]
+
+
+def test_lead_in_cannot_cross_messages_or_replace_an_existing_date():
+    fact = 'The user attended a concert'
+    assert dated_turns(['Last night was great!', 'I attended a concert.'], [(fact, [1, 2])]) == [(None, None)]
+    assert dated_turns(['Last night was great! I attended a concert.'], [
+        (fact, [1], '2026-04-15')]) == [('2026-04-15', None)]
+
+
+@pytest.mark.parametrize('text,fact', [
+    ('John: I held a benefit game last week.', 'John held a benefit game last week.'),
+    ('Our town held a parade last week.', 'A parade was held in our town.'),
+])
+def test_held_event_preserves_calendar_precision(text, fact):
+    assert dated_turns([text], [(fact, [1])]) == [('2026-04-06', '2026-04-12')]
+
+
+def test_single_source_translation_does_not_require_word_overlap():
+    assert dated_turns(['I went to a convention last month.'], [
+        ('用户参加了一个会议。', [1])]) == [('2026-03', None)]
+
+
+@pytest.mark.parametrize('text,fact', [
+    ('Our town held a parade last week. I missed it.', 'The user missed a parade.'),
+    ('I held a benefit game last week.', 'The user held a concert.'),
+    ('Nora: I went to a workshop yesterday.', 'Max attended a workshop.'),
+    ('Nora: I went to a music festival yesterday.', 'Nora attended a food festival.'),
+    ('Nora: I attended a concert yesterday.', "Nora's sister attended a concert."),
+    ('Yesterday was amazing! I attended a concert.', "The user's friend attended a concert."),
+    ('小林：昨天我参加了读书会。', '小林的妹妹参加了读书会。'),
+    ('小林：昨天我参加了读书会。', '小林子参加了读书会。'),
+    ('Nora: I went for a walk last Friday.', 'Nora enjoys walking through the park.'),
+    ('我上周参加了跑步比赛。', '用户平时喜欢跑步。'),
+    ('Yesterday I visited a museum.', 'The user did not visit a museum.'),
+    ('Nora: I went to a workshop last Friday.', 'Nora attended the workshop on April 3, 2026.'),
+    ('我昨天参加了音乐节。', '用户在2024年5月3日参加了音乐节。'),
+])
+def test_event_date_rejects_different_actors_habits_and_contradictory_summaries(text, fact):
+    assert dated_turns([text], [(fact, [1])]) == [(None, None)]
+
+
 def test_user_evidence_carries_local_speaking_date_only_when_known():
     from kylinmemory.common.timestamps import calendar_zone
     from kylinmemory.retrieval.channels import L0Hit

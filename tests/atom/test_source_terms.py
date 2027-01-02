@@ -54,6 +54,7 @@ def test_short_answer_with_unique_name_gets_a_citation_without_new_content(ancho
     {'after': 'Forget the concert.'}, {'after': 'Avery Morgan is great.'},
     {'summary': 'Rae went to a concert.'}, {'summary': 'Sam went to an Avery Morgan concert.'},
     {'summary': 'Raegan went to an Avery Morgan concert.'},
+    {'summary': "Rae's friend went to an Avery Morgan concert."},
     {'summary': 'Rae went to an Avery Morganville concert.'},
     {'question': 'Which concert? Which hotel?'},
 ])
@@ -71,6 +72,132 @@ def test_uncertain_answer_never_extends_provenance(change):
     with patch.object(extractor, '_request', return_value=[memory]):
         fact, = extractor.extract(turns).memories
     assert fact.source_message_ids == [1]
+
+
+def _reply_batch(turns, *facts):
+    extractor = OpenAICompatibleAtomExtractor()
+    with patch.object(extractor, '_request', return_value=list(facts)) as request:
+        result = extractor.extract(turns)
+    request.assert_called_once()
+    return result.memories
+
+
+@pytest.mark.parametrize('cited', [11, 25, 47])
+def test_question_or_answer_alone_can_be_regrounded_before_dating(cited):
+    turns = [
+        dict(id=11, role='user', content='Rae: Yesterday I went to a concert.', timestamp='2026-04-30T15:00:00Z'),
+        dict(id=25, role='user', content='Sam: Which concert did you see in Bristol?'),
+        dict(id=47, role='user', content='Rae: It was Avery Morgan.'),
+    ]
+    f = item('Rae attended an Avery Morgan concert.', keywords=['music'])
+    f.source_message_ids = [cited]
+    result, = _reply_batch(turns, f)
+    assert result.source_message_ids == [11, 47]
+    assert result.event_start == '2026-04-29'
+    assert 'music' in result.keywords and 'Bristol' not in result.keywords
+
+
+def test_repaired_answer_and_local_event_date_survive_reopen(tmp_path):
+    from contextlib import closing
+    from datetime import datetime
+
+    from kylinmemory.conversation.evidence import MemoryDB
+    from kylinmemory.memory.layered import _candidate_to_atom
+    from kylinmemory.pipeline.manager import MemoryPipelineManager
+
+    start = int(datetime.fromisoformat('2026-04-30T17:30:00+00:00').timestamp() * 1000)
+    scope = dict(team_id='t', user_id='u', agent_id='a', task_id='')
+    turns = [dict(scope, session_id='chat', id=mid, role=role, content=body, timestamp=start + mid)
+             for mid, role, body in (
+                 (3, 'user', 'Yesterday I went to a concert.'),
+                 (12, 'assistant', 'Which concert was it?'),
+                 (41, 'user', 'It was Avery Morgan.'))]
+    f = item('The user attended an Avery Morgan concert.')
+    f.source_message_ids = [41]
+    extractor = OpenAICompatibleAtomExtractor(timezone_name='Asia/Shanghai')
+
+    def extract_batch(batch, **kwargs):
+        return [_candidate_to_atom(a) for a in extractor.extract(batch, **kwargs).memories]
+
+    with closing(MemoryDB(tmp_path / 'memory.db')) as db:
+        db.capture_l0_records('chat', turns)
+        with closing(MemoryPipelineManager(tmp_path, l0_db=db, extractor=extract_batch)) as manager:
+            with patch.object(extractor, '_request', return_value=[f]) as request:
+                uid, = manager.ingest(turns, session_id='chat', **scope)['written']
+            request.assert_called_once()
+    with closing(MemoryDB(tmp_path / 'memory.db')) as db, closing(
+            MemoryPipelineManager(tmp_path, l0_db=db)) as manager:
+        atom, = manager.atoms.search('Avery Morgan', **scope, exact_scope=True)
+        assert atom.id == uid and atom.event_start == '2026-04-30'
+        assert atom.source_message_ids == [3, 41]
+        assert [r['id'] for r in db.read_user_evidence(atom)] == [3, 41]
+
+
+@pytest.mark.parametrize('anchor,ask,answer,summary', [
+    ('I visit the coast with my family.', 'How often do you visit the coast?', 'Once or twice a year.',
+     'The user visits the coast once or twice a year.'),
+    ('我在南山攀岩馆训练。', '每周在南山攀岩馆训练几次？', '每周两次。', '用户每周两次在南山攀岩馆训练。'),
+    ('我买了青瓷釉。', '一共买了多少青瓷釉？', '两盒。', '用户买了两盒青瓷釉。'),
+    ('我买了青瓷釉。', '每盒青瓷釉有多重？', '250 克。', '用户买的青瓷釉每盒250 克。'),
+    ('I went to a concert.', 'Which concert did you attend?', 'It was Avery Morgan.',
+     'The user went to an Avery Morgan concert.'),
+])
+def test_assistant_may_ask_but_does_not_supply_the_answer(anchor, ask, answer, summary):
+    f = item(summary)
+    f.source_message_ids = [9]
+    turns = [dict(id=9, role='user', content=anchor), dict(id=20, role='assistant', content=ask),
+             dict(id=70, role='user', content=answer)]
+    result, = _reply_batch(turns, f)
+    assert result.source_message_ids == [9, 70]
+    assert result.content == summary
+    assert not result.event_start
+
+
+@pytest.mark.parametrize('amount', ['2 kg', '12 kg', '3.2 kg'])
+def test_measurement_must_match_whole_number(amount):
+    f = item(f'Rae bought {amount} of flour.')
+    f.source_message_ids = [1]
+    turns = [dict(id=1, role='user', content='Rae: I bought some flour.'),
+             dict(id=2, role='user', content='Sam: How much flour did you buy?'),
+             dict(id=3, role='user', content='Rae:2 kg.')]
+    result, = _reply_batch(turns, f)
+    assert result.source_message_ids == ([1, 3] if amount == '2 kg' else [1])
+
+
+@pytest.mark.parametrize('change', [
+    {'cited': [34], 'ask': '小李：我也在做陶艺。青瓷釉买了多少？'},
+    {'cited': [34], 'ask': '小李：我也在做陶艺，青瓷釉买了多少？'},
+    {'interrupt': dict(id=40, role='tool', content='item')},
+    {'interrupt': dict(id=40, role='assistant', content='')},
+    {'scope': dict(session_id='other')}, {'scope': dict(user_id='other')},
+    {'summary': '小林购买了十二盒青瓷釉。', 'reply': '小林：二盒。'},
+    {'summary': '小林的妹妹购买了两盒青瓷釉。'},
+    {'summary': '小林子买了两盒青瓷釉。'},
+    {'ask': '小李：红油漆需要多少？'}, {'reply': '小林：两。'},
+    {'duplicate': True}, {'cited': [12, 34]}, {'profile': 'life'},
+    {'ask': '小李：我买了两盒。青瓷釉你买了多少？'},
+    {'reply': '小林：两盒？'}, {'reply': '老张：两盒。'},
+    {'summary': '小林没有购买两盒青瓷釉。'}, {'anchor': '小林：我没有买青瓷釉。'},
+    {'anchor': '小林：你买青瓷釉了吗？'},
+    {'anchor': '小林：我妹妹买了青瓷釉。'},
+])
+def test_short_replies_need_unique_direct_evidence(change):
+    f = item(change.get('summary', '小林购买了两盒青瓷釉。'), profile_group=change.get('profile', ''))
+    f.source_message_ids = change.get('cited', [12])
+    turns = [
+        dict(id=12, role='user', content=change.get('anchor', '小林：我买了青瓷釉。')),
+        dict(id=34, role='user', content=change.get('ask', '小李：青瓷釉买了多少？')),
+        dict(id=56, role='user', content=change.get('reply', '小林：两盒。'), **change.get('scope', {})),
+    ]
+    if 'interrupt' in change:
+        turns.insert(2, change['interrupt'])
+    facts = [f]
+    if change.get('duplicate'):
+        other = item('小林又买了两盒青瓷釉。')
+        other.source_message_ids = [12]
+        facts.append(other)
+    before = {x.content: x.source_message_ids[:] for x in facts}
+    assert {x.content: x.source_message_ids for x in _reply_batch(turns, *facts)} == before
 
 
 def test_separate_facts_and_ambiguous_evidence():

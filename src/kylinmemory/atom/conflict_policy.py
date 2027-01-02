@@ -86,6 +86,18 @@ def _subject(text: str) -> str:
     return ""
 
 
+def speaker_is_subject(fact: str, name: str) -> bool:
+    """A speaker's relative or a longer name is not the speaker."""
+    if not name:
+        return _subject(fact) == 'user' and bool(re.match(r"(?:(?:the )?user\b(?!['’])|用户(?!的))", fact, re.I))
+    if fact[:len(name)].casefold() != name.casefold():
+        return False
+    suffix = fact[len(name):]
+    if name.isascii():
+        return not re.match(r"[\w'’-]", suffix)
+    return not suffix.startswith('的') and _subject(fact) in ('', name.casefold())
+
+
 def _terms(text: str) -> set[str]:
     return span_terms(search_terms(_FRAME.sub(" ", text))) - _FILLER
 

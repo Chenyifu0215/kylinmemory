@@ -2,7 +2,10 @@
 from collections import Counter, defaultdict
 import re
 
+from kylinmemory.atom.conflict_policy import _subject, speaker_is_subject
+from kylinmemory.atom.event_dates import event_terms, is_self_report
 from kylinmemory.atom.models import distinct_keywords, keyword_key
+from kylinmemory.atom.preprocessing import split_speaker
 from kylinmemory.retrieval.tokenizer import index_text, search_terms, span_terms
 
 
@@ -26,11 +29,17 @@ _NEGATIVE = re.compile(
 _ZH_OLD_STATE = re.compile(r"以前我?(?:住|使用|用|在|是)|曾经我?(?:住|使用|用|是)")
 _CLAUSE = re.compile(r"[,，]|\b(?:but|though|although|however)\b|但是|不过|但(?!是)|而是|却", re.I)
 _SENTENCE = re.compile(r"[。！？!?;；\n]+|\.(?=\s|$)")
-_SPEAKER = re.compile(r"^([\w.-]{1,40})[:：]\s*")
 _NAMED_REPLY = re.compile(
     r"(?:^|[.!?。！？]\s*)(?:(?:It was|It is|It's) ([A-Z][a-z]+(?: [A-Z][a-z]+){1,3})"
     r"|(?:是|叫|名叫)[《「“]([^》」”\n]{2,32})[》」”])(?=[,.!，。！]|$)")
 _ASK = re.compile(r"(?:^|[.!。！])([^.!?。！？]+)[?？]")
+_QUESTION_ONLY = re.compile(
+    r"(?:what|which|who|how)\b[^,.;!?]+[?？]|[^,，。；;!！?？]+(?:什么|哪|谁|多少|几|怎么)[^,，。；;!！?？]*[?？]", re.I)
+_AMOUNT_QUERY = re.compile(r"\bhow (?:many|much|often|frequently|long)\b|多少|多久|多重|几[次个件盒天周年月]|频率", re.I)
+_AMOUNT = re.compile(
+    r"(?:once|twice|one|two|three|four|five|six|seven|eight|nine|ten|\d{1,5}(?:\.\d+)?)(?: [a-z]+){1,5}"
+    r"|(?:每[天周月季年]度?)?(?:[一二两三四五六七八九十百千][一二两三四五六七八九十百千到]{0,5}|\d{1,5}(?:\.\d+)?)"
+    r"\s*(?:次|个|件|盒|天|周|个月|年|千克|公斤|克|毫升|升|分钟|小时|kg|g|ml)", re.I)
 _TERM = re.compile(r"[《「『“【]([\u3400-\u9fff]{2,12})[》」』”】]|[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _ZH_PREDICATE = r"最喜欢|喜欢|最爱|偏爱|必点|[只爱][吃喝看用买]|[买喝吃去看]了"
@@ -153,50 +162,83 @@ def _forgotten_terms(batch):
     return blocked, withdrawals, withdrawn_pairs
 
 
-def link_named_replies(items, batch):
-    """Repair a missing citation, never infer a name or create a fact.
+def _answer_detail(ask, answer):
+    names = _NAMED_REPLY.findall(answer)
+    if len(names) == 1:
+        return names[0][0] or names[0][1]
+    # Require the whole short quantity, including its unit or frequency.
+    # Never pick an isolated digit out of a story, date or identifier.
+    value = answer.strip(" .!。！")
+    if len(value) <= 48 and _AMOUNT_QUERY.search(ask) and _AMOUNT.fullmatch(value):
+        return value
+    return ''
 
-    Require the original speaker to answer a question about the cited
-    event immediately, with a name already present verbatim in one fact.
-    """
+
+def _detail_pattern(value):
+    # Match the full quantity, not "2 kg" within "12 kg" or "3.2 kg".
+    detail = re.escape(value)
+    if value.isascii():
+        detail = rf'(?<![\w.-]){detail}(?![\w-])'
+    elif value[0].isdigit() or value[0] in '一二两三四五六七八九十百千':
+        detail = rf'(?<![\d.一二两三四五六七八九十百千]){detail}'
+    return re.compile(detail, re.I)
+
+
+def _adjacent_answers(batch, adjacent):
+    """Match labelled A/B/A transcripts or a user's answer to an assistant question."""
+    for anchor, question, reply in zip(batch, batch[1:], batch[2:]):
+        if anchor['role'] != 'user' or reply['role'] != 'user':
+            continue
+        left, middle, right = (m['message_id'] for m in (anchor, question, reply))
+        if len({left, middle, right}) != 3 or (left, middle) not in adjacent or (middle, right) not in adjacent:
+            continue
+        if len(question['content']) > 512 or len(reply['content']) > 512:
+            continue
+        first, source = split_speaker(anchor['content'])
+        asker, ask = split_speaker(question['content'])
+        last, answer = split_speaker(reply['content'])
+        if first != last or '?' in source or '？' in source or ask.count('?') + ask.count('？') != 1:
+            continue
+        if _subject(source) not in ('', 'user', first.casefold()):
+            continue  # Reporting someone else's activity does not make it the speaker's.
+        if first:
+            if question['role'] != 'user' or not asker or first.casefold() == asker.casefold():
+                continue
+        elif question['role'] != 'assistant' or not is_self_report(source):
+            continue
+        match = _ASK.search(ask)
+        if not match or not (value := _answer_detail(match[1], answer)):
+            continue
+        if any(p.search(text) for text in (source, ask, answer) for p in (_SENSITIVE, _NEGATIVE, _SKIP_SENTENCE)):
+            continue
+        topic = event_terms(source) & event_terms(match[1])
+        if not topic or sum(value.casefold() in m['content'].casefold() for m in batch) != 1:
+            continue
+        # A cited statement must survive. Replace the question's own ID
+        # only if the question contains no accompanying assertion.
+        eligible = {left, right}
+        if question['role'] == 'user' and _QUESTION_ONLY.fullmatch(ask):
+            eligible.add(middle)
+        yield first, topic, value, eligible, sorted((left, right))
+
+
+def link_answer_sources(items, batch, adjacent):
+    """Repair a citation when a short answer supplies a unique detail already in a fact."""
     if len(batch) < 3 or any(_FORGET.search(m['content']) for m in batch):
         return
-    by_source = defaultdict(list)
-    for item in items:
-        if item.type == 'fact' and not item.profile_group and len(item.source_message_ids) == 1:
-            by_source[item.source_message_ids[0]].append(item)
-    for anchor, question, reply in zip(batch, batch[1:], batch[2:]):
-        candidates = by_source.get(anchor['message_id'])
-        if not candidates or any(m['role'] != 'user' for m in (anchor, question, reply)):
+    facts = [a for a in items if a.type == 'fact' and not a.profile_group]
+    for first, topic, value, eligible, sources in _adjacent_answers(batch, adjacent):
+        detail = _detail_pattern(value)
+        supported = [a for a in facts
+                     if speaker_is_subject(a.content, first)
+                     and detail.search(a.content) and topic & span_terms(search_terms(a.content))]
+        if len(supported) != 1:
             continue
-        if len({m['message_id'] for m in (anchor, question, reply)}) != 3:
+        fact = supported[0]
+        if len(fact.source_message_ids) != 1 or fact.source_message_ids[0] not in eligible:
             continue
-        source, ask, answer = (m['content'] for m in (anchor, question, reply))
-        if len(ask) > 512 or ask.count('?') + ask.count('？') != 1:
-            continue
-        first, asker, last = map(_SPEAKER.match, (source, ask, answer))
-        if not first or not asker or not last or first[1] != last[1] or first[1] == asker[1]:
-            continue
-        if len(answer) > 512 or any(p.search(answer) for p in (_SENSITIVE, _NEGATIVE, _SKIP_SENTENCE)):
-            continue
-        names = _NAMED_REPLY.findall(answer[last.end():])
-        asks = _ASK.findall(ask[asker.end():])
-        if len(names) != 1 or len(asks) != 1:
-            continue
-        name = names[0][0] or names[0][1]
-        if sum(name in m['content'] for m in batch) != 1:
-            continue
-        topic = span_terms(search_terms(source[first.end():]))
-        topic &= span_terms(search_terms(asks[0]))
-        if not topic:
-            continue
-        # Do not attach "Rae" to "Raegan", or "Avery Morgan" to "Avery Morganville".
-        speaker = re.escape(first[1]) + (r'(?![\w-])' if first[1].isascii() else '')
-        title = rf'(?<![\w-]){re.escape(name)}(?![\w-])' if names[0][0] else re.escape(name)
-        supported = [a for a in candidates if re.match(speaker, a.content) and re.search(title, a.content)
-                     and topic & span_terms(search_terms(a.content))]
-        if len(supported) == 1:
-            supported[0].source_message_ids = sorted({anchor['message_id'], reply['message_id']})
+        if not any(p.search(fact.content) for p in (_NEGATIVE, _SKIP_SENTENCE, _FORGET)):
+            fact.source_message_ids = sources
 
 
 def preserve_source_terms(items, batch):
@@ -215,6 +257,10 @@ def preserve_source_terms(items, batch):
         refs = owners.get(message['message_id'])
         text = message['content']
         if not refs or message['role'] != 'user' or _SENSITIVE.search(text):
+            continue
+        # A pure question might be the model's only citation. Do not promote
+        # an asker's suggestions to keywords when we replace that citation.
+        if text.endswith(('?', '？')) and _QUESTION_ONLY.fullmatch(split_speaker(text)[1]):
             continue
         sentences = [s.strip() for s in _eligible_sentences(text, multiple=len(refs) > 1) if s.strip()]
         for sentence in sentences:
