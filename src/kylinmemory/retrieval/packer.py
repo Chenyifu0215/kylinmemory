@@ -5,7 +5,6 @@ from functools import cached_property
 
 from kylinmemory.common.timestamps import message_utc
 from kylinmemory.security.redact import redact_sensitive_text
-from .qa_evidence import period_hint, time_question
 from .tokenizer import bigrams, jaccard_similarity
 
 
@@ -111,7 +110,6 @@ def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_con
                 for mid in atom.source_message_ids:
                     sources.setdefault(mid, []).append(atom.content)
     query = query.strip()
-    when = time_question(query)
     explicit = RAW_CUE.search(query) or _EVIDENCE_QUERY.search(query) or REPLY_CUE.search(query)
     evidence, included = [], set()
     for h in l0_hits:
@@ -135,8 +133,6 @@ def pack_context(hits, *, l0_hits=(), scenes=(), max_context_chars=3500, max_con
         if stamp:
             day = stamp.astimezone(calendar_zone).date()
             sent = f"[sent {day}] "
-            if when:
-                sent += period_hint(text, day)
         evidence.append(f"{sent}[{h.role} #{h.message_id}] {text}")
     weights = []
     for name, lines in [('L1 atoms', facts), ('L0 evidence', evidence), ('L2 scenes', scenes)]:

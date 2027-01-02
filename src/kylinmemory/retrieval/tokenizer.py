@@ -80,12 +80,17 @@ _ZH_QUERY_SPLIT = re.compile(
 )
 
 
+def segment_query(text):
+    """Shared Chinese grammatical boundaries, before generating bigrams."""
+    return text if text.isascii() else _ZH_QUERY_SPLIT.sub(" ", text)
+
+
 def query_terms(text, limit=24, *, stem=True):
     def collect(value):
         return dict.fromkeys(t for t in _tokens(value, stem=stem) if t not in _STOP and len(t) <= 128)
 
     raw = text[:4096]
-    segmented = raw if raw.isascii() else _ZH_QUERY_SPLIT.sub(" ", raw)
+    segmented = segment_query(raw)
     distinct = collect(segmented)
     if not distinct and segmented != raw:
         distinct = collect(raw)

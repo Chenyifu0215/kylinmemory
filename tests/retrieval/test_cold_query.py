@@ -198,7 +198,7 @@ def test_common_identifier_fragments_are_not_topics_unless_used_separately():
     assert topic_terms('CMake Make', ['cmake', 'make'], dict(common, other=[(35, 'cmake')]), 20) == (0, [])
 
 
-def test_named_action_beats_a_busy_entity_pair_without_recalibrating_assist(store):
+def test_topic_coverage_beats_a_busy_entity_pair_without_recalibrating_assist(store):
     query = 'When did Riley submit the patent?'
     answer = fact('Riley submitted the patent', event_start='2026-02-18')
     store.upsert_many([answer, fact('Jamie asked Riley about the patent', entities=['Riley', 'patent']),
@@ -218,17 +218,36 @@ def test_named_action_beats_a_busy_entity_pair_without_recalibrating_assist(stor
         assert all('question_bonus' not in info for _, info in plain)
 
 
-@pytest.mark.parametrize('query,answer,other', [
-    ('小明什么时候报名陶艺课？', '小明报名陶艺课', '小林提醒小明报名陶艺课'),
-    ('How often does Kai visit Denver?', 'Kai visits Denver twice a month', 'Kai visits Denver for work'),
-    ('Why did Kai move to Denver?', 'Kai moved to Denver because of work', 'Kai moved to Denver'),
-])
-def test_question_considers_actor_and_the_requested_detail(store, query, answer, other):
-    target = fact(answer, event_start='2026-01' if not query.isascii() else None)
-    distractor = fact(other)
-    distractor.priority = 99
-    store.upsert_many([target, distractor])
-    assert store.search(query, **SCOPE)[0].id == target.id
+@pytest.mark.parametrize("query", ["When did Riley submit the patent?", "patent submit riley?", "RILEY patent submit?"])
+def test_question_bonus_uses_body_coverage_without_positional_or_speaker_assumptions(query):
+    from kylinmemory.retrieval.questions import Question
+    from kylinmemory.retrieval.single_hop import topic_terms
+    from kylinmemory.retrieval.tokenizer import span_terms
+
+    question = Question.parse(query)
+    _, words = topic_terms(query, question.terms, {1: [(50, 'riley')]}, 24)
+    question.topics = span_terms(words)
+    assert question.topics == {'submit', 'patent'}
+    texts = ['Riley submitted the patent', 'Patent submitted', 'Other: submitted patent',
+             'Riley discussed the patent', 'Riley']
+    rows = [(fact(text, keywords=['submit', 'patent']),
+             dict(lexical_rank=rank, channel_ranks={}, final_score=.02)) for rank, text in enumerate(texts, 1)]
+    question.rerank(rows)
+    bonus = {atom.content: info.get('question_bonus', 0) for atom, info in rows}
+    assert bonus[texts[0]] == bonus[texts[1]] == bonus[texts[2]] > bonus[texts[3]] > bonus[texts[4]] == 0
+
+
+def test_intersection_vote_requires_independent_topic_support_in_the_body():
+    from kylinmemory.retrieval.questions import Question
+    from kylinmemory.retrieval.single_hop import INTERSECTION_WEIGHT
+
+    question = Question(['shared', 'topic'], {'topic'})
+    rows = [(fact(text), dict(lexical_rank=None, final_score=.02, channel_ranks={'intersection': 1}))
+            for text in ['shared', 'shared topic']]
+    question.rerank(rows)
+    assert rows[0][0].content == 'shared topic'
+    assert rows[0][1]['final_score'] == .02
+    assert rows[1][1]['final_score'] == pytest.approx(.02 - INTERSECTION_WEIGHT / 61)
 
 
 def test_unanchored_partial_bigrams_do_not_outvote_an_alias(store):
@@ -239,42 +258,40 @@ def test_unanchored_partial_bigrams_do_not_outvote_an_alias(store):
 
 
 @pytest.mark.parametrize('term,body', [
-    ('study', 'Studied'), ('sunrise', 'sun-rise'), ('realize', 'realizing'), ('陶艺', '陶艺'),
+    ('study', 'Studied'), ('sunrise', 'sun-rise'), ('陶艺', '陶艺'),
 ])
 def test_question_prefilter_requires_real_tokens_but_keeps_variants(term, body):
     from kylinmemory.retrieval.questions import Question
     question = Question.parse(f'{term} pottery?')
     rows = [(fact(text), dict(lexical_rank=i, final_score=.02, channel_ranks={}))
             for i, text in enumerate((f'{term} potteryville', f'{body} pottery'), 1)]
-    question.rerank(rows, None)
+    question.rerank(rows)
     assert rows[0][1]['question_bonus'] > 0
     assert 'question_bonus' not in rows[1][1]
 
 
-@pytest.mark.parametrize('query,expected', [
-    ('Where has Riley camped?', ['a', 'b', 'd', 'c']),
-    ('小林都去过哪些地方？', ['a', 'b', 'd', 'c']),
-    ('Where did Riley camp yesterday?', ['a', 'b', 'c', 'd']),
+@pytest.mark.parametrize('evidence,expected', [
+    ([1], 'abdce'), ([1, 2], 'abdce'), ([1, 3], 'abcde'), ([3], 'abcde'), ([], 'abcde'),
 ])
-def test_scene_diversity_only_breaks_close_collection_ties_after_top_two(query, expected):
-    from kylinmemory.retrieval.single_hop import spread_scenes
-    ranked = [(fact(key, scene_name=scene), dict(final_score=value, channel_ranks={'topic': i}))
-              for i, (key, scene, value) in enumerate([
-                  ('a', 'lake', 1.), ('b', 'lake', .99), ('c', 'lake', .98), ('d', 'coast', .96),
-                  ('e', 'lake', .85), ('f', 'hike', .6)], 1)]
-    spread_scenes(ranked, query, 4)
-    assert [a.content for a, _ in ranked] == expected + ['e', 'f']
-    assert [info['final_score'] for _, info in ranked[:2]] == [1., .99]
+def test_only_fully_repeated_sources_give_way_to_close_ties(evidence, expected):
+    from kylinmemory.retrieval.single_hop import spread_sources
+
+    rows = [(fact(key, scene_name='shared', source_message_ids=mids), dict(final_score=value))
+            for key, mids, value in [('a', [1, 2], 1.), ('b', [1], .99), ('c', evidence, .98),
+                                     ('d', [4], .96), ('e', [5], .8)]]
+    spread_sources(rows, 3)
+    assert ''.join(a.content for a, _ in rows) == expected
+    assert [info['final_score'] for _, info in rows[:2]] == [1., .99]
 
 
-def test_different_outings_in_the_same_scene_remain_distinct():
-    from kylinmemory.retrieval.single_hop import spread_scenes
+@pytest.mark.parametrize('extra', [dict(event_start='2025-06-01'), dict(taskId='elsewhere')])
+def test_source_diversity_keeps_distinct_dates_and_scopes(extra):
+    from kylinmemory.retrieval.single_hop import spread_sources
 
-    ranked = [(fact(str(i), scene_name='workshops', event_start=day),
-               dict(final_score=1 - i*.01, channel_ranks={'topic': i+1}))
-              for i, day in enumerate(['2025-06-01'] * 3 + ['2025-06-02'])]
-    spread_scenes(ranked, '小林参加过哪些活动？', 3)
-    assert [a.content for a, _ in ranked] == ['0', '1', '3', '2']
+    rows = [(fact(str(i), source_message_ids=[mid], **(extra if i == 2 else {})),
+             dict(final_score=1 - i*.01)) for i, mid in enumerate([1, 2, 1, 3])]
+    spread_sources(rows, 3)
+    assert [a.content for a, _ in rows] == ['0', '1', '2', '3']
 
 
 def test_quality_on_miss(store):

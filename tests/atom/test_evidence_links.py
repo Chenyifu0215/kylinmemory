@@ -15,7 +15,8 @@ SCOPE = dict(team_id="team", user_id="owner", agent_id="bot", task_id="")
 
 
 def record(content, mid, **kwargs):
-    return Atom.from_mapping(dict(content=content, type="fact", priority=80, source_message_ids=[mid],
+    # Appointments are ongoing tasks with mergeable scheduling details.
+    return Atom.from_mapping(dict(content=content, type="task", priority=80, source_message_ids=[mid],
                                   teamId="team", userId="owner", agentId="bot", **kwargs))
 
 

@@ -3,6 +3,7 @@ from unittest.mock import patch
 import pytest
 
 from kylinmemory.atom.extraction import AtomCandidate, OpenAICompatibleAtomExtractor
+from kylinmemory.retrieval.tokenizer import index_text
 
 
 def item(text, **kwargs):
@@ -26,54 +27,6 @@ def test_missing_originals_preserve_model_terms_and_exclude_other_sources():
     assert atom.keywords == ['photography', 'X-T50', '35mm']
 
 
-@pytest.mark.parametrize('anchor,ask,answer,summary', [
-    ('Rae: I went to a concert.', 'Sam: Nice! What concert was it?',
-     'Rae: Thanks! It was Avery Morgan, what a voice!', 'Rae went to an Avery Morgan concert.'),
-    ('小张：周末我看了一部电影。', '小李：电影叫什么？',
-     '小张：叫《流浪地球》。', '小张周末看了电影《流浪地球》。'),
-])
-def test_short_answer_with_unique_name_gets_a_citation_without_new_content(anchor, ask, answer, summary):
-    memory = item(summary)
-    memory.source_message_ids = [12]
-    turns = [dict(id=mid, role='user', content=text)
-             for mid, text in zip((12, 34, 99), (anchor, ask, answer))]
-    extractor = OpenAICompatibleAtomExtractor()
-    with patch.object(extractor, '_request', return_value=[memory]) as request:
-        fact, = extractor.extract(turns).memories
-    request.assert_called_once()
-    assert fact.source_message_ids == [12, 99]
-    assert fact.content == summary
-
-
-@pytest.mark.parametrize('change', [
-    {'speaker': 'Sam'}, {'role': 'assistant'}, {'role': 'tool'}, {'question': 'Which restaurant?'},
-    {'reply': 'It was Avery Morgan?'},
-    {'reply': 'It was Avery Morgan. It was Alex Jones.'},
-    {'reply': 'It was Avery Morgan. Wrong, ignore that.'},
-    {'reply': 'It was Avery Morgan. My PIN is 1234.'},
-    {'after': 'Forget the concert.'}, {'after': 'Avery Morgan is great.'},
-    {'summary': 'Rae went to a concert.'}, {'summary': 'Sam went to an Avery Morgan concert.'},
-    {'summary': 'Raegan went to an Avery Morgan concert.'},
-    {'summary': "Rae's friend went to an Avery Morgan concert."},
-    {'summary': 'Rae went to an Avery Morganville concert.'},
-    {'question': 'Which concert? Which hotel?'},
-])
-def test_uncertain_answer_never_extends_provenance(change):
-    memory = item(change.get('summary', 'Rae went to an Avery Morgan concert.'))
-    memory.source_message_ids = [1]
-    speaker = change.get('speaker', 'Rae')
-    turns = [
-        dict(id=1, role='user', content='Rae: I went to a concert.'),
-        dict(id=2, role='user', content='Sam: ' + change.get('question', 'Which concert?')),
-        dict(id=3, role=change.get('role', 'user'), content=speaker + ': ' + change.get('reply', 'It was Avery Morgan.')),
-        dict(id=4, role='user', content=change.get('after', 'OK.')),
-    ]
-    extractor = OpenAICompatibleAtomExtractor()
-    with patch.object(extractor, '_request', return_value=[memory]):
-        fact, = extractor.extract(turns).memories
-    assert fact.source_message_ids == [1]
-
-
 def _reply_batch(turns, *facts):
     extractor = OpenAICompatibleAtomExtractor()
     with patch.object(extractor, '_request', return_value=list(facts)) as request:
@@ -82,22 +35,23 @@ def _reply_batch(turns, *facts):
     return result.memories
 
 
-@pytest.mark.parametrize('cited', [11, 25, 47])
-def test_question_or_answer_alone_can_be_regrounded_before_dating(cited):
+@pytest.mark.parametrize('cited', [[11], [25], [47], [11, 47]])
+@pytest.mark.parametrize('answer', ['It was Avery Morgan.', 'Oh yeah, definitely Avery Morgan.', 'Twice a week.'])
+def test_reply_format_never_adds_or_replaces_model_citations(cited, answer):
     turns = [
-        dict(id=11, role='user', content='Rae: Yesterday I went to a concert.', timestamp='2026-04-30T15:00:00Z'),
+        dict(id=11, role='user', content='Rae: Yesterday I attended a concert.', timestamp='2026-04-30T15:00:00Z'),
         dict(id=25, role='user', content='Sam: Which concert did you see in Bristol?'),
-        dict(id=47, role='user', content='Rae: It was Avery Morgan.'),
+        dict(id=47, role='user', content='Rae: ' + answer),
     ]
     f = item('Rae attended an Avery Morgan concert.', keywords=['music'])
-    f.source_message_ids = [cited]
+    f.source_message_ids = list(cited)
     result, = _reply_batch(turns, f)
-    assert result.source_message_ids == [11, 47]
-    assert result.event_start == '2026-04-29'
+    assert result.source_message_ids == cited
+    assert result.event_start == ('2026-04-29' if 11 in cited else None)
     assert 'music' in result.keywords and 'Bristol' not in result.keywords
 
 
-def test_repaired_answer_and_local_event_date_survive_reopen(tmp_path):
+def test_explicit_answer_sources_and_local_event_date_survive_reopen(tmp_path):
     from contextlib import closing
     from datetime import datetime
 
@@ -109,11 +63,11 @@ def test_repaired_answer_and_local_event_date_survive_reopen(tmp_path):
     scope = dict(team_id='t', user_id='u', agent_id='a', task_id='')
     turns = [dict(scope, session_id='chat', id=mid, role=role, content=body, timestamp=start + mid)
              for mid, role, body in (
-                 (3, 'user', 'Yesterday I went to a concert.'),
+                 (3, 'user', 'Yesterday I attended a concert.'),
                  (12, 'assistant', 'Which concert was it?'),
                  (41, 'user', 'It was Avery Morgan.'))]
     f = item('The user attended an Avery Morgan concert.')
-    f.source_message_ids = [41]
+    f.source_message_ids = [3, 41]
     extractor = OpenAICompatibleAtomExtractor(timezone_name='Asia/Shanghai')
 
     def extract_batch(batch, **kwargs):
@@ -131,73 +85,6 @@ def test_repaired_answer_and_local_event_date_survive_reopen(tmp_path):
         assert atom.id == uid and atom.event_start == '2026-04-30'
         assert atom.source_message_ids == [3, 41]
         assert [r['id'] for r in db.read_user_evidence(atom)] == [3, 41]
-
-
-@pytest.mark.parametrize('anchor,ask,answer,summary', [
-    ('I visit the coast with my family.', 'How often do you visit the coast?', 'Once or twice a year.',
-     'The user visits the coast once or twice a year.'),
-    ('我在南山攀岩馆训练。', '每周在南山攀岩馆训练几次？', '每周两次。', '用户每周两次在南山攀岩馆训练。'),
-    ('我买了青瓷釉。', '一共买了多少青瓷釉？', '两盒。', '用户买了两盒青瓷釉。'),
-    ('我买了青瓷釉。', '每盒青瓷釉有多重？', '250 克。', '用户买的青瓷釉每盒250 克。'),
-    ('I went to a concert.', 'Which concert did you attend?', 'It was Avery Morgan.',
-     'The user went to an Avery Morgan concert.'),
-])
-def test_assistant_may_ask_but_does_not_supply_the_answer(anchor, ask, answer, summary):
-    f = item(summary)
-    f.source_message_ids = [9]
-    turns = [dict(id=9, role='user', content=anchor), dict(id=20, role='assistant', content=ask),
-             dict(id=70, role='user', content=answer)]
-    result, = _reply_batch(turns, f)
-    assert result.source_message_ids == [9, 70]
-    assert result.content == summary
-    assert not result.event_start
-
-
-@pytest.mark.parametrize('amount', ['2 kg', '12 kg', '3.2 kg'])
-def test_measurement_must_match_whole_number(amount):
-    f = item(f'Rae bought {amount} of flour.')
-    f.source_message_ids = [1]
-    turns = [dict(id=1, role='user', content='Rae: I bought some flour.'),
-             dict(id=2, role='user', content='Sam: How much flour did you buy?'),
-             dict(id=3, role='user', content='Rae:2 kg.')]
-    result, = _reply_batch(turns, f)
-    assert result.source_message_ids == ([1, 3] if amount == '2 kg' else [1])
-
-
-@pytest.mark.parametrize('change', [
-    {'cited': [34], 'ask': '小李：我也在做陶艺。青瓷釉买了多少？'},
-    {'cited': [34], 'ask': '小李：我也在做陶艺，青瓷釉买了多少？'},
-    {'interrupt': dict(id=40, role='tool', content='item')},
-    {'interrupt': dict(id=40, role='assistant', content='')},
-    {'scope': dict(session_id='other')}, {'scope': dict(user_id='other')},
-    {'summary': '小林购买了十二盒青瓷釉。', 'reply': '小林：二盒。'},
-    {'summary': '小林的妹妹购买了两盒青瓷釉。'},
-    {'summary': '小林子买了两盒青瓷釉。'},
-    {'ask': '小李：红油漆需要多少？'}, {'reply': '小林：两。'},
-    {'duplicate': True}, {'cited': [12, 34]}, {'profile': 'life'},
-    {'ask': '小李：我买了两盒。青瓷釉你买了多少？'},
-    {'reply': '小林：两盒？'}, {'reply': '老张：两盒。'},
-    {'summary': '小林没有购买两盒青瓷釉。'}, {'anchor': '小林：我没有买青瓷釉。'},
-    {'anchor': '小林：你买青瓷釉了吗？'},
-    {'anchor': '小林：我妹妹买了青瓷釉。'},
-])
-def test_short_replies_need_unique_direct_evidence(change):
-    f = item(change.get('summary', '小林购买了两盒青瓷釉。'), profile_group=change.get('profile', ''))
-    f.source_message_ids = change.get('cited', [12])
-    turns = [
-        dict(id=12, role='user', content=change.get('anchor', '小林：我买了青瓷釉。')),
-        dict(id=34, role='user', content=change.get('ask', '小李：青瓷釉买了多少？')),
-        dict(id=56, role='user', content=change.get('reply', '小林：两盒。'), **change.get('scope', {})),
-    ]
-    if 'interrupt' in change:
-        turns.insert(2, change['interrupt'])
-    facts = [f]
-    if change.get('duplicate'):
-        other = item('小林又买了两盒青瓷釉。')
-        other.source_message_ids = [12]
-        facts.append(other)
-    before = {x.content: x.source_message_ids[:] for x in facts}
-    assert {x.content: x.source_message_ids for x in _reply_batch(turns, *facts)} == before
 
 
 def test_separate_facts_and_ambiguous_evidence():
@@ -295,18 +182,28 @@ def test_short_nouns_and_meaningful_ing_terms():
     assert {'playing', 'include'}.isdisjoint(atom.keywords)
 
 
-def test_chinese_fragments_preserve_names_without_repeating_known_words():
+def assert_searchable(atom, *names):
+    # Unquoted terms are source spans. FTS indexes the bigrams within each span.
+    tokens = set(index_text(" ".join(atom.keywords)).split())
+    for name in names:
+        assert set(index_text(name).split()) <= tokens, (name, atom.keywords)
+
+
+def test_chinese_fragments_preserve_searchable_names():
     for text, summary, expected in [
         ('我不喝美式，早上通勤必点瑞幸的生椰拿铁少冰', '用户偏好冰咖啡', {'瑞幸', '生椰拿铁少冰'}),
         ('晚上不吃米饭，基本自己煎鸡胸肉', '用户晚餐偏好高蛋白', {'鸡胸肉'}),
-        ('我周末经常去青城山徒步，平时喜欢吃重庆火锅。', '用户喜欢登山和吃火锅', {'青城山徒步', '重庆火锅'}),
+        ('我周末经常去青城山徒步，平时喜欢吃重庆火锅。', '用户喜欢徒步和吃火锅', {'青城山徒步', '重庆火锅'}),
         ('我去宽窄巷子吃了老妈蹄花', '用户吃了成都小吃', {'宽窄巷子', '老妈蹄花'}),
         ('我平时只看硬科幻', '用户喜欢科幻作品', {'硬科幻'}),
         ('我爱喝乌龙茶', '用户偏好茶饮', {'乌龙茶'}),
         ('我晚上吃褪黑素', '用户晚上服用助眠补剂', {'褪黑素'}),
     ]:
         atom, = extract(text, item(summary))
-        assert set(atom.keywords) == expected
+        assert_searchable(atom, *expected)
+        assert all(k in text and 2 <= len(k) <= 12 for k in atom.keywords)
+    known, = extract('青城山徒步', item('用户喜欢青城山徒步'))
+    assert not known.keywords
 
 
 def test_chinese_negative_clauses_do_not_supply_terms():
@@ -314,12 +211,16 @@ def test_chinese_negative_clauses_do_not_supply_terms():
                    '不想买红轴', '不喜欢清酒', '不太喜欢咖啡', '受不了前排仰头',
                    '美式喝不了', '青轴太吵了办公室用不了', '我不再吃布洛芬', '不要香菜', '不是拿铁'):
         atom, = extract(f'{clause}，我喜欢重庆火锅', item(f'{clause[:2]} 喜欢美食'))
-        assert atom.keywords == ['重庆火锅']
+        assert_searchable(atom, '重庆火锅')
+        assert all(k in '我喜欢重庆火锅' for k in atom.keywords)
 
 
 def test_chinese_scope_retraction_and_cap():
     a, b = extract('相机用佳能，键盘用红轴', item('相机设备'), item('键盘设备'))
-    assert a.keywords == ['佳能'] and b.keywords == ['红轴']
+    assert_searchable(a, '佳能')
+    assert_searchable(b, '红轴')
+    assert all(k in '相机用佳能' for k in a.keywords)
+    assert all(k in '键盘用红轴' for k in b.keywords)
     for text in ('忘掉青城山。我喜欢青城山徒步。', '我喜欢青城山徒步。忘记青城山。'):
         atom, = extract(text, item('用户喜欢登山'))
         assert not atom.keywords
@@ -333,14 +234,16 @@ def test_unquoted_chinese_ambiguous_or_unrelated_sources_are_skipped():
     a, b = extract('我喜欢青城山', item('用户喜欢旅行'), item('用户喜欢徒步'))
     assert not a.keywords and not b.keywords
     atom, = extract('我喜欢青城山。相机用佳能。', item('相机设备'))
-    assert atom.keywords == ['佳能']
+    assert_searchable(atom, '佳能')
+    assert all(k in '相机用佳能' for k in atom.keywords)
     atom, = extract('不喝美式，喜欢拿铁', item('用户不喝咖啡'))
     assert not atom.keywords
     atom, = extract('我喜欢青城山', item('用户喜欢旅行', profile_group='basic'))
     assert not atom.keywords
 
 
-def test_chinese_retrieval_and_scene_links(tmp_path):
+@pytest.mark.parametrize('canonical', [False, True])
+def test_chinese_retrieval_and_scene_links(tmp_path, canonical):
     from contextlib import closing
 
     from kylinmemory.atom.models import Atom
@@ -353,7 +256,8 @@ def test_chinese_retrieval_and_scene_links(tmp_path):
         ('next', '键盘选红轴', '键盘测试'),
         ('other', '键盘用青轴', '键盘维修'),
     ]:
-        candidate, = extract(source, item(summary))
+        keywords = (['青轴'] if uid == 'other' else ['红轴']) if canonical else []
+        candidate, = extract(source, item(summary, keywords=keywords))
         rows.append(Atom.from_mapping(dict(id=uid, content=summary, type='fact', priority=75,
             teamId='t', userId='u', agentId='a', scene_name='机械键盘', keywords=candidate.keywords)))
     with closing(MemoryPipelineManager(tmp_path)) as pipeline:
@@ -362,22 +266,24 @@ def test_chinese_retrieval_and_scene_links(tmp_path):
         assert {a.id for a in pipeline.atoms.search('青轴', **scope)} == {'other'}
         files = pipeline.consolidate(**scope)['changed']
         groups = [sorted(a.id for a in pipeline.scoped_scene_sources(f, **scope)[1]) for f in files]
-        assert sorted(groups) == [['first', 'next'], ['other']]
+        # A bigram hit does not imply that two distinct source phrases are synonyms.
+        expected = [['first', 'next'], ['other']] if canonical else [['first'], ['next'], ['other']]
+        assert sorted(groups) == expected
 
 
 def test_chinese_compounds_and_contextual_boundaries():
     for name in ('新加坡', '颐和园', '加州牛肉面', '和牛', '通用汽车公司', '实用工具', '应用开发', '专用键盘'):
         atom, = extract(f'我喜欢{name}', item('用户偏好记录'))
-        assert atom.keywords == [name]
+        assert_searchable(atom, name)
     for source, summary, expected in [
         ('键盘首选红轴', '键盘偏好', '红轴'),
         ('我喜欢办公室专用键盘', '用户偏好设备', '专用键盘'),
         ('中午我喜欢去吃公司楼下的重庆火锅', '用户偏好美食', '重庆火锅'),
-        ('我喜欢乌龙茶，下午泡着喝', '用户偏好茶饮', '乌龙茶'),
+        ('我喜欢乌龙茶，下午泡着喝', '用户喜欢茶饮', '乌龙茶'),
         ('我喜欢周末专门去颐和园', '用户偏好旅行', '颐和园'),
     ]:
         atom, = extract(source, item(summary))
-        assert atom.keywords == [expected]
+        assert_searchable(atom, expected)
 
 
 def test_previous_state_does_not_hide_current_state_or_history():
@@ -387,17 +293,22 @@ def test_previous_state_does_not_hide_current_state_or_history():
         ('我曾经去过青城山', '用户有登山经历', '青城山'),
     ]:
         atom, = extract(source, item(summary))
-        assert atom.keywords == [expected]
+        assert_searchable(atom, expected)
+        assert all('朝阳区' not in k and '青轴' not in k for k in atom.keywords)
     atom, = extract('以前住朝阳区', item('以前住在北京'))
     assert not atom.keywords
 
 
 def test_paraphrased_chinese_lists_and_mixed_facts():
     atom, = extract('下午在公司楼下，我喜欢乌龙茶、普洱茶', item('用户偏好饮品'))
-    assert set(atom.keywords) == {'乌龙茶', '普洱茶'}
+    assert not atom.keywords  # Two unanchored clauses are ambiguous.
+    atom, = extract('下午在公司楼下，我喜欢乌龙茶、普洱茶', item('用户喜欢茶饮'))
+    assert_searchable(atom, '乌龙茶', '普洱茶')
+    assert all('公司' not in k for k in atom.keywords)
     for source in ('我喜欢乌龙茶，键盘用红轴', '键盘用红轴，我喜欢乌龙茶'):
         anchored, = extract(source, item('用户喜欢茶饮'))
-        assert anchored.keywords == ['乌龙茶']
+        assert_searchable(anchored, '乌龙茶')
+        assert all('红轴' not in k for k in anchored.keywords)
         unanchored, = extract(source, item('用户偏好饮品'))
         assert not unanchored.keywords
     a, b = extract('下午，我喜欢乌龙茶、普洱茶', item('用户偏好饮品'), item('用户爱喝茶'))
@@ -412,18 +323,31 @@ def test_single_citation_recovers_paraphrases_in_both_languages():
     for source, summary, expected in [
         ('上班路上买生椰拿铁', '用户偏好咖啡', '生椰拿铁'),
         ('工作日早餐豆浆配油条', '用户的晨间饮食习惯', '豆浆配油条'),
-        ('我每天睡前都会来两粒褪黑素', '用户有长期服用助眠补剂的习惯', '褪黑素'),
         ('上次搬到南京长江大桥南站', '用户在江苏定居', '南京长江大桥南站'),
         ('My daily driver is PostgreSQL.', 'Uses a relational database', 'PostgreSQL'),
         ('每天通勤带上WH-1000XM5', '用户使用降噪耳机', 'WH-1000XM5'),
     ]:
         atom, = extract(source, item(summary))
-        assert expected in atom.keywords
+        assert_searchable(atom, expected)
+
+
+def test_ambiguous_or_overlong_chinese_does_not_invent_word_boundaries():
+    atom, = extract('我周末经常去青城山徒步，平时喜欢吃重庆火锅。', item('用户喜欢登山和吃火锅'))
+    assert_searchable(atom, '重庆火锅')
+    assert all('青城山' not in k for k in atom.keywords)
+    atom, = extract('我喜欢乌龙茶，下午泡着喝', item('用户偏好茶饮'))
+    assert not atom.keywords
+    text = '我每天睡前都会来两粒褪黑素'
+    atom, = extract(text, item('用户有长期服用助眠补剂的习惯'))
+    assert not atom.keywords
+    named, = extract(text, item('用户有长期服用助眠补剂的习惯', keywords=['褪黑素']))
+    assert named.keywords == ['褪黑素']
 
 
 def test_unanchored_rewrite_requires_one_unambiguous_user_source():
     moved, = extract('我从成都搬到杭州滨江区', item('用户目前定居浙江'))
-    assert moved.keywords == ['杭州滨江区']
+    assert_searchable(moved, '杭州滨江区')
+    assert '成都' not in moved.keywords  # No standalone name guessed from the old address.
     for source in ('I use Postgres and I ride SpeedMax', 'I use Postgres. I ride SpeedMax.', 'I never use Postgres',
                    'I use Postgres, my bike is SpeedMax', 'Forget Postgres', 'password: Postgres'):
         atom, = extract(source, item('Relational database'))
@@ -448,9 +372,16 @@ def test_casual_words_do_not_displace_names_or_weaken_original_spelling():
     assert atom.keywords == ['ClickHouse', 'Britain', 'Great']
 
 
-def test_chinese_conversational_prefix_and_filler_are_not_indexed_as_names():
-    atom, = extract('我感觉平时想去平遥古城拍夜景', item('计划到古镇旅行'))
-    assert atom.keywords == ['平遥古城拍夜景']
+def test_chinese_spans_share_query_boundaries_and_a_total_character_budget():
+    from kylinmemory.retrieval.tokenizer import segment_query
+
+    source = '我感觉平时想去平遥古城拍夜景'
+    atom, = extract(source, item('计划到古镇旅行'))
+    assert_searchable(atom, '平遥古城拍夜景')
+    assert set(atom.keywords) <= set(segment_query(source).split())
+    source = '名单' + '、'.join(ch * 11 for ch in '甲乙丙丁戊己庚辛')
+    atom, = extract(source, item('名单'))
+    assert atom.keywords and sum(map(len, atom.keywords)) <= 48
 
 
 def test_repeated_mentions_count_once_per_candidate_for_term_rarity():

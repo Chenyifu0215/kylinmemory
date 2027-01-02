@@ -114,7 +114,8 @@ def test_assist_fuses_both_lists_instead_of_overwriting_the_local_tail():
     assert [a.id for a, _ in fuse_rewrite(hits('abcde'), hits('uvwxy'), 5)] == ['a', 'u', 'v', 'b', 'w']
     assert [a.id for a, _ in fuse_rewrite(hits('abcde'), hits('uvwxy'), 5, multi_hop=True)] == list('auvwx')
     only_name = [(record(k, 'Kai went hiking', 'fact', 80), {}) for k in 'abcde']
-    question = Question.parse('What instrument does Kai play?')
+    # Candidate generation has already removed the high-degree entity.
+    question = Question(['instrument', 'kai', 'play'], {'instrument', 'play'})
     assert [a.id for a, _ in fuse_rewrite(only_name, hits('uvwxy'), 5, question=question)] == list('auvwx')
 
 

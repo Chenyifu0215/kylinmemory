@@ -35,7 +35,7 @@ def fuse_rewrite(local, rewritten, limit, *, question=None, multi_hop=False):
     if not local:
         return rewritten[:limit]
     winner = local[0][0].id
-    topics = question.topics if question and question.name else set()
+    topics = question.topics if question else set()
     # Insert rewrites first: a tie for the only free slot should try the
     # synonym. A person-only hit can fill spare space but gets no extra vote.
     pool, votes = {}, {}

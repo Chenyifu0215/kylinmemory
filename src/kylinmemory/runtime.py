@@ -12,9 +12,9 @@ from typing import Callable
 
 from kylinmemory.common.config import DEFAULT_CONFIG, get_hermes_home, load_config, merge_config, normalize_config, runtime_context
 from kylinmemory.memory.manager import MemoryManager
-from kylinmemory.retrieval.qa_evidence import answer_context
 from kylinmemory.conversation.evidence import MemoryDB
 from kylinmemory.conversation.storage import SessionDB
+from kylinmemory.security.context_fence import build_memory_context_block
 
 
 def scoped(method):
@@ -271,7 +271,8 @@ class MemorySystem:
             recall = self.provider.prefetch(query, session_id=self.session_id, multi_hop=True)
         else:
             recall = self.manager.prefetch_all(query, session_id=self.session_id)
-        return {'system': static, 'recall': recall, 'request_context': answer_context(query, recall)}
+        context = build_memory_context_block(recall, authority='informational')
+        return {'system': static, 'recall': recall, 'request_context': context}
 
     @scoped
     def recall(self, query: str, *, limit: int | None = None, as_of: str | None = None,

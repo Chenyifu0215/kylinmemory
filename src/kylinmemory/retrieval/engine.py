@@ -12,7 +12,7 @@ from . import graph, single_hop
 from .assist import expand_query_with_llm, fuse_rewrite, is_low_confidence, weak_query_evidence
 from .channels import L0Hit
 from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
-from .qa_evidence import prioritize_sources, question_anchors, quoted_detail
+from .qa_evidence import independent_source, prioritize_sources, question_anchors
 from .questions import Question
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
 from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
@@ -364,7 +364,7 @@ class RetrievalEngine:
                     session_id=session_id, limit=3, as_of=scope['valid_at'], topics=question.topics)
                 return self._current_evidence(rows, scope)
 
-            independent = question.independent_source(hits, load_independent)
+            independent = independent_source(query, question.topics, hits, load_independent)
         # Resolve pairs once, after all direct evidence is known. Context
         # expansion must never create extra lexical votes.
         if raw and _qa:
@@ -422,23 +422,18 @@ class RetrievalEngine:
         if not current or len(selected) >= limit:
             return selected
         seen = {h.content for h in selected if h.role == 'user'}
-        detail = quoted_detail(query, atoms, grouped, seen)
-        if detail:
-            selected.append(detail)
-            seen.add(detail.content)
-        if len(selected) < limit:
-            # In a transcript two successive user rows can be different speakers.
-            # Only give a question's immediate follow-up priority in spare slots.
-            questions = question_anchors(grouped, question.topics if question else ())
-            neighbors = db.read_adjacent_user_evidence(
-                [h.message_id for h in current[:3]], questions=questions,
-                **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
-            for row in self._current_evidence(neighbors, scope):
-                if row.content not in seen:
-                    selected.append(row)
-                    seen.add(row.content)
-                    if len(selected) == limit:
-                        break
+        # In a transcript two successive user rows can be different speakers.
+        # Only give a question's immediate follow-up priority in spare slots.
+        questions = question_anchors(grouped, question.topics if question else ())
+        neighbors = db.read_adjacent_user_evidence(
+            [h.message_id for h in current[:3]], questions=questions,
+            **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
+        for row in self._current_evidence(neighbors, scope):
+            if row.content not in seen:
+                selected.append(row)
+                seen.add(row.content)
+                if len(selected) == limit:
+                    break
         return selected
 
     def _learn(self, query, atom):
@@ -457,7 +452,7 @@ class RetrievalEngine:
         except Exception:
             logger.debug("Skipping optional retrieval keyword update")
 
-    def _candidates(self, query, terms, scope, cue, pool, size, multi, now, quality, supplement):
+    def _candidates(self, query, terms, scope, cue, pool, size, multi, now, quality, supplement, question):
         store = self.store
         where, args = _filters(scope)
 
@@ -533,9 +528,12 @@ class RetrievalEngine:
                     degree <= _DISTINCTIVE_ENTITY_MAX
                     for mentions in matches.values() for degree, _ in mentions)
                 common, topical = 0, []
-                if hub and supplement and not multi and len(fts) == pool:
+                probe = hub and supplement and not multi and len(fts) == pool
+                if question or probe:
                     common, topic = single_hop.topic_terms(query, terms, matches, pool)
-                    if topic:
+                    if question and common:
+                        question.topics = span_terms(topic)
+                    if probe and topic:
                         topical = strict_hits if len(strict_hits) == pool else lexical(False, topic)
                         yield 'topic', 1., topical
                 if quality['matched_entity_count'] >= 2:
@@ -634,7 +632,8 @@ class RetrievalEngine:
         with self.store._lock:
             if self.store._closed:
                 return []
-            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now, quality, supplement):
+            for channel in self._candidates(query, terms, scope, cue, pool, size, multi, now,
+                                            quality, supplement, question):
                 vote(*channel)
             if evidence:
                 vote('source', .8, self._sources(evidence, scope, pool))
@@ -664,7 +663,7 @@ class RetrievalEngine:
                         loaded[atom.id] = atom
             candidates = {uid: loaded.get(uid) if uid in local_ids else external.get(uid)
                           for uid in selected}
-            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms, query, question)
+            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms, supplement, question)
 
         hits = finish()
         if deferred and len(hits) < size:
@@ -773,7 +772,7 @@ class RetrievalEngine:
                     hits.append(proposal)
                     return
 
-    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms, query, question):
+    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms, supplement, question):
         ranked = []
         coverage = span_scores(candidates, span_terms(terms))
         for uid, atom in candidates.items():
@@ -800,10 +799,10 @@ class RetrievalEngine:
                 info['final_score'] += .20 / 61
             ranked.append((atom, info))
         ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))
-        if not multi:
+        if not multi and supplement:
             if question:
-                question.rerank(ranked, cue)
-            single_hop.spread_scenes(ranked, query, size, self.store.calendar_zone)
+                question.rerank(ranked)
+            single_hop.spread_sources(ranked, size)
         threshold = float(self.store.retrieval.get('dedup_threshold', .9))
         hits = []
         for candidate in deduplicate_atoms(ranked, threshold):

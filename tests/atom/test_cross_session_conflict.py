@@ -19,7 +19,7 @@ def test_conflict_search_across_sessions(tmp_path, enabled, action):
         def store(session, place, task=""):
             content = f"Current residence {place}"
             return pipeline.persist_candidates(
-                [{"type": "fact", "content": content, "priority": 80}],
+                [{"type": "persona", "content": content, "priority": 80}],
                 [{"id": 1, "role": "user", "content": content}],
                 session_id=session, user_id="u", agent_id="a", team_id="t", task_id=task,
             )["written"][0]
@@ -115,7 +115,7 @@ def test_separate_visits_survive_conflict_resolution(tmp_path, action):
         pipeline.close(flush=False)
 
 
-def test_new_evidence_can_reclassify_fact_as_task(tmp_path):
+def test_task_does_not_overwrite_prior_event_without_correction(tmp_path):
     pipeline = MemoryPipelineManager(tmp_path)
     try:
         def write(session, kind, text, metadata):
@@ -134,7 +134,7 @@ def test_new_evidence_can_reclassify_fact_as_task(tmp_path):
         assert new.type == "task" and new.metadata == {"status": "todo"}
         assert new.source_message_ids == [2]
         previous = pipeline.atoms.get(old.id)
-        assert previous.type == "fact" and previous.superseded_by == new.id
+        assert previous.type == "fact" and previous.superseded_by is None
         assert previous.source_message_ids == [1]
     finally:
         pipeline.close(flush=False)

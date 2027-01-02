@@ -1,9 +1,7 @@
 """Bounded entity, topic and scene evidence for a single retrieval pass."""
 from collections import defaultdict
-from datetime import timezone
 from math import log2
 import json
-import re
 
 from kylinmemory.scene.timing import compatible_periods, event_period, event_times
 from .graph import _relevance
@@ -11,9 +9,6 @@ from .tokenizer import build_fts_match, independent_terms, search_terms
 
 
 INTERSECTION_WEIGHT = .85
-_COLLECTION = re.compile(
-    r"\b(?:both|how many|where (?:has|have)|what are|(?:what|which) (?!does\b)[a-z]{3,}s)\b"
-    r"|哪些|哪几|分别|各自|列出|多少种|都(?:有|去过|做过|用过|参加过)", re.I)
 
 
 def topic_terms(query, terms, matches, pool):
@@ -27,32 +22,23 @@ def topic_terms(query, terms, matches, pool):
     return len(common), independent_terms(query, terms, common)
 
 
-def spread_scenes(ranked, query, size, calendar_zone=timezone.utc):
-    """Let comparable evidence from distinct events compete for collection questions."""
-    if size < 3 or len(ranked) < 3 or not _COLLECTION.search(query):
+def spread_sources(ranked, size):
+    """Break close ties after the first two hits in favor of unseen L0 evidence."""
+    if size < 3 or len(ranked) < 4:
         return
-    seen = {}
-    distinct = 0
-    repeats = []
+    seen = defaultdict(set)
+    changed = False
     for pos, (atom, info) in enumerate(ranked):
-        if not atom.scene_name or 'topic' not in info['channel_ranks']:
+        if not atom.source_message_ids:
             continue
-        scene = atom.teamId, atom.userId, atom.agentId, atom.taskId, atom.scene_name
-        period = event_period(atom.event_start, atom.event_end, calendar_zone)
-        # Different recorded dates can describe different outings under
-        # one scene name. Without dates fall back to the scene itself.
-        if scene not in seen or (period and seen[scene] and period not in seen[scene]):
-            distinct += 1
-        elif pos >= 2:
-            repeats.append(info)
-        dates = seen.setdefault(scene, set())
-        if period:
-            dates.add(period)
-    if not repeats or distinct < 2:
-        return
-    for info in repeats:
-        info['final_score'] *= .90
-    ranked.sort(key=lambda pair: (-pair[1]['final_score'], pair[0].id))
+        key = atom.teamId, atom.userId, atom.agentId, atom.taskId, atom.event_start, atom.event_end
+        prior = seen[key]
+        if pos >= 2 and prior.issuperset(atom.source_message_ids):
+            info['final_score'] *= .95
+            changed = True
+        prior.update(atom.source_message_ids)
+    if changed:
+        ranked.sort(key=lambda pair: (-pair[1]['final_score'], pair[0].id))
 
 
 def explicit_neighbors(conn, seeds, at, filters, limit):

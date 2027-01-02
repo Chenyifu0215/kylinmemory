@@ -21,7 +21,21 @@ from tempfile import TemporaryDirectory
 from kylinmemory import MemorySystem
 from kylinmemory.llm.client import resolve_runtime
 from kylinmemory.retrieval.packer import pack_context
-from kylinmemory.retrieval.qa_evidence import answer_context
+from kylinmemory.retrieval.qa_evidence import time_question
+from kylinmemory.security.context_fence import build_memory_context_block
+
+
+def answer_context(query, recall):
+    """Put evaluation-only answer instructions outside the untrusted memory block."""
+    block = build_memory_context_block(recall, authority='informational')
+    if not block or not time_question(query):
+        return block
+    # Keep the fixed answer format outside the untrusted evidence. Never
+    # interpolate text from the question, archive or provider here.
+    return block + (
+        "\n\nAnswer with an explicit calendar date or range. Match the requested person, event "
+        "and period. Use the L1 event date or resolve relative wording using the same quote's "
+        "[sent] date. Preserve year, month or week precision. If unclear, say so.")
 
 
 @dataclass
