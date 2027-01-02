@@ -36,6 +36,11 @@ def apply(manager, new, targets, action, **decision):
     ("用户带年糕去医院", "用户带年糕去散步"),
     ("Caroline completed the Boston marathon", "Caroline completed another Boston marathon"),
     ("用户的母亲住在杭州", "用户的父亲住在北京"),
+    ("用户的姐姐住在杭州", "用户的哥哥住在深圳"),
+    ("用户参加了心理健康慈善跑", "用户参加了心理健康慈善讲座"),
+    ("Caroline attended a mental health charity race", "Caroline attended a mental health charity lecture"),
+    ("My older sister lives in Denver", "My younger sister lives in Toronto"),
+    ("Melanie: My brother lives in Seattle", "Melanie: My sister lives in Seattle"),
     ("Caroline's mother lives in Denver", "Caroline's father lives in Denver"),
     ("用户的猫叫年糕", "用户的狗叫年糕"),
     ("Project Apollo uses port 1234", "Project Gemini uses port 1234"),
@@ -65,6 +70,8 @@ def test_distinct_and_uncertain_dates_do_not_collapse(pipeline, action, start, p
     ("用户的猫叫年糕", "用户的猫改名为团子"),
     ("Caroline lives in Seattle", "Caroline now lives in Toronto"),
     ("Caroline lives in Seattle", "Caroline moved to Toronto"),
+    ("User works at Microsoft", "User switched employers and now works at Google"),
+    ("User prefers to be called John.", "User prefers to be called James."),
     ("Caroline has a pet named Mochi", "Caroline renamed her pet to Tiger"),
     ("当前服务端口是 1234", "当前服务端口改为 5678"),
 ])
@@ -81,6 +88,45 @@ def test_explicit_date_correction(pipeline):
     new = fact("Caroline corrected the date she visited the local museum", 2, event_start="2025-05-02")
     result, = apply(pipeline, new, [old], "update")
     assert result.event_start == "2025-05-02" and pipeline.atoms.get(old.id).superseded_by == result.id
+
+
+@pytest.mark.parametrize("before,after", [
+    ("用户的默认包管理器是 npm", "用户的默认包管理器换成了 pnpm"),
+    ("用户住在杭州", "用户现在住在深圳"),
+    ("用户的姐姐住在杭州", "用户的姐姐搬到上海"),
+    ("User lives in Seattle", "User now lives in Toronto"),
+    ("User works at Microsoft", "User now works at Google"),
+])
+@pytest.mark.parametrize("prior_date", [None, "2024-05-12"])
+def test_dated_state_transition_is_update_only(pipeline, before, after, prior_date):
+    old = pipeline.atoms.upsert(replace(fact(before, 1, event_start=prior_date), type="persona"))
+    new = replace(fact(after, 2, event_start="2025-06-01"), type="persona")
+    assert old in pipeline._conflict_candidates(new)
+    for action in ("merge", "skip"):
+        separate, = apply(pipeline, replace(new, id=action), [old], action, merged_content=after)
+        assert separate.source_message_ids == [2] and pipeline.atoms.get(old.id) == old
+    updated, = apply(pipeline, new, [old], "update", merged_content=after)
+    assert updated.source_message_ids == [2]
+    assert updated.event_start == "2025-06-01"
+    assert pipeline.atoms.get(old.id).superseded_by == updated.id
+
+
+@pytest.mark.parametrize("before,after,old_date,new_date", [
+    ("User lives in Seattle", "User now lives in Toronto", "2025-08", "2025-07-01"),
+    ("User lives in Seattle", "User now lives in Toronto", "2025", "2025-06"),
+    ("用户住在杭州", "用户现在住在深圳", "2025-08", None),
+    ("用户住在杭州", "用户打算搬到深圳", None, "2025-06-01"),
+    ("用户的默认包管理器是 npm", "用户计划改为 pnpm 作为默认包管理器", None, "2025-06-01"),
+    ("用户的默认包管理器是 npm", "用户的默认包管理器改成 pnpm", "2025-08", "2025-06-01"),
+    ("用户住在杭州", "用户的姐姐搬到深圳", None, "2025-06-01"),
+    ("用户参加了读书会", "用户现在参加了读书会", None, "2025-06-01"),
+])
+def test_date_guard_still_blocks_ambiguous_states_and_events(pipeline, before, after, old_date, new_date):
+    old = pipeline.atoms.upsert(fact(before, 1, event_start=old_date))
+    new = fact(after, 2, event_start=new_date)
+    assert not pipeline._conflict_candidates(new)
+    saved, = apply(pipeline, new, [old], "update", merged_content=after)
+    assert saved.content == after and pipeline.atoms.get(old.id) == old
 
 
 def test_replacement_cannot_use_stale_or_unrelated_text(pipeline):

@@ -46,13 +46,53 @@ def test_question_and_reply_stay_together_without_becoming_facts(store, query):
     say(db, 10, "assistant", "ERR_319 FOREIGN", user_id="bob")
     hits, raw = store.engine.qa_bundle(query, **TENANT)
     assert not hits
-    assert [(h.message_id, h.role) for h in raw[:2]] == [(2, "user"), (8, "assistant")]
+    if query == "ERR_319":
+        # A direct lookup prioritizes matching user text.
+        assert [h.message_id for h in raw] == [4, 2, 8]
+    else:
+        assert [(h.message_id, h.role) for h in raw[:2]] == [(2, "user"), (8, "assistant")]
     assert all(h.message_id in (2, 4, 8) for h in raw)
     assert db.read_user_evidence(fact(8, "not a user statement")) == []
     packed = pack_context(hits, query=query, l0_hits=raw)
     assert "[assistant #8] Try ERR_319" in packed and "[user #2]" in packed
     assert "OTHER TASK" not in packed and "FOREIGN" not in packed
     assert not store.list_scoped(team_id="t", user_id="alice")
+
+
+def test_user_hit_survives_competing_assistant_pair_and_l1_sources(store):
+    db = store.l0_db
+    say(db, 1, "user", "My Arbor discount was 10%")
+    say(db, 2, "user", "Plan my trip")
+    say(db, 3, "assistant", "Check the Arbor discount for hotels")
+    for i in range(4, 8):
+        say(db, i, "user", f"Reference number {i}")
+    store.upsert(Atom.from_mapping(dict(fact(4, "Arbor discount information").as_dict(),
+                                         source_message_ids=[4, 5, 6, 7])))
+    q = "Arbor discount"
+    for _ in range(2):
+        # The runtime and QA use different budgets even for an identical query.
+        opts = dict(TENANT, exact_scope=True, limit=10, l0_limit=5)
+        assert [h.message_id for h in store.search_bundle(q, **opts)[1]] == [1, 2, 3]
+        hits, rows = store.engine.qa_bundle(q, **TENANT)
+        assert [h.message_id for h in rows] == [1, 4, 5, 6, 7]
+        assert "10%" in pack_context(hits, query=q, l0_hits=rows)
+    assert [h.message_id for h in store.search_bundle(q, **dict(opts, l0_limit=2))[1]] == [1]
+    assert [h.message_id for h in store.search_bundle(q, **dict(opts, l0_limit=1))[1]] == [1]
+
+
+def test_only_complete_reply_pairs_fill_spare_qa_slots(store):
+    db = store.l0_db
+    say(db, 1, "user", "A separate question")
+    say(db, 2, "assistant", "The museum has a Saturn model")
+    for i in range(3, 7):
+        say(db, i, "user", f"Saturn telescope observation {i}")
+    # Four directly relevant user messages leave no space for an unrelated pair.
+    rows = store.engine.qa_bundle("Saturn", **TENANT)[1]
+    assert {h.message_id for h in rows} == {3, 4, 5, 6}
+    # Asking for the old reply reverses that allocation.
+    rows = store.engine.qa_bundle("What did you say about Saturn?", **TENANT)[1]
+    assert [h.message_id for h in rows[:2]] == [1, 2]
+    assert len(rows) == 5
 
 
 def test_never_match_the_reply_to_a_different_question(store):
