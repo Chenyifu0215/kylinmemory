@@ -8,10 +8,35 @@ from kylinmemory.atom.models import Atom
 from kylinmemory.atom.storage import AtomStore
 from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.conversation.evidence import MemoryDB
+from kylinmemory.retrieval.channels import L0Hit
 from kylinmemory.retrieval.packer import pack_context
+from kylinmemory.retrieval.qa_evidence import attributed_text, has_quantity, question_anchors
 
 TENANT = dict(team_id="t", user_id="alice", agent_id="bot", task_id="")
 START = 1700000000000
+
+
+def test_named_speaker_does_not_own_the_listeners_actions():
+    assert not attributed_text("Riley: Did you try pottery?", "riley")
+    assert not attributed_text("Sam: I tried pottery.", "riley")
+    assert attributed_text("Riley: I did pottery. Did you hike?", "riley") == "Riley: I did pottery."
+    assert attributed_text("小李：我去爬山了。你参加陶艺课吗？", "小李") == "小李：我去爬山了。"
+
+
+def test_followups_prioritize_question_not_small_talk():
+    groups = [[L0Hit(i, 's', 'user', text, i, 0.)] for i, text in enumerate((
+        'Riley: Pottery sounds great! What did you eat?',
+        'Sam: Really? Which pottery class?',
+    ), 1)]
+    assert question_anchors(groups, {'pottery'}) == [2, 1]
+    assert question_anchors(groups, set()) == [1, 2]
+
+
+def test_dates_alone_do_not_count_as_quantities():
+    assert not has_quantity("The class started on 2026-07-01.")
+    assert not has_quantity("她于2026年7月1日报名。")
+    assert has_quantity("Three times since 2026-07-01.")
+    assert has_quantity("每季度一到两次。")
 
 
 def say(db, mid, role, text, sid="chat", delta=None, **scope):
@@ -102,7 +127,6 @@ def test_qa_does_not_trade_project_details_for_an_unrelated_keyword_match(store)
 
 
 def test_unrequested_reply_matches_leave_room_for_three_primary_sources():
-    from kylinmemory.retrieval.channels import L0Hit
     from kylinmemory.retrieval.engine import _select_evidence
     users = [L0Hit(i, 's', 'user', str(i), i, 0.) for i in range(1, 9)]
     reply = L0Hit(9, 's', 'assistant', 'a reply', 9, 0.)
@@ -115,7 +139,6 @@ def test_unrequested_reply_matches_leave_room_for_three_primary_sources():
     ('alpha42', 'The project is Alpha_42.'), ('陶艺', '我昨天上了陶艺课。'),
 ])
 def test_supplement_prefilter_keeps_inflections_and_joined_terms(query, raw):
-    from kylinmemory.retrieval.channels import L0Hit
     from kylinmemory.retrieval.qa_evidence import prioritize_sources
     atoms = [fact(i, 'A paraphrase') for i in range(4)]
     rows = [[L0Hit(i, 's', 'user', text, i, 0.)] for i, text in enumerate(['one', 'two', 'three', raw])]
@@ -328,3 +351,89 @@ def test_explicit_reply_request_overrides_saturation_and_preserves_caps(store):
     assert not store.search_bundle(query, **TENANT, exact_scope=True, limit=2, l0_limit=0)[1]
     assert not store.search_bundle(query, **TENANT, exact_scope=True, types=["fact"])[1]
     assert not store.search_bundle(query, **TENANT, exact_scope=False)[1]
+
+
+def test_saturated_question_can_add_one_independent_user_quote_without_votes(store):
+    db = store.l0_db
+    say(db, 1, 'user', 'Riley does pottery')
+    say(db, 2, 'user', 'Riley likes pottery')
+    say(db, 3, 'assistant', 'I joined pottery yesterday')
+    say(db, 4, 'user', 'Riley: I joined pottery yesterday')
+    say(db, 5, 'user', 'Riley: I joined pottery last month')
+    store.upsert_many([fact(1, 'Riley studies pottery'), fact(2, 'Riley makes pottery')])
+    query = 'When did Riley join pottery?'
+    scope = dict(TENANT, exact_scope=True)
+    facts, rows, quality = store.search_with_quality(query, **scope)
+    assert len(facts) == 2
+    assert len(rows) == 1 and rows[0].role == 'user' and rows[0].message_id in (4, 5)
+    assert store.search_with_quality(query, **scope, l0_limit=0) == (facts, [], quality)
+    assert not store.search_bundle(query, **scope, types=['fact'])[1]
+    assert not store.search_bundle(query, **scope, multi_hop=True)[1]
+    assert not store.search_bundle(query, **TENANT)[1]
+    _, evidence = store.engine.qa_bundle(query, limit=2, **TENANT)
+    assert rows[0] in evidence and len(evidence) <= 5
+
+
+@pytest.mark.parametrize('operation', ['expire', 'delete', 'replace'])
+def test_saturated_question_does_not_revive_hidden_sources(store, operation):
+    say(store.l0_db, 1, 'user', 'Riley: I joined pottery yesterday')
+    store.upsert_many([fact(5, 'Riley likes pottery'), fact(6, 'Riley studies pottery')])
+    old = store.upsert(fact(1, 'An unrelated summary'))
+    query = 'When did Riley join pottery?'
+    assert store.search_bundle(query, **TENANT, exact_scope=True)[1]
+    if operation == 'replace':
+        store.upsert(fact(9, 'A corrected summary'), replace_ids=[old.id])
+    else:
+        getattr(store, operation)(old.id)
+    assert store.search_bundle(query, **TENANT, exact_scope=True)[1] == []
+    assert store.engine.qa_bundle(query, limit=2, **TENANT)[1] == []
+
+
+def test_direct_supplement_requires_a_visible_topic_and_respects_session_and_as_of(store):
+    for i in (1, 2):
+        say(store.l0_db, i, 'user', 'Riley: pottery')
+        atom = fact(i, f'Riley likes pottery style {i}')
+        atom.valid_from = at(0)
+        store.upsert(atom)
+    body = 'Riley: I joined pottery yesterday'
+    say(store.l0_db, 3, 'user', body, sid='other')
+    say(store.l0_db, 4, 'user', body, user_id='bob')
+    say(store.l0_db, 5, 'user', body, task_id='other')
+    say(store.l0_db, 6, 'user', 'Riley: I sang yesterday')
+    say(store.l0_db, 7, 'user', body)
+    opts = dict(TENANT, exact_scope=True, session_id='chat')
+    query = 'When did Riley join pottery?'
+    hits, rows = store.search_bundle(query, as_of=at(6), **opts)
+    assert len(hits) == 2 and rows == []
+    assert [r.message_id for r in store.search_bundle(query, as_of=at(7), **opts)[1]] == [7]
+
+
+def test_overbroad_topic_never_uses_a_truncated_prefix_or_limits_verbatim_evidence(store, monkeypatch):
+    from kylinmemory.conversation import evidence
+    monkeypatch.setattr(evidence, '_MAX_INDEPENDENT_MATCHES', 2)
+    db = store.l0_db
+    for mid in range(1, 4):
+        say(db, mid, 'user', f'Pottery class {mid}')
+    assert not db.search_l0_scoped('pottery', topics={'pottery'}, **TENANT)
+    assert len(db.search_l0_scoped('pottery', **TENANT)) == 3
+    assert len(db.search_l0_scoped('pottery', topics={'pottery'}, as_of=at(2), **TENANT)) == 2
+
+
+def test_independent_supplement_protects_the_only_proof_of_a_leading_fact(store):
+    for i in range(1, 6):
+        say(store.l0_db, i, 'user', f'Proof {i}')
+    primary = fact(1, 'Pottery workshop')
+    primary.source_message_ids.extend([2, 3])
+    independent = L0Hit(6, 'chat', 'user', 'Pottery workshop yesterday', START, 1.)
+    hits = [(primary, {}), (fact(4, 'Workshop'), {}), (fact(5, 'Pottery'), {})]
+
+    def selected():
+        rows = store.engine._qa_evidence('Pottery', hits, [], {}, False,
+                                         dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5,
+                                         independent=independent)
+        return [r.message_id for r in rows]
+
+    assert selected() == [1, 2, 3, 4, 5]
+    hits.pop()
+    primary.source_message_ids.append(5)
+    assert set(selected()) >= {1, 4, 6}

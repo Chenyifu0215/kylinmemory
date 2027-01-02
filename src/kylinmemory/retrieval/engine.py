@@ -9,10 +9,11 @@ from threading import Lock
 
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph, single_hop
-from .assist import expand_query_with_llm, is_low_confidence, weak_query_evidence
+from .assist import expand_query_with_llm, fuse_rewrite, is_low_confidence, weak_query_evidence
 from .channels import L0Hit
 from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
-from .qa_evidence import prioritize_sources, quoted_detail
+from .qa_evidence import prioritize_sources, question_anchors, quoted_detail
+from .questions import Question
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
 from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
 
@@ -284,8 +285,11 @@ class RetrievalEngine:
         verbatim = history or bool(RAW_CUE.search(query))
         sampled = []
         turns = {}
+        searched_l0 = False
 
         def load_evidence():
+            nonlocal searched_l0
+            searched_l0 = True
             rows = [] if latest else self.store.l0_db.search_l0_scoped(
                 query, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
                 session_id=session_id, limit=min(50, l0_limit if verbatim else 3 * l0_limit), as_of=at)
@@ -305,8 +309,9 @@ class RetrievalEngine:
                 load_evidence()
             else:
                 deferred = load_evidence
+        question = Question.parse(query) if _supplement and not multi_hop else None
         hits = self._rank(query, scope, evidence, size, pool, channels, multi_hop, threshold, reference,
-                          deferred=deferred, quality=quality, supplement=_supplement)
+                          deferred=deferred, quality=quality, supplement=_supplement, question=question)
         # Keep the diagnostics on the original query scale. A rewritten
         # query's coverage is measured against a different set of terms.
         if hits:
@@ -332,17 +337,11 @@ class RetrievalEngine:
                 more = self._rank(' '.join(terms), scope, [], size, pool, (), False,
                                   threshold, reference) if terms else []
                 if more:
-                    for _, info in more:
-                        info['assist_triggered'] = True
                     if (not hits and allow_learning and assist.get('learn_keywords') is True
                             and exact_scope and not at and not include_superseded
                             and team_id and user_id and agent_id and task_id is not None):
                         self._learn(query, more[0][0])
-                    head = hits[:1]
-                    if head:
-                        more = [h for h in more if h[0].id != head[0][0].id]
-                    seen = {a.id for a, _ in more}
-                    hits = (head + more + [h for h in hits[len(head):] if h[0].id not in seen])[:size]
+                    hits = fuse_rewrite(hits, more, size, question=question, multi_hop=multi_hop)
             except Exception:
                 logger.debug("Optional recall unavailable, using local ranking")
         if hits and sampled and not verbatim:
@@ -355,12 +354,26 @@ class RetrievalEngine:
             anchors = [mid for atom, _ in hits[:3] for mid in atom.source_message_ids[:3]]
             if anchors:
                 turns.update(self._reply_turns(anchors, scope))
+        # Even a full L1 result can miss a detail lost during extraction.
+        # Search once, after ranking. This evidence never votes or triggers a rewrite.
+        independent = None
+        if raw and not searched_l0 and question and not include_superseded and len(hits) == size:
+            def load_independent():
+                rows = self.store.l0_db.search_l0_scoped(
+                    query, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
+                    session_id=session_id, limit=3, as_of=scope['valid_at'], topics=question.topics)
+                return self._current_evidence(rows, scope)
+
+            independent = question.independent_source(hits, load_independent)
         # Resolve pairs once, after all direct evidence is known. Context
         # expansion must never create extra lexical votes.
         if raw and _qa:
-            evidence = self._qa_evidence(query, hits, evidence, turns, history, scope, at, l0_limit)
+            evidence = self._qa_evidence(query, hits, evidence, turns, history, scope, at, l0_limit,
+                                         independent=independent, question=question)
         elif turns:
             evidence = _select_evidence(evidence, turns, l0_limit, history)
+        elif independent:
+            evidence = [independent]
         if cacheable:
             with self.store._lock:
                 if self.store._closed or version != self.cache_version(bucket, include_l0=raw or session_filter):
@@ -383,7 +396,7 @@ class RetrievalEngine:
             exact_scope=True, limit=limit, multi_hop=multi_hop, allow_assist=allow_assist,
             allow_learning=False, l0_limit=5, as_of=as_of, _qa=True)[:2]
 
-    def _qa_evidence(self, query, hits, rows, turns, history, scope, at, limit):
+    def _qa_evidence(self, query, hits, rows, turns, history, scope, at, limit, *, independent=None, question=None):
         cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
         db = self.store.l0_db
         atoms = [a for a, _ in hits[:10]]
@@ -394,6 +407,18 @@ class RetrievalEngine:
         grouped = [[visible[r['id']] for r in group if r['id'] in visible] for group in groups]
         current = prioritize_sources(query, atoms, grouped, calendar_zone=self.store.calendar_zone)
         selected = _select_evidence(rows, turns, limit, history, sources=current)
+        if independent and all(r.content != independent.content for r in selected):
+            # A fact with several sources may push another fact's only proof
+            # down to the final slot. Protect it as well as the first three rows.
+            if len(selected) == limit:
+                protected = {next((r.message_id for r in selected if r.message_id in a.source_message_ids), None)
+                             for a in atoms[:3]}
+                for pos in range(limit - 1, 2, -1):
+                    if selected[pos].message_id not in protected:
+                        selected.pop(pos)
+                        break
+            if len(selected) < limit:
+                selected.append(independent)
         if not current or len(selected) >= limit:
             return selected
         seen = {h.content for h in selected if h.role == 'user'}
@@ -404,8 +429,7 @@ class RetrievalEngine:
         if len(selected) < limit:
             # In a transcript two successive user rows can be different speakers.
             # Only give a question's immediate follow-up priority in spare slots.
-            questions = [row.message_id for group in grouped for row in group
-                         if '?' in row.content or '？' in row.content]
+            questions = question_anchors(grouped, question.topics if question else ())
             neighbors = db.read_adjacent_user_evidence(
                 [h.message_id for h in current[:3]], questions=questions,
                 **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
@@ -521,7 +545,7 @@ class RetrievalEngine:
                     if common >= 2 and topical and strict_hits and len(joint) == pool:
                         supported = set(topical).union(strict_hits)
                         joint = [uid for uid in joint if uid in supported]
-                    yield 'intersection', .85, joint
+                    yield 'intersection', single_hop.INTERSECTION_WEIGHT, joint
                 seeds = (fts or entities)[:4] if multi or hub else entities[:4]
                 neighbors = single_hop.shared_entity_neighbors(
                     store._conn, seeds, (where, args), terms, cue, now, pool)
@@ -587,9 +611,9 @@ class RetrievalEngine:
         return [(loaded[uid], score) for uid, score in winners.items() if uid in loaded]
 
     def _rank(self, query, scope, evidence, size, pool, channels, multi, threshold, now, *,
-              deferred=None, quality=None, supplement=True):
+              deferred=None, quality=None, supplement=True, question=None):
         cue = parse_temporal_cue(query)
-        terms = search_terms(query)
+        terms = question.terms if question else search_terms(query)
         scores, external = {}, {}
         if quality is None:
             quality = {}
@@ -640,7 +664,7 @@ class RetrievalEngine:
                         loaded[atom.id] = atom
             candidates = {uid: loaded.get(uid) if uid in local_ids else external.get(uid)
                           for uid in selected}
-            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms, query)
+            return self._rerank(candidates, scores, cue, size, multi, scope, now, terms, query, question)
 
         hits = finish()
         if deferred and len(hits) < size:
@@ -749,7 +773,7 @@ class RetrievalEngine:
                     hits.append(proposal)
                     return
 
-    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms, query):
+    def _rerank(self, candidates, scores, cue, size, multi, scope, now, terms, query, question):
         ranked = []
         coverage = span_scores(candidates, span_terms(terms))
         for uid, atom in candidates.items():
@@ -777,6 +801,8 @@ class RetrievalEngine:
             ranked.append((atom, info))
         ranked.sort(key=lambda item: (-item[1]['final_score'], item[0].id))
         if not multi:
+            if question:
+                question.rerank(ranked, cue)
             single_hop.spread_scenes(ranked, query, size, self.store.calendar_zone)
         threshold = float(self.store.retrieval.get('dedup_threshold', .9))
         hits = []

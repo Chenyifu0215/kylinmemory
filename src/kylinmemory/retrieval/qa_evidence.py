@@ -4,7 +4,7 @@ import re
 from kylinmemory.common.timestamps import message_utc
 from kylinmemory.security.context_fence import build_memory_context_block
 from .temporal import parse_temporal_cue, relative_window
-from .tokenizer import possible_span_terms, search_terms, span_probes, span_terms
+from .tokenizer import index_text, possible_span_terms, search_terms, span_probes, span_terms
 
 
 _TIME_QUESTION = re.compile(
@@ -19,14 +19,62 @@ _TIME = re.compile(
     r"\b(?:yesterday|today|tomorrow|ago|last (?:night|week\w*|month|year|\w+day)|this (?:week|month|year))\b"
     r"|[前昨今明][天晚]|[上本这下](?:个?月|周|星期)|[去今明]年|[天周月年]前|\d{4}[-年/]", re.I)
 _COUNT = re.compile(
-    r"\d|[一二两三四五六七八九十百]+[次个天年月]|每[日天周月年]|"
-    r"\b(?:once|twice|every|daily|weekly|monthly|annually)\b", re.I)
-_SPEAKER = re.compile(r"^[\w.-]{1,40}[:：]\s*")
+    r"\d|[一二两三四五六七八九十百]+[次个天年月]|每[日天周月季年]|"
+    r"\b(?:once|twice|every|daily|weekly|monthly|quarterly|annually)\b|"
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) "
+    r"(?:times?|days?|weeks?|months?|years?)\b", re.I)
+_STAMP = re.compile(r"(?<!\d)(?:19|20)\d\d(?:[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?)?(?!\d)")
+_SPEAKER = re.compile(r"^([\w.-]{1,40})[:：]\s*")
+_SENTENCE = re.compile(r"[^。.!！？?\n]+[。.！!?？]?")
+_FIRST_PERSON = re.compile(r"\b(?:I|we|our|my|me)\b|我", re.I)
 _QUOTED = re.compile(r'["“《「]([^"“”《》「」\n]{2,64})["”》」]')
 
 
 def time_question(query):
     return bool(_TIME_QUESTION.search(query or ''))
+
+
+def count_question(query):
+    return bool(_COUNT_QUESTION.search(query))
+
+
+def has_quantity(text):
+    # An ISO date alone does not answer "how many" or "how often".
+    return bool(_COUNT.search(_STAMP.sub(' ', text)))
+
+
+def has_time(text):
+    return bool(_TIME.search(text) or parse_temporal_cue(text).active)
+
+
+def source_body(text):
+    return _SPEAKER.sub("", text[:2048])
+
+
+def attributed_text(text, name):
+    """A speaker label does not make a question about the listener a self-report."""
+    speaker = _SPEAKER.match(text)
+    if not speaker:
+        return text
+    if speaker[1].casefold() != name:
+        return ''
+    statements = [s for s in _SENTENCE.findall(text, speaker.end())
+                  if not s.endswith(('?', '？')) and _FIRST_PERSON.search(s)]
+    return speaker[0] + ' '.join(statements) if statements else ''
+
+
+def question_anchors(groups, topics):
+    """Prefer the follow-up to a relevant question over one following small talk."""
+    rows = {r.message_id: r for group in groups for r in group if '?' in r.content or '？' in r.content}
+    if not topics or len(rows) < 2:
+        return list(rows)
+
+    def score(mid):
+        clauses = (s for s in _SENTENCE.findall(source_body(rows[mid].content[:512]))
+                   if s.endswith(('?', '？')))
+        return len(topics.intersection(index_text(' '.join(clauses)).split()))
+
+    return sorted(rows, key=score, reverse=True)
 
 
 def period_hint(text, sent):
@@ -81,7 +129,7 @@ def quoted_detail(query, atoms, groups, seen):
         if not missing or not roots & summary:
             continue
         for row in rows:
-            text = _SPEAKER.sub("", row.content[:2048]).casefold()
+            text = source_body(row.content).casefold()
             if row.content not in seen and any(name in text for name in names):
                 if missing & span_terms(search_terms(text)):
                     return row
@@ -92,7 +140,7 @@ def prioritize_sources(query, atoms, groups, *, calendar_zone):
     """Protect up to three head sources, then admit useful proof from ranks 4–10."""
     cue = parse_temporal_cue(query)
     when = time_question(query) or cue.active
-    how_many = bool(_COUNT_QUESTION.search(query))
+    how_many = count_question(query)
     roots = span_terms(search_terms(query))
     direct = [row for group in groups[:3] for row in group]
     if not direct and not any(groups[3:]):
@@ -111,11 +159,11 @@ def prioritize_sources(query, atoms, groups, *, calendar_zone):
     def value(row, summary):
         text = row.content[:2048]
         # A speaker label alone is a poor match in a two-person conversation.
-        terms = span_terms(search_terms(_SPEAKER.sub("", text)))
+        terms = span_terms(search_terms(source_body(text)))
         matched = roots & terms
         novel = len((matched - summary) & missing)
-        timed = when and bool(_TIME.search(text) or parse_temporal_cue(text).active)
-        quantity = how_many and bool(_COUNT.search(text))
+        timed = when and has_time(text)
+        quantity = how_many and has_quantity(text)
         aligned = False
         if (cue.months or cue.explicit_dates) and (stamp := message_utc(row.timestamp)):
             day = stamp.astimezone(calendar_zone).date().isoformat()

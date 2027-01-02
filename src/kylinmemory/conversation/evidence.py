@@ -13,6 +13,7 @@ from kylinmemory.retrieval.tokenizer import build_fts_match, index_text, needs_r
 from .storage import SessionDB
 
 DEFAULT_MEMORY_DB_PATH = get_hermes_home() / "memory.db"
+_MAX_INDEPENDENT_MATCHES = 256
 
 
 class MemoryDB(SessionDB):
@@ -472,11 +473,11 @@ class MemoryDB(SessionDB):
                 return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
 
     def search_l0_scoped(self, query, *, team_id="", user_id="", agent_id="", task_id="",
-                         session_id=None, limit=3, as_of=None):
-        terms = query_terms(query)
+                         session_id=None, limit=3, as_of=None, topics=None):
+        terms = query_terms(query) if topics is None else sorted(topics)[:24]
         if not terms or not all((team_id, user_id, agent_id)) or limit <= 0:
             return []
-        sql = """SELECT c.*,rank FROM l0_fts JOIN l0_conversations c ON c.message_id=l0_fts.rowid
+        sql = """FROM l0_fts JOIN l0_conversations c ON c.message_id=l0_fts.rowid
                  WHERE l0_fts MATCH ? AND team_id=? AND user_id=? AND agent_id=? AND task_id=?"""
         args = [team_id, user_id, agent_id, task_id]
         if session_id is not None:
@@ -485,7 +486,18 @@ class MemoryDB(SessionDB):
         if as_of:
             sql += " AND timestamp<=?"
             args.append(int(datetime.fromisoformat(as_of.replace('Z','+00:00')).timestamp()*1000))
-        sql += " ORDER BY rank, timestamp DESC, c.message_id LIMIT ?"
+        if topics is None:
+            sql = "SELECT c.*,rank " + sql
+        else:
+            # A saturated L1 result needs only a selective user-side supplement.
+            # Stop before sorting a common term's entire posting list. Discard
+            # an oversized set rather than ranking an arbitrary prefix.
+            sql = f"""WITH matches AS MATERIALIZED (
+                SELECT c.message_id,rank {sql} AND c.role='user' LIMIT ?
+            ) SELECT c.*,m.rank FROM matches m JOIN l0_conversations c USING(message_id)
+              WHERE (SELECT count(*) FROM matches)<=?"""
+            args.extend((_MAX_INDEPENDENT_MATCHES + 1, _MAX_INDEPENDENT_MATCHES))
+        sql += " ORDER BY rank, c.timestamp DESC, c.message_id LIMIT ?"
         args.append(min(50, limit))
         with self._lock:
             if self._conn is None:

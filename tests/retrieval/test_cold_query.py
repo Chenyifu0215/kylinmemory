@@ -198,6 +198,59 @@ def test_common_identifier_fragments_are_not_topics_unless_used_separately():
     assert topic_terms('CMake Make', ['cmake', 'make'], dict(common, other=[(35, 'cmake')]), 20) == (0, [])
 
 
+def test_named_action_beats_a_busy_entity_pair_without_recalibrating_assist(store):
+    query = 'When did Riley submit the patent?'
+    answer = fact('Riley submitted the patent', event_start='2026-02-18')
+    store.upsert_many([answer, fact('Jamie asked Riley about the patent', entities=['Riley', 'patent']),
+                       *(fact(f'Riley discussed lunch {i}', entities=['Riley']) for i in range(40))])
+    hits, _, quality = store.search_with_quality(query, **SCOPE)
+    assert hits[0][0].id == answer.id
+    assert quality['top_score'] == hits[0][1]['final_score']
+    assert 'intersection' in hits[1][1]['channel_ranks']
+    assert hits[0][1]['base_confidence'] == hits[1][1]['pre_span_score']
+    threshold = (hits[0][1]['pre_span_score'] + hits[0][1]['base_confidence']) / 2
+    store.retrieval['llm_assist'] = dict(enabled=True, confidence_threshold=threshold)
+    store.engine.assist_fn = Mock(return_value=['ignored'])
+    store.search(query, **SCOPE)
+    store.engine.assist_fn.assert_not_called()
+    for options in ({'multi_hop': True}, {'_supplement': False}):
+        plain, _ = store.engine.search_local(query, **SCOPE, **options)
+        assert all('question_bonus' not in info for _, info in plain)
+
+
+@pytest.mark.parametrize('query,answer,other', [
+    ('小明什么时候报名陶艺课？', '小明报名陶艺课', '小林提醒小明报名陶艺课'),
+    ('How often does Kai visit Denver?', 'Kai visits Denver twice a month', 'Kai visits Denver for work'),
+    ('Why did Kai move to Denver?', 'Kai moved to Denver because of work', 'Kai moved to Denver'),
+])
+def test_question_considers_actor_and_the_requested_detail(store, query, answer, other):
+    target = fact(answer, event_start='2026-01' if not query.isascii() else None)
+    distractor = fact(other)
+    distractor.priority = 99
+    store.upsert_many([target, distractor])
+    assert store.search(query, **SCOPE)[0].id == target.id
+
+
+def test_unanchored_partial_bigrams_do_not_outvote_an_alias(store):
+    editor = fact('用户开发时用 VS Code', keywords=['编辑器'])
+    store.upsert_many([editor, fact('写代码时听轻音乐')])
+    hits = store.search_scored('平时用什么编辑器写代码？', **SCOPE)
+    assert all('question_bonus' not in info for _, info in hits)
+
+
+@pytest.mark.parametrize('term,body', [
+    ('study', 'Studied'), ('sunrise', 'sun-rise'), ('realize', 'realizing'), ('陶艺', '陶艺'),
+])
+def test_question_prefilter_requires_real_tokens_but_keeps_variants(term, body):
+    from kylinmemory.retrieval.questions import Question
+    question = Question.parse(f'{term} pottery?')
+    rows = [(fact(text), dict(lexical_rank=i, final_score=.02, channel_ranks={}))
+            for i, text in enumerate((f'{term} potteryville', f'{body} pottery'), 1)]
+    question.rerank(rows, None)
+    assert rows[0][1]['question_bonus'] > 0
+    assert 'question_bonus' not in rows[1][1]
+
+
 @pytest.mark.parametrize('query,expected', [
     ('Where has Riley camped?', ['a', 'b', 'd', 'c']),
     ('小林都去过哪些地方？', ['a', 'b', 'd', 'c']),

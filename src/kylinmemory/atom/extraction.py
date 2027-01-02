@@ -119,7 +119,7 @@ _L1_MEMORY_PROPERTIES = {
     },
     "content": {
         "type": "string",
-        "description": "One self-contained fact.",
+        "description": "One self-contained fact. Keep original object names, quantities, units, ranges and frequency.",
     },
     "type": {
         "type": "string",
@@ -131,7 +131,7 @@ _L1_MEMORY_PROPERTIES = {
         "type": "array",
         "items": {"type": "integer"},
         "minItems": 1,
-        "description": "All new IDs supporting this fact, at least one user message ID. Include follow-up details. Assistant IDs for context only.",
+        "description": "All supporting new IDs, at least one user message ID. If a later reply names the object or gives a number, cite that ID too. Assistant IDs for context only.",
     },
     "metadata": {"type": "object"},
     "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
@@ -139,7 +139,7 @@ _L1_MEMORY_PROPERTIES = {
                                 "aliases or search categories. No filler, entities or inferred facts."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
                  "description": "Explicit subjects, objects, places and projects in the source language. [] if none."},
-    "event_start": {"type": "string", "description": "Event only. Preserve YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO precision. Never invent a day."},
+    "event_start": {"type": "string", "description": "Dated event only. YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO. Omit for habits or ambiguous dates."},
     "event_end": {"type": "string", "description": "Inclusive end of continuous event only, same precision options."},
     "valid_from": {"type": "string", "description": "Effective time, zoned ISO 8601."},
     "valid_until": {"type": "string", "description": "Expiration, zoned ISO 8601."},
@@ -931,11 +931,12 @@ class OpenAICompatibleAtomExtractor:
             if progress and more and not cached:
                 progress.save(batches, accepted)
             if accepted:
-                from kylinmemory.atom.source_terms import preserve_source_terms
+                from kylinmemory.atom.source_terms import link_named_replies, preserve_source_terms
 
                 _ground_links(accepted, batch)
                 fill_event_dates(accepted, batch)
                 preserve_source_terms(accepted, batch)
+                link_named_replies(accepted, batch)
                 previous = accepted[-1].scene_name
                 candidates.extend(accepted)
             batches += 1
