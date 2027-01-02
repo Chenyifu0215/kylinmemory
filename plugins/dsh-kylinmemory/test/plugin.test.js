@@ -283,7 +283,7 @@ test('unavailable DSH model retains local history', { timeout: 15000 }, async t 
   assert.match(data, /earlier_user_messages.*MongoDB/)
 })
 
-test('cross-session correction replaces the old fact and refreshes the scene', { timeout: 30000 }, async t => {
+async function recallDatabaseChoices(t, second) {
   const home = await mkdtemp(join(tmpdir(), 'dsh change-'))
   const bridge = new Bridge(process.env.KYLIN_TEST_PYTHON, home, () => {})
   t.after(async () => {
@@ -294,9 +294,8 @@ test('cross-session correction replaces the old fact and refreshes the scene', {
   })
   const workspace = 'c'.repeat(64)
   let conflicts = 0
-  for (const [n, database] of ['MySQL', 'PostgreSQL'].entries()) {
+  for (const [n, user] of ['星桥项目的数据库选用 MySQL', second].entries()) {
     const ids = { workspace, session: String(n).repeat(64) }
-    const user = '星桥项目的数据库选用 ' + database
     await bridge.request('observe', { ...ids, user, assistant: '' }, 15000)
     const result = await bridge.request('process', ids, 12000, async task => {
       const input = task.messages.at(-1).content
@@ -317,8 +316,19 @@ test('cross-session correction replaces the old fact and refreshes the scene', {
     })
     assert.equal(result?.ok, true)
   }
-  assert.equal(conflicts, 1)
   const answer = await bridge.request('context', { workspace, session: '9'.repeat(64), query: '星桥数据库' }, 5000)
-  assert.match(answer, /"facts".*PostgreSQL/)
+  return { answer, facts: JSON.parse(answer).facts, conflicts }
+}
+
+test('cross-session facts coexist without an explicit correction', { timeout: 30000 }, async t => {
+  const { facts } = await recallDatabaseChoices(t, '星桥项目的数据库选用 PostgreSQL')
+  assert.ok(facts.some(text => text.includes('MySQL')))
+  assert.ok(facts.some(text => text.includes('PostgreSQL')))
+})
+
+test('cross-session correction replaces the old fact and refreshes the scene', { timeout: 30000 }, async t => {
+  const { answer, facts, conflicts } = await recallDatabaseChoices(t, '更正，星桥项目的数据库选用 PostgreSQL')
+  assert.equal(conflicts, 1)
+  assert.ok(facts.some(text => text.includes('PostgreSQL')))
   assert.doesNotMatch(answer, /MySQL/)
 })
