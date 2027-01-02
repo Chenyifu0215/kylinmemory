@@ -53,11 +53,8 @@ class CheckpointMixin:
             for field in state:
                 if field in raw and field != "buffer":
                     state[field] = raw[field]
-            if not self.l1_warmup:
-                # A checkpoint created before the small-window fix may still
-                # contain warmup_threshold=1. Do not let stale scheduler state
-                # split a newly configured two-conversation batch after a
-                # restart.
+            # A resumed session may now use a smaller extraction interval.
+            if not self.initial_warmup_threshold:
                 state["warmup_threshold"] = 0
             state["buffer"] = [dict(item) for item in (raw.get("buffer") or []) if isinstance(item, Mapping)]
             self._scheduler_state[key] = state

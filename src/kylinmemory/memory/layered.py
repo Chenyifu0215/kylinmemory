@@ -208,8 +208,7 @@ class AtomMemoryProvider(MemoryProvider):
                 self._pipeline.resume_scheduled_work(
                     self._scheduler_key(self._session_id)
                 )
-                if self._pipeline.config.get("scenario", {}).get("enabled", True):
-                    self._pipeline.atoms.scene_callback = self._on_scene_change
+                self._pipeline.atoms.scene_callback = self._on_scene_change
         except Exception:
             logger.debug("memory pipeline scheduler recovery failed", exc_info=True)
 
@@ -332,32 +331,30 @@ class AtomMemoryProvider(MemoryProvider):
 
         def work():
             hits, evidence = self._pipeline.recall_bundle(query, allow_learning=False, **scope)
-            scenes = self._recall_scene_summaries(query, scope)
+            scenes = self._recall_scene_summaries(query, scope, hits)
             return time.monotonic(), (hits, evidence, scenes)
 
         future = self._prefetch_executor.submit(copy_context().run, work)
         self._prefetch_slot = (key, future)
         return future
 
-    def _recall_scene_summaries(self, query, scope):
-        if QueryRouter.route(query) != "scene":
-            return []
+    def _recall_scene_summaries(self, query, scope, hits):
         try:
-            return self._pipeline.recall_scene_summaries(query, **scope)
+            return self._pipeline.recall_scene_summaries(query, linked_ids=[a.id for a, _ in hits], **scope)
         except Exception:
             logger.debug("L2 summary recall failed", exc_info=True)
             return []
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         query = query.strip()
-        if QueryRouter.route(query) != "skip":
+        if not QueryRouter.should_skip(query):
             with self._prefetch_lock:
                 key, scope = self._prefetch_request(query, session_id)
                 self._submit_prefetch(key, query, scope)
 
     def prefetch(self, query: str, *, session_id: str = "", multi_hop: bool = False) -> str:
         query = query.strip() if query else ""
-        if QueryRouter.route(query) == "skip":
+        if QueryRouter.should_skip(query):
             return ""
         from kylinmemory.common.diagnostics import log_memory_retrieval
 
@@ -379,7 +376,8 @@ class AtomMemoryProvider(MemoryProvider):
                 if self._prefetch_closed or key != self._prefetch_request(query, session_id, multi_hop=multi_hop)[0]:
                     return ""
             if hits is None:
-                hits, evidence = self._pipeline.recall_bundle(query, mode="fts", **scope)
+                hits, evidence = self._pipeline.atoms.engine.search_local(query, **scope)
+                scenes = self._recall_scene_summaries(query, scope, hits)
             with self._prefetch_lock:
                 if self._prefetch_closed or key != self._prefetch_request(query, session_id, multi_hop=multi_hop)[0]:
                     return ""
@@ -807,7 +805,6 @@ def create_atom_memory_provider(agent: Any, config: Mapping[str, Any] | None = N
         max_memories=min(12, int(cfg.get("max_memories_per_job", 20))),
         max_attempts=int(cfg.get("empty_result_max_attempts", 2)),
         retry_base_delay_seconds=float(cfg.get("extraction_retry_base_delay_seconds", 0.5)),
-        precheck_enabled=bool(cfg.get("precheck_enabled", False)),
     )
     provider = AtomMemoryProvider(
         pipeline, extractor, user_key=user_key, l0_recorder=l0_recorder,

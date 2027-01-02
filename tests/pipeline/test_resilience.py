@@ -37,7 +37,7 @@ def test_failed_extraction_replays_evidence_through_profile(tmp_path, durable, s
         return [candidate()]
 
     extractor._request = request
-    manager = MemoryPipelineManager(tmp_path, l0_db=session_db_with_source('s', content=message()['content']), config={"max_attempts": 0, "enable_dedup": False,
+    manager = MemoryPipelineManager(tmp_path, l0_db=session_db_with_source('s', content=message()['content']), config={"max_attempts": 0,
         "scenario": {"l2_delay_after_l1_seconds": 3600, "l2_max_interval_seconds": 0}},
         l0_reader=read if durable else None,
         consolidator=lambda *a, **kw: {"action": "create", "scene_name": "astronomy",

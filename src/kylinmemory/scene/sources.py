@@ -97,8 +97,6 @@ class SceneSourcesMixin:
             self._generation_log("l3", inputs, output_refs, scope=batch["scope"])
 
     def current_scenes(self, *, team_id, agent_id, user_id, task_id, query=None, linked_ids=()):
-        if not self.events.enabled:
-            return []
         entries = self.events.directory((team_id, user_id, agent_id, task_id), query,
                                         limit=2 if query is not None else None, linked_ids=linked_ids)
         documents = self._listed_documents(team_id, agent_id, user_id, task_id, query)
@@ -164,11 +162,11 @@ class SceneSourcesMixin:
             return result
 
     def recall_scene_summaries(self, query: str, *, team_id: str, agent_id: str,
-                               user_id: str, task_id: str, **_scope: Any) -> list[str]:
+                               user_id: str, task_id: str, linked_ids=(), **_scope: Any) -> list[str]:
         from kylinmemory.memory.tools import safe_text
 
         entries = self.current_scenes(query=query, team_id=team_id, agent_id=agent_id,
-                                      user_id=user_id, task_id=task_id)
+                                      user_id=user_id, task_id=task_id, linked_ids=linked_ids)
         return [safe_text(f"{e.filename}: {e.summary}", 350) for e in entries]
 
     def read_scoped_scene(self, filename: str, *, team_id: str, agent_id: str,
@@ -181,7 +179,7 @@ class SceneSourcesMixin:
     def scoped_scene_sources(self, filename: str, *, team_id: str, agent_id: str,
                              user_id: str, task_id: str, provenance=None) -> tuple[str, list[Atom]]:
         """Return the exact document used to resolve its source Atoms."""
-        if not self.events.enabled or not isinstance(filename, str):
+        if not isinstance(filename, str):
             raise ValueError("invalid scene filename")
         if filename.startswith('E') and not filename.endswith('.md'):
             return self.events.read((team_id, user_id, agent_id, task_id), filename)

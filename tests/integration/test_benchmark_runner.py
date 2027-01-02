@@ -90,7 +90,6 @@ def test_qa_reads_only_current_user_sources_in_scope():
         hits, evidence = store.engine.qa_bundle('Mercury', **TENANT)
         assert hits[0][0].id == 'anchor'
         assert [row.message_id for row in evidence] == [1, 5, 6, 7, 8]
-        assert not store.engine.qa_bundle('Mercury', **TENANT, backfill=False)[1]
         assert not store.engine.qa_bundle('Mercury', **dict(TENANT, user_id='u2'))[1]
 
 
@@ -179,18 +178,17 @@ def test_qa_neighbors_follow_scoped_user_time_and_respect_deletion(tmp_path):
         with closing(AtomStore(tmp_path, l0_db=db)) as store:
             store.upsert_many([fact(8), fact(12), fact(19)])
             assert evidence() == [8, 19, 12]
-            assert evidence(context_window=0) == [8]
             assert evidence(as_of='2023-11-14T22:13:25Z') == [8, 19]
             assert not evidence(as_of='2023-11-14T22:13:23Z')
             assert store.expire('12')
             assert evidence() == [8, 19]
-            assert store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+            assert store.search_bundle('detail19', **SCOPE)[1]
             assert store.delete('19')
             assert evidence() == [8]
-            assert not store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+            assert not store.search_bundle('detail19', **SCOPE)[1]
         with closing(AtomStore(tmp_path, l0_db=db)) as store:
             assert evidence() == [8]
-            assert not store.search_bundle('detail19', include_l0=True, **SCOPE)[1]
+            assert not store.search_bundle('detail19', **SCOPE)[1]
             assert db.read_user_evidence(fact(19))[0]['content'] == 'detail19'
 
 
@@ -214,5 +212,5 @@ def test_historical_qa_replays_source_time_and_excludes_future_turns():
 
     backend = SimpleNamespace(make_memory=make_memory, count_tokens=len,
                               answer=lambda _, c: 'yes' if 'L1 atoms' in c and '小王' in c else 'no')
-    result = evaluate([case], backend, qa=True, backfill=False)
+    result = evaluate([case], backend, qa=True)
     assert result['runs']['multi_hop_off']['accuracy'] == 1

@@ -354,10 +354,6 @@ class SemanticExtractor(Protocol):
         session_id: str = "",
     ) -> ExtractionBatch: ...
 
-    def should_extract(
-        self, messages: Sequence[dict[str, Any]], **kwargs: Any
-    ) -> bool | None: ...
-
 
 def _content(value: Any) -> str:
     if isinstance(value, str):
@@ -702,7 +698,6 @@ class OpenAICompatibleAtomExtractor:
         max_attempts: int = 2,
         retry_base_delay_seconds: float = 0.5,
         max_tracked_sessions: int = 256,
-        precheck_enabled: bool = False,
         previous_scene_name: str = "",
         checkpoint_dir: Path | None = None,
         timezone_name: str | None = None,
@@ -720,7 +715,6 @@ class OpenAICompatibleAtomExtractor:
         self.max_input_chars = max_input_chars
         self.max_memories = max_memories
         self.max_attempts = max(1, int(max_attempts))
-        self.precheck_enabled = precheck_enabled
         self.previous_scene_name = str(previous_scene_name or "")
         self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
         self._scene_lock = threading.Lock()

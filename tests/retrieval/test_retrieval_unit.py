@@ -4,10 +4,10 @@ from kylinmemory.retrieval.router import QueryRouter
 
 
 @pytest.mark.parametrize(('query', 'expected'), [
-    ('谢谢！', 'skip'), ('复盘上次发版', 'scene'), ('星桥发版日期', 'fact'),
+    ('谢谢！', True), ('复盘上次发版', False), ('星桥发版日期', False),
 ])
 def test_query_routing(query, expected):
-    assert QueryRouter.route(query) == expected
+    assert QueryRouter.should_skip(query) == expected
 
 
 def test_mixed_identifiers():

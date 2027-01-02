@@ -110,7 +110,7 @@ def test_missing_fts_rebuild_never_removes_another_record(tmp_path):
         assert store.delete("c")
         assert store._conn.execute("SELECT count(*) FROM l1_fts").fetchone()[0] == 2
         for query, expected in [("astronomy", "b"), ("傍晚日落", "a")]:
-            assert [a.id for a in store.search(query, mode="fts")] == [expected]
+            assert [a.id for a in store.search(query)] == [expected]
 
 
 @pytest.mark.parametrize("operation", ["replace", "batch", "expire", "update"])

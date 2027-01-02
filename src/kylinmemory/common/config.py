@@ -19,26 +19,21 @@ DEFAULT_CONFIG = {
         "atom": {
             "enabled": True,
             "every_n_conversations": 5,
-            "enable_warmup": True,
             "l1_idle_timeout_seconds": 600,
             "l1_batch_process": 10,
             "l1_batch_query": 20,
             "max_input_chars": 24000,
             "max_memories_per_job": 20,
-            "enable_dedup": True,
-            "precheck_enabled": False,
             "max_attempts": 5,
             "empty_result_max_attempts": 2,
             "retry_base_delay_seconds": 30,
             "retrieval": {
-                "mode": "hybrid",
                 "top_k": 2,
                 "candidate_k": 20,
                 "max_context_chars": 3500,
                 "score_threshold": 0.5
             },
             "scenario": {
-                "enabled": True,
                 "event_window_days": 7,
                 "max_navigation_scenes": 20,
                 "l2_delay_after_l1_seconds": 10,

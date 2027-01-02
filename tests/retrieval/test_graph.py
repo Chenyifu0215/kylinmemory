@@ -61,7 +61,7 @@ def test_context_does_not_reuse_default_prefetch_for_multi_hop(tmp_path):
 
 
 def test_conflict_relations_are_persisted_across_reopen(tmp_path):
-    config = {'embedding': {'mode': 'disabled'}, 'enable_dedup': True}
+    config = {'embedding': {'mode': 'disabled'}}
     seen = []
 
     def deduper(matches):

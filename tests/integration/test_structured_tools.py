@@ -608,10 +608,10 @@ def test_conflict_only_prunes_unrelated_scene_neighbors(tmp_path):
     old = replace(_atom("old", "编写数据库文档"), type="task", entities=["数据库"])
     with closing(MemoryPipelineManager(tmp_path)) as manager:
         with patch.object(manager.atoms, "list_recent_by_scene", return_value=[old]), \
-             patch.object(manager.atoms, "search", return_value=[]) as search:
+             patch.object(manager.atoms.engine, "search_local", return_value=([], [])) as search:
             assert manager._conflict_candidates(new) == []
             assert manager._conflict_candidates(replace(new, entities=[])) == [old]
             assert manager._conflict_candidates(replace(new, content="用户改喝茶")) == [old]
             assert manager._conflict_candidates(replace(new, entities=["数据库"])) == [old]
-            search.return_value = [old]
+            search.return_value = ([(old, {})], [])
             assert manager._conflict_candidates(new) == [old]

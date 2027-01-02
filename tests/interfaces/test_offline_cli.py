@@ -93,7 +93,6 @@ def test_ingest_no_flush_reports_failed_capture(tmp_path):
 def test_ingest_with_available_provider_still_extracts(tmp_path, monkeypatch, capsys):
     settings = config()
     settings['user_profile']['enabled'] = False
-    settings['memory']['atom']['scenario']['llm_enabled'] = False
     (tmp_path / 'config.yaml').write_text(json.dumps(settings))
     path = tmp_path / 'messages.json'
     path.write_text('[{"role":"user","content":"以后叫我小王。"}]', encoding='utf-8')

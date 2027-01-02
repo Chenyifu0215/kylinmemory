@@ -171,9 +171,6 @@ function fullModel(calls, pause) {
               type: 'persona', profile_group: 'basic', content, priority: 85, source_message_ids: [id],
               keywords: ['数据库选型', '持久化方案'], entities: ['星桥'], metadata: {},
             }] }] }
-          } else if (name === 'l2_scene_transaction') {
-            args = { action: 'create', target_files: [], scene_name: '星桥',
-              summary: '星桥架构方案', body: '## 星桥\n- ' + content }
           } else if (name === 'submit_user_profile_updates') {
             args = { updates: [{ source_id: 1, path: 'basic.preferred_name', value: '小王', action: 'upsert',
               confidence: 1, explicit: true, evidence_quote: content }] }
@@ -237,8 +234,8 @@ test('full DSH pipeline uses session route and recalls encrypted profiles and sc
     assert.equal(status.l1, 1)
     assert.equal(status.l2, 1)
     assert.equal(status.profile_enabled, true)
-    for (const name of ['l1_memory_extraction', 'l2_scene_transaction',
-      'submit_user_profile_updates']) {
+    assert.ok(!calls.some(c => c.name.startsWith('l2_')), 'scene building stays local')
+    for (const name of ['l1_memory_extraction', 'submit_user_profile_updates']) {
       assert.ok(calls.some(c => c.name === name), name)
     }
     for (const { route, sessionId } of calls) {
@@ -256,7 +253,7 @@ test('full DSH pipeline uses session route and recalls encrypted profiles and sc
     const recalled = await lookup.enter(session('new'), '回顾星桥架构方案')
     const value = recalled.messages[0].content[0].text
     assert.match(value, /"profile".*小王/)
-    assert.match(value, /"scenes".*星桥架构方案/)
+    assert.match(value, /"scenes": *\["E\d+: 星桥[^"]*持久化方案/)
     assert.match(value, /"facts".*PostgreSQL/)
     const alias = await lookup.enter(session('alias'), '持久化方案')
     assert.match(alias.messages[0].content[0].text, /"facts".*PostgreSQL/)
@@ -315,9 +312,6 @@ test('cross-session correction replaces the old fact and refreshes the scene', {
           const [{ record_id: current, candidate_ids: [old] }] = JSON.parse(input).new
           return { decisions: [{ record_id: current, action: 'update', target_ids: [old] }] }
         }
-        case 'l2_scene_transaction':
-          return { action: n ? 'update' : 'create', target_files: n ? ['星桥.md'] : [],
-            scene_name: '星桥', summary: user, body: '## 星桥\n- ' + user }
         default: throw new Error('unexpected task')
       }
     })

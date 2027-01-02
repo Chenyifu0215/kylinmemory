@@ -104,7 +104,7 @@ def test_directory_invalidation_on_external_change_and_expiry(pipe, tmp_path, mo
 
 def test_no_scene_llm_or_files_and_search_beyond_navigation_limit(tmp_path):
     opts = config()
-    opts['memory']['atom']['scenario'].update(max_navigation_scenes=1, llm_enabled=True)
+    opts['memory']['atom']['scenario'].update(max_navigation_scenes=1)
     model = Model()
     with MemorySystem(tmp_path, config=opts, client=model) as mem:
         mem.observe('以后叫我小王')
@@ -124,6 +124,10 @@ def test_no_scene_llm_or_files_and_search_beyond_navigation_limit(tmp_path):
         results = json.loads(provider.handle_tool_call('memory_search', {'query': '肠胃炎'}))
         assert results['scenes'][0]['filename'] == name
         assert 'historic' in mem.read_scene(name)
+        # The query occurs in the atom only, outside the scene title and keywords.
+        assert name in provider.prefetch('historic')
+        assert p.atoms.expire('historic')
+        assert name not in provider.prefetch('historic')
         assert not list(tmp_path.rglob('scene_blocks/*.md'))
 
 
@@ -139,11 +143,11 @@ def test_abort_rolls_back_all_links_and_retry_is_safe(pipe):
     assert pipe.consolidate(**SCOPE)['skipped']
 
 
-def test_disabled(tmp_path):
-    with closing(MemoryPipelineManager(tmp_path, config={'scenario': {'enabled': False}})) as p:
+def test_scene_archive_runs_without_configuration(tmp_path):
+    with closing(MemoryPipelineManager(tmp_path)) as p:
         p.atoms.upsert(atom('a', 1))
-        assert p.consolidate(**SCOPE)['reason'] == 'l2_disabled'
-        assert not p.current_scenes(**SCOPE)
+        assert p.consolidate(**SCOPE)['changed']
+        assert p.current_scenes(**SCOPE)
 
 
 def test_source_continuity_and_no_generic_or_cross_entity_shortcuts(pipe):

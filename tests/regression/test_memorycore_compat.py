@@ -229,15 +229,8 @@ def test_l1_dedup_failure_stores_every_new_memory(pipeline):
     assert pipeline.atoms.get(result["written"][0]).superseded_by is None
 
 
-def test_l1_dedup_can_be_disabled(tmp_path):
-    manager = MemoryPipelineManager(
-        tmp_path,
-        config={
-            "enable_dedup": False,
-            "embedding": {"mode": "disabled"},
-        },
-        deduper=lambda *args, **kwargs: pytest.fail("deduper must not run"),
-    )
+def test_l1_repeated_fact_is_deduplicated(tmp_path):
+    manager = MemoryPipelineManager(tmp_path)
     _persist(
         manager,
         _candidate("Python runtime deployment baseline", 1),
@@ -250,7 +243,7 @@ def test_l1_dedup_can_be_disabled(tmp_path):
         _message(2, "Python runtime deployment baseline"),
     )
 
-    assert len(result["written"]) == 1
+    assert not result["written"]
     manager.close()
 
 
@@ -561,8 +554,7 @@ def test_scheduler_buffers_are_isolated_per_session(tmp_path, session_db_with_so
         tmp_path, l0_db=session_db_with_source(),
         config={
             "embedding": {"mode": "disabled"},
-            "enable_warmup": False,
-            "every_n_conversations": 10,
+            "every_n_conversations": 2,
             "l1_idle_timeout_seconds": 0,
             "scenario": {"l2_max_interval_seconds": 0},
         },
@@ -607,8 +599,6 @@ def test_scheduler_warmup_uses_1_2_4_then_steady_threshold(tmp_path, monkeypatch
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_dedup": False,
-            "enable_warmup": True,
             "every_n_conversations": 5,
             "l1_idle_timeout_seconds": 0,
         },
@@ -654,8 +644,6 @@ def test_scheduler_l1_failure_retains_buffer_and_retries(tmp_path, monkeypatch):
         tmp_path,
         config={
             "embedding": {"mode": "disabled"},
-            "enable_dedup": False,
-            "enable_warmup": False,
             "every_n_conversations": 5,
             "l1_idle_timeout_seconds": 0,
             "retry_base_delay_seconds": 30,
@@ -673,7 +661,7 @@ def test_scheduler_l1_failure_retains_buffer_and_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "_schedule_l2_flush", lambda *args, **kwargs: None)
     manager.notify_conversation(
         key,
-        [_message(1)],
+        [_message(1)], schedule=False,
         session_id="s1",
         team_id="team",
         user_id="user",

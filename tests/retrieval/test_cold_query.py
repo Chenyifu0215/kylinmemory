@@ -39,7 +39,7 @@ def test_exact_scope_without_session_does_not_filter_l1_or_l0(store):
     scope = {key: value for key, value in SCOPE.items() if key != "session_id"}
     for opts in ({}, {"session_id": ""}, {"session_id": None}, {"session_id": "chat"}):
         assert [hit.id for hit in store.search("星桥", **scope, **opts)] == [atom.id]
-        hits, raw = store.search_bundle("星桥", include_l0=True, **scope, **opts)
+        hits, raw = store.search_bundle("星桥", **scope, **opts)
         assert [hit.id for hit, _ in hits] == [atom.id]
         assert [hit.session_id for hit in raw] == ["chat"]
     assert store.search_bundle("星桥", session_id="missing", **scope) == ([], [])
@@ -52,24 +52,18 @@ def test_unique_exact_evidence_does_not_run_partial_match(store):
     _, evidence = store.search_bundle('ERR_CODE_10_42', **SCOPE)
     assert [e.message_id for e in evidence] == [1]
     assert sum('l0_fts MATCH' in s for s in sql) == 1
-    _, partial = store.search_bundle('failure missing', include_l0=True, **SCOPE)
+    _, partial = store.search_bundle('failure missing', **SCOPE)
     assert {e.message_id for e in partial} == {1, 2}
 
 
-def test_adaptive_cache_does_not_override_explicit_modes(store):
+def test_adaptive_evidence_respects_scope_and_query_budget(store):
     capture(store, '星桥已发布')
     store.upsert(fact('星桥架构'))
-    options = dict(SCOPE, limit=1)
-    assert not store.search_bundle('星桥', **options)[1]
-    assert store.search_bundle('星桥', include_l0=True, **options)[1]
-    assert not store.search_bundle('星桥', **options)[1]
-    store.retrieval['l0_recall_mode'] = 'always'
-    assert store.search_bundle('星桥', **options)[1]
-    assert not store.search_bundle('星桥', include_l0=False, **options)[1]
-    assert not store.search_bundle('星桥', types=['fact'], include_l0=True, **options)[1]
-    assert not store.search_bundle('星桥', include_l0=True, limit=1)[1]
-    store.retrieval['enable_l0_recall'] = False
-    assert not store.search_bundle('星桥', **options)[1]
+    assert not store.search_bundle('星桥', limit=1, **SCOPE)[1]
+    assert store.search_bundle('星桥', limit=2, **SCOPE)[1]
+    assert not store.search_bundle('星桥', limit=2, l0_limit=0, **SCOPE)[1]
+    assert not store.search_bundle('星桥', types=['fact'], **SCOPE)[1]
+    assert not store.search_bundle('星桥', limit=2)[1]
 
 
 @pytest.mark.parametrize('cue', ['原话', '错误码', '日志', 'ERR_501', 'TKT-21', '412ms', '/var/log',
@@ -117,19 +111,13 @@ def test_l1_exact_precedes_fallback_and_ids_load_once(store, monkeypatch):
     assert sum('l1_fts MATCH' in s for s in sql) == 1
 
 
-def test_no_neighbor_sql_when_both_channels_full(store):
+@pytest.mark.parametrize("multi", [False, True])
+def test_neighbors_are_checked_even_when_both_channels_full(store, multi):
     store.upsert(fact('SQLite 选型', entities=['sqlite']))
     sql = []
     store._conn.set_trace_callback(sql.append)
-    for multi, adaptive, expected in [(False, True, False), (True, True, True), (False, False, True)]:
-        store.retrieval['adaptive_neighbor'] = adaptive
-        sql.clear()
-        store.search('SQLite', limit=1, multi_hop=multi, **SCOPE)
-        assert any('FROM l1_edges' in s for s in sql) is expected
-    store.retrieval['adaptive_neighbor'] = True
-    sql.clear()
-    store.search('SQLite', limit=2, **SCOPE)
-    assert any('FROM l1_edges' in s for s in sql)
+    store.search('SQLite', limit=1, multi_hop=multi, **SCOPE)
+    assert any('FROM l1_edges' in statement for statement in sql)
 
 
 def test_date_windows_reject_gaps_and_preserve_distinct_occurrences(store):

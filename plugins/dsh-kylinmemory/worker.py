@@ -49,7 +49,7 @@ def local_context(system, query, *, full=False):
     pipeline = provider._pipeline
     try:
         hits, evidence = pipeline.recall_bundle(
-            query, **scope, limit=12, include_l0=True, l0_limit=24, allow_assist=False,
+            query, **scope, limit=12, l0_limit=24, allow_assist=False,
         )
     except Exception:
         # Keep raw recall available if the fact index fails. Still respect
@@ -74,7 +74,9 @@ def local_context(system, query, *, full=False):
         profile = profile_context(system)
         if profile:
             result['profile'] = cleaned(profile)[:2000]
-        summaries = pipeline.recall_scene_summaries(query, **scope)
+        summaries = pipeline.recall_scene_summaries(
+            query, **scope, linked_ids=[a.id for a, _ in hits if a.id not in current],
+        )
         if summaries:
             result['scenes'] = [cleaned(item) for item in summaries]
         navigation = system.manager.build_system_prompt()
@@ -126,9 +128,9 @@ class Worker:
             # Each job has its own DSH route. Drain it before relinquishing that route.
             self.config["model"] = {"model": "dsh-current", "provider": "custom"}
             self.config["memory"]["atom"].update(
-                enable_dedup=True, enable_warmup=False, l1_idle_timeout_seconds=0,
+                l1_idle_timeout_seconds=0,
                 max_attempts=2, retry_base_delay_seconds=0,
-                scenario=dict(enabled=True, llm_enabled=True, l2_max_interval_seconds=0,
+                scenario=dict(l2_max_interval_seconds=0,
                               l2_delay_after_l1_seconds=3600))
             self.config["user_profile"].update(max_attempts=2, retry_base_delay_seconds=0)
         elif not self.offline:
@@ -183,7 +185,7 @@ class Worker:
             system.observe(user, cleaned(params["assistant"]))
             return True
         query = cleaned(params["query"])
-        if QueryRouter.route(query) == "skip":
+        if QueryRouter.should_skip(query):
             return ""
         if self.native or self.offline:
             result = local_context(system, query, full=self.native)

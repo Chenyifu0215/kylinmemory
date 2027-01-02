@@ -12,11 +12,8 @@ class QueryRouter:
         r"(?:请)?(?:格式化代码|代码格式化|翻译(?:成|为)(?:中文|英文)|"
         r"format (?:the )?code|translate (?:to|into) (?:chinese|english))"
     )
-    _scene = re.compile(r"回顾|复盘|规划|路线图|整体背景|总体计划|\b(?:recap|retrospective|roadmap|overview|plan for)\b")
 
     @classmethod
-    def route(cls, query: str) -> str:
+    def should_skip(cls, query: str) -> bool:
         text = query.casefold().strip().strip(".,!?。！？、， ")
-        if not text or cls._ack.fullmatch(text) or cls._format.fullmatch(text):
-            return "skip"
-        return "scene" if cls._scene.search(text) else "fact"
+        return not text or bool(cls._ack.fullmatch(text) or cls._format.fullmatch(text))

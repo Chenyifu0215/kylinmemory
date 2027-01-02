@@ -39,7 +39,7 @@ class Model:
 def config():
     return {'model': {'model': 'memory-test', 'base_url': 'https://memory.test/v1'},
         'memory': {'atom': {'embedding': {'mode': 'disabled'}, 'every_n_conversations': 2,
-            'enable_warmup': False, 'l1_idle_timeout_seconds': 0,
+            'l1_idle_timeout_seconds': 0,
             'scenario': {'l2_delay_after_l1_seconds': 9999, 'l2_max_interval_seconds': 0}}},
         'user_profile': {'retry_base_delay_seconds': 0}}
 
