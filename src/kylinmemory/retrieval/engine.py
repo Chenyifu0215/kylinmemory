@@ -12,6 +12,7 @@ from . import graph, single_hop
 from .assist import expand_query_with_llm, is_low_confidence, weak_query_evidence
 from .channels import L0Hit
 from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
+from .qa_evidence import prioritize_sources
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
 from .tokenizer import build_fts_match, index_text, query_terms, search_terms, span_scores, span_terms
 
@@ -47,9 +48,9 @@ def _select_evidence(rows, turns, limit, history, *, sources=None):
     def key(row):
         return (row.role, row.content) if sources is not None else row.message_id
 
-    def add_users(items):
+    def add_users(items, cap=limit):
         for row in items:
-            if len(selected) >= limit:
+            if len(selected) >= cap:
                 break
             if row.role == 'user':
                 selected.setdefault(key(row), row)
@@ -58,10 +59,11 @@ def _select_evidence(rows, turns, limit, history, *, sources=None):
         # A loose match to an assistant reply must never displace a user
         # hit. Preserve source order for QA with no matching replies.
         if turns:
-            add_users(rows)
+            # Keep direct L1 proof even if a loose assistant match brought
+            # in several raw user hits. A requested reply still comes first.
+            add_users(rows, limit - 3 if sources and not history else limit)
         add_users(sources or ())
-        if not turns:
-            add_users(rows)
+        add_users(rows)
 
     if not history:
         direct()
@@ -356,7 +358,7 @@ class RetrievalEngine:
         # Resolve pairs once, after all direct evidence is known. Context
         # expansion must never create extra lexical votes.
         if raw and _qa:
-            evidence = self._qa_evidence(hits, evidence, turns, history, scope, at, l0_limit)
+            evidence = self._qa_evidence(query, hits, evidence, turns, history, scope, at, l0_limit)
         elif turns:
             evidence = _select_evidence(evidence, turns, l0_limit, history)
         if cacheable:
@@ -381,16 +383,17 @@ class RetrievalEngine:
             exact_scope=True, limit=limit, multi_hop=multi_hop, allow_assist=allow_assist,
             allow_learning=False, l0_limit=5, as_of=as_of, _qa=True)[:2]
 
-    def _qa_evidence(self, hits, rows, turns, history, scope, at, limit):
+    def _qa_evidence(self, query, hits, rows, turns, history, scope, at, limit):
         cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
-        sources = []
         db = self.store.l0_db
-        for atom, _ in hits[:3]:
-            for row in db.read_user_evidence(atom):
-                if cutoff is None or row['timestamp'] <= cutoff:
-                    sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
-                                         row['timestamp'], 0.))
-        current = self._current_evidence(sources, scope)
+        atoms = [a for a, _ in hits[:10]]
+        groups = db.read_user_evidence_batch(atoms, **{k: scope[k] for k in _FIELDS})
+        sources = {r['id']: L0Hit(r['id'], r['session_id'], 'user', r['content'], r['timestamp'], 0.)
+                   for group in groups for r in group if cutoff is None or r['timestamp'] <= cutoff}
+        visible = {h.message_id: h for h in self._current_evidence(sources.values(), scope)}
+        current = prioritize_sources(
+            query, atoms, [[visible[r['id']] for r in group if r['id'] in visible] for group in groups],
+            calendar_zone=self.store.calendar_zone)
         selected = _select_evidence(rows, turns, limit, history, sources=current)
         if current and len(selected) < limit:
             neighbors = db.read_adjacent_user_evidence(

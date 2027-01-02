@@ -20,6 +20,7 @@ from kylinmemory.atom.event_dates import fill_event_dates
 from kylinmemory.atom.models import ATOM_TYPES, PRIORITY_MIN, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
 from kylinmemory.retrieval.graph import RELATIONS
+from kylinmemory.retrieval.tokenizer import search_terms, span_terms
 from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 try:
@@ -29,6 +30,18 @@ except Exception:  # pragma: no cover - pydantic is a core dependency
 
 
 _KEYWORD_LIMIT = 6
+_SCENE_LINK_LIMIT = 8
+_INCLUDES = re.compile(r"\bincludes?\b|包含|包括", re.I)
+_LINK_CUE = {
+    "CAUSES": re.compile(r"因为|所以|因此|导致|引起|致使|迫使|使得|由此|源于|由于|"
+                         r"\b(?:because|caused?|causes|led to|forced|due to|resulted in|as a result|"
+                         r"that's why|made (?:me|us|him|her|them))\b", re.I),
+    "PART_OF": re.compile(r"属于|包含|包括|组成|的一部分|子项目|"
+                          r"\b(?:includes?|included|comprises?|belongs? to|component of|"
+                          r"(?:as|is|was|are|were) (?:a )?part of)\b", re.I),
+    "RELATES_TO": re.compile(r"提到的|说的那个|有关联|指的是|对应的|"
+                             r"\b(?:refers? to|related to|mentioned earlier|speaking of|that same)\b", re.I),
+}
 _GENERIC_KEYWORDS = frozenset(
     "生活 日常 偏好 喜好 信息 记录 记忆 用户 其他 其它 一般 通用 general other info information note notes memory".split()
 )
@@ -130,23 +143,27 @@ _L1_MEMORY_PROPERTIES = {
     "event_end": {"type": "string", "description": "Inclusive end of continuous event only, same precision options."},
     "valid_from": {"type": "string", "description": "Effective time, zoned ISO 8601."},
     "valid_until": {"type": "string", "description": "Expiration, zoned ISO 8601."},
-    "ref": {"type": "integer", "minimum": 1,
-            "description": "Unique local number for a referenced memory in this response only."},
-    "relations": {
-        "type": "array", "maxItems": 4,
-        "description": "This memory CAUSES the effect, is PART_OF the whole, or explicitly RELATES_TO the target ref. Omit if unclear.",
-        "items": {
-            "type": "object", "additionalProperties": False,
-            "properties": {"target_ref": {"type": "integer", "minimum": 1},
-                           "relation": {"type": "string", "enum": sorted(RELATIONS)}},
-            "required": ["target_ref", "relation"],
-        },
-    },
     "is_ephemeral": {"type": "boolean", "description": "Temporary with known expiry."},
 }
 _L1_MEMORY_REQUIRED = [
     "content", "type", "priority", "source_message_ids", "entities",
 ]
+
+
+_SCENE_RELATIONS = {
+    "type": "array", "maxItems": _SCENE_LINK_LIMIT,
+    "description": "Explicit edges within this scene. from/to are 1-based positions in this memories array, "
+                   "never message IDs. Cause to effect, part to whole. [] if none.",
+    "items": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "from": {"type": "integer", "minimum": 1},
+            "to": {"type": "integer", "minimum": 1},
+            "type": {"type": "string", "enum": sorted(RELATIONS)},
+        },
+        "required": ["from", "to", "type"],
+    },
+}
 
 
 def _l1_extraction_tool() -> dict[str, Any]:
@@ -196,8 +213,9 @@ def _l1_extraction_tool() -> dict[str, Any]:
                                         "required": _L1_MEMORY_REQUIRED,
                                     },
                                 },
+                                "relations": _SCENE_RELATIONS,
                             },
-                            "required": ["scene_name", "message_ids", "memories"],
+                            "required": ["scene_name", "message_ids", "memories", "relations"],
                         },
                     },
                 },
@@ -284,14 +302,66 @@ def _validation_diagnostic(exc: Exception) -> str:
     return "schema:" + ",".join(parts) + suffix
 
 
+def _whole_points_to_part(source, target):
+    """Veto a reversed 'X includes Y' edge when the target identifies only Y."""
+    parts = _INCLUDES.split(source)
+    if len(parts) != 2:
+        return False
+    whole, part, other = (span_terms(search_terms(t)) for t in (*parts, target))
+    return bool((part - whole) & other) and not (whole - part) & other
+
+
+def _link_scene(edges, by_position, *, request_index, scene_index):
+    """Number raw positions before filtering so invalid items leave holes."""
+    if not isinstance(edges, list):
+        return
+    # A zero anywhere makes even in-range positions ambiguous. Never guess
+    # whether the model counted this scene from zero or from one.
+    if any(isinstance(e, dict) and any(type(e.get(k)) is int and e[k] == 0 for k in ("from", "to"))
+           for e in edges):
+        return
+    for edge in edges[:_SCENE_LINK_LIMIT]:
+        if not isinstance(edge, dict):
+            continue
+        src, dst, kind = edge.get("from"), edge.get("to"), edge.get("type")
+        if (type(src) is not int or type(dst) is not int or src == dst
+                or src not in by_position or dst not in by_position
+                or not isinstance(kind, str) or kind not in RELATIONS):
+            continue
+        source = by_position[src]
+        target = by_position[dst]
+        if kind == "PART_OF" and _whole_points_to_part(source.content, target.content):
+            continue
+        ref = f"{request_index}:{scene_index}:{dst}"
+        target.batch_refs = (ref,)
+        if (ref, kind) not in source.batch_links:
+            source.batch_links += ((ref, kind),)
+
+
+def _ground_links(items, batch):
+    """Separate user turns need an explicit link in their original evidence."""
+    targets = {ref: item for item in items for ref in item.batch_refs}
+    if not targets:
+        return
+    users = {m["message_id"]: m["content"] for m in batch if m["role"] == "user"}
+    for source in items:
+        valid = []
+        for ref, kind in source.batch_links:
+            if ref not in targets or kind not in _LINK_CUE:
+                continue
+            a = users.keys() & source.source_message_ids
+            b = users.keys() & targets[ref].source_message_ids
+            if a & b or any(_LINK_CUE[kind].search(users[mid]) for mid in a | b):
+                valid.append((ref, kind))
+        source.batch_links = tuple(valid)
+
+
 def _parse_scene_extraction(scenes: list[Any], *, request_index: int = 0) -> list[AtomCandidate]:
     """Normalize decoded tool results and isolate malformed memories."""
     if not isinstance(scenes, list):
         raise SemanticExtractionResponseError("tool_arguments_invalid")
     candidates: list[AtomCandidate] = []
-    refs = {}
-    links = []
-    for scene in scenes:
+    for scene_index, scene in enumerate(scenes, 1):
         if not isinstance(scene, dict):
             continue
 
@@ -320,13 +390,10 @@ def _parse_scene_extraction(scenes: list[Any], *, request_index: int = 0) -> lis
             if not isinstance(memories, list):
                 continue
 
-        for raw in memories:
+        by_position = {}
+        for position, raw in enumerate(memories, 1):
             if not isinstance(raw, dict):
                 continue
-            ref = raw.get("ref")
-            if type(ref) is int and ref > 0:
-                # Even a malformed duplicate makes a reference ambiguous.
-                refs[ref] = None if ref in refs else raw
             if not str(raw.get("content") or "").strip():
                 continue
             source_ids: list[int] = []
@@ -371,24 +438,10 @@ def _parse_scene_extraction(scenes: list[Any], *, request_index: int = 0) -> lis
                     keywords=raw.get("keywords") or [],
                     entities=raw.get("entities") or [],
                 ))
-                links.append((candidates[-1], raw))
+                by_position[position] = candidates[-1]
             except Exception as exc:
                 logger.debug("Skipping malformed scene memory: %s", type(exc).__name__)
-    for candidate, raw in links:
-        ref = raw.get("ref")
-        if type(ref) is int and refs.get(ref) is raw:
-            candidate.batch_refs = (f"{request_index}:{ref}",)
-        edges = raw.get("relations")
-        if isinstance(edges, list):
-            valid = []
-            for edge in edges[:4]:
-                if not isinstance(edge, dict):
-                    continue
-                target, kind = edge.get("target_ref"), edge.get("relation")
-                if (type(target) is int and refs.get(target) and refs[target] is not raw
-                        and isinstance(kind, str) and kind in RELATIONS):
-                    valid.append((f"{request_index}:{target}", kind))
-            candidate.batch_links = tuple(dict.fromkeys(valid))
+        _link_scene(scene.get("relations"), by_position, request_index=request_index, scene_index=scene_index)
     return candidates
 
 
@@ -732,7 +785,7 @@ class OpenAICompatibleAtomExtractor:
 
     # Bump when the model-facing JSON contract changes. This version is part
     # of durable-job idempotency, so settled sessions can be reprocessed.
-    version = "l1-v16-linked-evidence"
+    version = "l1-v17-scene-relations"
 
     def __init__(
         self,
@@ -880,6 +933,7 @@ class OpenAICompatibleAtomExtractor:
             if accepted:
                 from kylinmemory.atom.source_terms import preserve_source_terms
 
+                _ground_links(accepted, batch)
                 fill_event_dates(accepted, batch)
                 preserve_source_terms(accepted, batch)
                 previous = accepted[-1].scene_name

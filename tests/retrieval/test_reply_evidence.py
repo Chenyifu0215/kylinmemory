@@ -6,6 +6,7 @@ import pytest
 
 from kylinmemory.atom.models import Atom
 from kylinmemory.atom.storage import AtomStore
+from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.conversation.evidence import MemoryDB
 from kylinmemory.retrieval.packer import pack_context
 
@@ -32,6 +33,94 @@ def at(n):
 def store(tmp_path):
     with closing(MemoryDB(tmp_path / "raw.db")) as db, closing(AtomStore(tmp_path, l0_db=db)) as store:
         yield store
+
+
+@pytest.mark.parametrize('rank', [4, 5, 8, 10])
+@pytest.mark.parametrize('question,detail', [
+    ('When did Alex start pottery?', 'Alex: I started pottery yesterday.'),
+    ('How often does Alex do pottery?', 'Alex: I do pottery twice a week.'),
+    ('小明什么时候学陶艺？', '小明：我上周开始学陶艺。'),
+    ('小明每月上几次陶艺课？', '小明：我每月上两次陶艺课。'),
+    ('Which pottery workshop?', 'The pottery workshop is Oak.'),
+])
+def test_qa_protects_primary_evidence_and_finds_a_missing_detail_in_one_query(store, rank, question, detail):
+    db = store.l0_db
+    hits = []
+    for i in range(1, 12):
+        content = detail if i == rank else f'Alex: I did something else yesterday at {i}.'
+        if i == 11:
+            content = 'Alex: I started pottery at a workshop yesterday and go twice a week.'
+        say(db, i, 'user', content, sid=str(i))
+        hits.append((fact(i, 'Pottery 陶艺' if i in (rank, 11) else 'Unrelated'), {}))
+    # A single leading record with many confirmations must not crowd out ranks 2 and 3.
+    for i in range(12, 17):
+        say(db, i, 'user', f'Other confirmation {i}', sid='1')
+    hits[0][0].source_message_ids.extend(range(12, 17))
+    trace = []
+    db._conn.set_trace_callback(trace.append)
+    try:
+        rows = store.engine._qa_evidence(question, hits, [], {}, False,
+                                         dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5)
+    finally:
+        db._conn.set_trace_callback(None)
+    assert [row.message_id for row in rows] == [1, 2, 3, rank, 12]
+    assert sum('FROM l0_conversations' in statement for statement in trace) == 1
+
+
+def test_batch_sources_do_not_share_permissions_and_cannot_leak_through_tail(store):
+    db = store.l0_db
+    for i in range(1, 10):
+        say(db, i, 'user', f'Pottery yesterday {i}', sid=str(i), **({'user_id': 'bob'} if i == 7 else {}))
+    merged, invalid = fact(1, 'Merged'), fact(1, 'Invalid')
+    for item in (merged, invalid):
+        item.source_message_ids.append(2)
+    merged._source_links = ((2, 'merge'),)
+    outside = fact(3, 'Out of scope')
+    outside.userId = 'bob'
+    groups = db.read_user_evidence_batch([merged, invalid, outside, fact(7, 'Private')], **TENANT)
+    assert [[row['id'] for row in group] for group in groups] == [[1, 2], [], [], []]
+    forgotten = store.upsert(fact(6, 'Withdrawn proof'))
+    store.expire(forgotten.id)
+    hits = [(fact(i, 'Pottery'), {}) for i in (1, 2, 3, 6, 7, 9, 8)]
+    rows = store.engine._qa_evidence('When did I do pottery?', hits, [], {}, False,
+                                    dict(TENANT, valid_at=utc_iso(), exact_scope=True), at(8), 5)
+    assert [row.message_id for row in rows] == [1, 2, 3, 8]
+
+
+def test_qa_does_not_trade_project_details_for_an_unrelated_keyword_match(store):
+    for mid, text in enumerate(['Pottery project', 'The first bowl', 'My design was inspired by waves',
+                                'Second attempt', 'Pottery class', 'Another project',
+                                'The colors and patterns on the curtains were beautiful'], 1):
+        say(store.l0_db, mid, 'user', text)
+    primary = fact(1, 'Pottery project')
+    primary.source_message_ids.extend([2, 3, 4])
+    hits = [(primary, {}), (fact(5, 'Pottery class'), {}), (fact(6, 'Art project'), {}),
+            (fact(7, 'My new curtains'), {})]
+    rows = store.engine._qa_evidence('Why choose these colors and patterns for the pottery project?',
+                                    hits, [], {}, False, dict(TENANT, valid_at=utc_iso()), None, 5)
+    assert [row.message_id for row in rows] == [1, 2, 3, 4, 5]
+
+
+def test_unrequested_reply_matches_leave_room_for_three_primary_sources():
+    from kylinmemory.retrieval.channels import L0Hit
+    from kylinmemory.retrieval.engine import _select_evidence
+    users = [L0Hit(i, 's', 'user', str(i), i, 0.) for i in range(1, 9)]
+    reply = L0Hit(9, 's', 'assistant', 'a reply', 9, 0.)
+    chosen = _select_evidence(users[:5], {5: (users[4], reply)}, 5, False, sources=users[5:])
+    assert chosen == users[:2] + users[5:]
+
+
+@pytest.mark.parametrize('query,raw', [
+    ('study', 'I studied there.'), ('sunrise', 'I saw the sun-rise.'),
+    ('alpha42', 'The project is Alpha_42.'), ('陶艺', '我昨天上了陶艺课。'),
+])
+def test_supplement_prefilter_keeps_inflections_and_joined_terms(query, raw):
+    from kylinmemory.retrieval.channels import L0Hit
+    from kylinmemory.retrieval.qa_evidence import prioritize_sources
+    atoms = [fact(i, 'A paraphrase') for i in range(4)]
+    rows = [[L0Hit(i, 's', 'user', text, i, 0.)] for i, text in enumerate(['one', 'two', 'three', raw])]
+    result = prioritize_sources(query, atoms, rows, calendar_zone=timezone.utc)
+    assert [r.message_id for r in result] == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("query", ["ERR_319", "What did you recommend for Saturn?",

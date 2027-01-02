@@ -126,3 +126,95 @@ def test_user_evidence_carries_local_speaking_date_only_when_known():
     packed = pack_context([], l0_hits=hits, calendar_zone=calendar_zone("Asia/Shanghai"))
     assert "[sent 2024-03-01] [user #1] I moved yesterday" in packed
     assert packed.count("[sent ") == 1 and "[user #2] undated" in packed
+
+
+def dated_turns(texts, facts):
+    from kylinmemory.atom.event_dates import fill_event_dates
+
+    batch = [dict(message_id=i, role='user', content=t, time='2026-04-15T12:00:00Z')
+             for i, t in enumerate(texts, 1)]
+    items = []
+    for text, ids, *stamp in facts:
+        item = candidate(ids=ids, event_start=stamp[0] if stamp else None)
+        item.content = text
+        items.append(item)
+    fill_event_dates(items, batch)
+    return [(item.event_start, item.event_end) for item in items]
+
+
+@pytest.mark.parametrize('other, expected', [
+    ('We loved the dinosaurs.', '2026-04-14'),
+    ('Mel: I visited the museum last night.', '2026-04-14'),
+    ('Mel: I visited the museum last month.', None),
+    ('Lee: I visited the museum last year.', '2026-04-14'),
+    ('Mel: I visited a different city last year.', '2026-04-14'),
+    ('Lee visited the museum last year.', '2026-04-14'),
+])
+def test_multiple_sources_must_agree_on_same_event(other, expected):
+    assert dated_turns(['Mel: I visited the museum yesterday.', other],
+                       [('Mel visited the museum', [1, 2])]) == [(expected, None)]
+
+
+@pytest.mark.parametrize('source,facts,expected', [
+    ('I adopted a puppy yesterday. I also joined a book club.',
+     ['The user adopted a puppy', 'The user joined a book club'], ['2026-04-14', None]),
+    ('I bought a camera yesterday and I bought a bicycle last year.',
+     ['The user bought a camera', 'The user bought a bicycle'], ['2026-04-14', '2025']),
+    ('我昨天参加了展会，今天参加了读书会。',
+     ['用户参加了展会', '用户参加了读书会'], ['2026-04-14', '2026-04-15']),
+    ('I visited the museum yesterday. I love the museum.',
+     ['The user visited the museum', 'The user loves the museum'], ['2026-04-14', None]),
+    ('Caroline adopted a puppy yesterday.',
+     ['Caroline adopted a puppy', 'Caroline adopted a kitten'], ['2026-04-14', None]),
+    ('小王昨天参加了展会。',
+     ['小王参加了展会', '小王参加了读书会'], ['2026-04-14', None]),
+    ('昨天我搬家了，今天我入职。',
+     ['用户搬家了', '用户入职'], ['2026-04-14', '2026-04-15']),
+    ('Lee graduated yesterday.',
+     ['Lee graduated', 'Mel graduated'], ['2026-04-14', None]),
+    ('Lee: I met my mentors last week.',
+     ['Lee met mentors', 'Lee has known the mentors for years'], ['2026-04-06', None]),
+    ('I went hiking yesterday. The hike was fun.',
+     ['The user went hiking', 'The user went shopping'], ['2026-04-14', None]),
+    ('昨天我参加了画展，妈妈喜欢这幅画。',
+     ['用户参加了画展', '妈妈喜欢画展'], ['2026-04-14', None]),
+])
+def test_message_shared_across_atoms_requires_local_event_match(source, facts, expected):
+    results = dated_turns([source], [(text, [1]) for text in facts])
+    assert [start for start, _ in results] == expected
+
+
+@pytest.mark.parametrize('source,expected', [
+    ('I signed up for a class yesterday.', '2026-04-14'),
+    ('I signed up for a class last night.', '2026-04-14'),
+    ('I signed up for a class last year.', '2025'),
+    ('I signed up for a class this month.', '2026-04-15'),
+    ('I signed up for a class yesterday on May 3, 2023.', '2026-04-15'),
+    ('I signed up yesterday. Orientation is on March 5.', '2026-04-15'),
+    ('I signed up yesterday, registration opened 2026-04-10.', '2026-04-15'),
+    ('昨天我报名了课程，开课是4月20日。', '2026-04-15'),
+    ('I was told she signed up yesterday.', '2026-04-15'),
+])
+def test_only_obvious_copied_source_day_can_be_corrected(source, expected):
+    assert dated_turns([source], [('The user signed up for a class', [1], '2026-04-15')]) == [(expected, None)]
+
+
+@pytest.mark.parametrize('stamp', ['2026-04-13', '2026-04', '2026', '2026-04-15T23:00:00Z'])
+def test_never_replace_other_days_partial_dates_or_instants(stamp):
+    assert dated_turns(['I visited the museum yesterday.'],
+                       [('The user visited the museum', [1], stamp)]) == [(stamp, None)]
+
+
+def test_a_relative_time_alone_cannot_overwrite_another_events_date():
+    assert dated_turns(['Caroline adopted a puppy yesterday.'],
+                       [('Caroline adopted a kitten', [1], '2026-04-15')]) == [('2026-04-15', None)]
+    assert dated_turns(['我昨天搬家了。'],
+                       [('用户搬家了', [1], '2026-04-15')]) == [('2026-04-14', None)]
+
+
+def test_current_month_and_completed_ranges_keep_precision():
+    assert dated_turns(['本月我参加了画展。', 'I joined the club this month.'],
+                       [('用户参加了画展', [1]), ('The user joined the club', [2])]) == [
+                           ('2026-04', None), ('2026-04', None)]
+    item = candidate(event_start='2026-04-15', event_end='2026-04-17')
+    assert extract('Yesterday I attended a conference.', item)[0].event_end == '2026-04-17'

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from kylinmemory.atom.extraction import OpenAICompatibleAtomExtractor
+from kylinmemory.atom.extraction import OpenAICompatibleAtomExtractor, _l1_extraction_tool
 from kylinmemory.atom.models import Atom
 from kylinmemory.memory.layered import AtomMemoryProvider
 from kylinmemory.pipeline.manager import MemoryPipelineManager
@@ -19,8 +19,13 @@ def fact(text, mid=1, **kw):
     return dict(content=text, type="fact", priority=80, source_message_ids=[mid], **kw)
 
 
-def response(memories):
-    args = dict(scenes=[dict(scene_name="宠物就诊", message_ids=[1], memories=memories)])
+def edge(src, dst, kind="CAUSES"):
+    return {"from": src, "to": dst, "type": kind}
+
+
+def response(memories, relations=(), *scenes):
+    args = dict(scenes=[dict(scene_name="宠物就诊", message_ids=[1], memories=memories,
+                             relations=relations), *scenes])
     function = dict(name="l1_memory_extraction", arguments=json.dumps(args))
     return dict(choices=[dict(message=dict(tool_calls=[dict(function=function)]))])
 
@@ -38,13 +43,11 @@ def provider(tmp_path):
 
 
 def test_extract_forward_edge_and_resolve_after_dedup(tmp_path, monkeypatch):
-    link = dict(target_ref=2, relation="CAUSES")
     calls = []
     def request(**kw):
         calls.append(kw)
-        return response([fact("年糕误食巧克力", ref=1, relations=[link, link]),
-                         fact("兽医给年糕打止吐针", ref=2),
-                         fact("兽医给年糕打止吐针", 2, ref=3, relations=[dict(target_ref=2, relation="PART_OF")])])
+        return response([fact("年糕误食巧克力"), fact("兽医给年糕打止吐针"), fact("兽医给年糕打止吐针", 2)],
+                        [edge(1, 2), edge(1, 2), edge(3, 2, "PART_OF")])
     monkeypatch.setattr("kylinmemory.llm.client.call_llm", request)
     owner = provider(tmp_path)
     try:
@@ -58,29 +61,100 @@ def test_extract_forward_edge_and_resolve_after_dedup(tmp_path, monkeypatch):
         owner.shutdown()
 
 
-def test_ambiguous_or_rejected_endpoints_cannot_retarget(tmp_path, monkeypatch):
-    pairs = [dict(target_ref=ref, relation="PART_OF") for ref in [1, 2, 3, 4]]
-    batch = response([fact("第一条", ref=1, relations=pairs),
-                      fact("被过滤", 99, ref=2), fact("第三条", ref=3),
-                      fact("重复编号", ref=3, relations=[dict(target_ref=True, relation="CAUSES")]),
-                      fact("无效日期", ref=4, event_start="bad"),
-                      fact("无效关系", relations=[{}, "bad", dict(target_ref=1, relation=["CAUSES"])])])
+def test_schema_numbers_memories_implicitly_per_scene():
+    scene = _l1_extraction_tool()["function"]["parameters"]["properties"]["scenes"]["items"]
+    properties = scene["properties"]
+    assert "relations" in scene["required"]
+    assert {"ref", "relations"}.isdisjoint(properties["memories"]["items"]["properties"])
+    fields = properties["relations"]["items"]["properties"]
+    assert fields["from"] == fields["to"] == {"type": "integer", "minimum": 1}
+    assert set(fields["type"]["enum"]) == {"CAUSES", "PART_OF", "RELATES_TO"}
+
+
+@pytest.mark.parametrize("whole, part", [
+    ("The Atlas migration project includes a separate billing migration.", "The billing migration finished."),
+    ("春季工程包含车站改造。", "车站改造已竣工。"),
+])
+def test_explicit_inclusion_never_links_whole_to_component(whole, part):
+    from kylinmemory.atom.extraction import _parse_scene_extraction
+    items = _parse_scene_extraction([dict(scene_name="工程", memories=[fact(whole), fact(part)],
+                                          relations=[edge(1, 2, "PART_OF"), edge(2, 1, "PART_OF")])])
+    assert not items[0].batch_links
+    assert items[1].batch_links == ((items[0].batch_refs[0], "PART_OF"),)
+
+
+def test_rejected_endpoints_leave_holes_in_each_scene(tmp_path, monkeypatch):
+    batch = response(
+        [fact("原因 A"), fact("被过滤", 99), fact("无效日期", event_start="bad"), None, fact("结果 A")],
+        [edge(1, n) for n in (1, 2, 3, 4, 5, 6)],
+        dict(scene_name="项目验收", message_ids=[2],
+             memories=[fact("整体 B", 2), fact("部分 B", 2)],
+             relations=[edge(2, 1, "PART_OF"), edge(2, 5), edge(3, 1)]))
     monkeypatch.setattr("kylinmemory.llm.client.call_llm", lambda **_: batch)
     owner = provider(tmp_path)
     try:
         p = owner._pipeline
-        assert len(p.ingest([message(1)], user_id="u")["written"]) == 4
+        assert len(p.ingest([message(1), message(2)], user_id="u")["written"]) == 4
+        assert set(edges(p.atoms)) == {("原因 A", "结果 A", "CAUSES"), ("部分 B", "整体 B", "PART_OF")}
+    finally:
+        owner.shutdown()
+
+
+@pytest.mark.parametrize("invalid", [
+    [edge(0, 1), edge(1, -1), edge(1, True), edge(True, 2), edge(1.0, 2), edge(1, "2")],
+    [edge(1, 1), edge(1, 2, ["CAUSES"]), edge(1, 2, "UNKNOWN"), {}, None, "bad"],
+    {"from": 1, "to": 2, "type": "CAUSES"}, None,
+])
+def test_bad_edges_do_not_drop_memories_or_accept_legacy_refs(tmp_path, monkeypatch, invalid):
+    batch = response([fact("第一条", ref=1, relations=[dict(target_ref=2, relation="CAUSES")]),
+                      fact("第二条", ref=2)], invalid)
+    monkeypatch.setattr("kylinmemory.llm.client.call_llm", lambda **_: batch)
+    owner = provider(tmp_path)
+    try:
+        p = owner._pipeline
+        assert len(p.ingest([message(1)], user_id="u")["written"]) == 2
         assert not edges(p.atoms)
     finally:
         owner.shutdown()
 
 
+def test_zero_based_scene_loses_only_its_edges():
+    from kylinmemory.atom.extraction import _parse_scene_extraction
+    items = _parse_scene_extraction([
+        dict(scene_name="A", memories=[fact("a"), fact("b"), fact("c")],
+             relations=[edge(1, 0), edge(2, 1)]),
+        dict(scene_name="B", memories=[fact("d"), fact("e")], relations=[edge(1, 2)]),
+    ])
+    assert len(items) == 5
+    assert all(not item.batch_links and not item.batch_refs for item in items[:3])
+    assert items[3].batch_links == ((items[4].batch_refs[0], "CAUSES"),)
+
+
+@pytest.mark.parametrize('kind,detail,expected', [
+    ("CAUSES", "这直接导致了服务中断。", True),
+    ("CAUSES", "That forced the team to cancel the workshop.", True),
+    ("PART_OF", "The workshop is part of the spring festival.", True),
+    ("RELATES_TO", "This refers to the launch mentioned earlier.", True),
+    ("CAUSES", "My friend also went there.", False),
+    ("PART_OF", "We both live in London.", False),
+    ("RELATES_TO", "上周我也去了杭州。", False),
+])
+def test_distinct_turns_need_direct_evidence_for_a_scene_edge(monkeypatch, kind, detail, expected):
+    batch = response([fact("事实 A"), fact("事实 B", 2)], [edge(1, 2, kind)])
+    monkeypatch.setattr("kylinmemory.llm.client.call_llm", lambda **_: batch)
+    items = OpenAICompatibleAtomExtractor().extract([
+        dict(id=1, role="user", content="The team met in London."),
+        dict(id=2, role="user", content=detail),
+    ]).memories
+    assert len(items) == 2
+    assert any(item.batch_links for item in items) is expected
+
+
 def test_request_local_numbers_survive_checkpoint_replay(tmp_path, monkeypatch):
     replies = iter([
-        response([fact("原因 A", ref=1, relations=[dict(target_ref=2, relation="CAUSES")]), fact("结果 A", ref=2)]),
+        response([fact("原因 A"), fact("结果 A")], [edge(1, 2)]),
         TimeoutError("interrupted"),
-        response([fact("原因 B", 11, ref=1, relations=[dict(target_ref=2, relation="CAUSES")]),
-                  fact("结果 B", 11, ref=2)]),
+        response([fact("原因 B", 11), fact("结果 B", 11)], [edge(1, 2)]),
     ])
     def request(**kw):
         item = next(replies)
