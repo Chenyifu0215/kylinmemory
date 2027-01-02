@@ -10,6 +10,7 @@ from .graph import _relevance
 from .tokenizer import build_fts_match, independent_terms, search_terms
 
 
+INTERSECTION_WEIGHT = .85
 _COLLECTION = re.compile(
     r"\b(?:both|how many|where (?:has|have)|what are|(?:what|which) (?!does\b)[a-z]{3,}s)\b"
     r"|哪些|哪几|分别|各自|列出|多少种|都(?:有|去过|做过|用过|参加过)", re.I)

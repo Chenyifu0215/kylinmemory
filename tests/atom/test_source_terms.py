@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from kylinmemory.atom.extraction import AtomCandidate, OpenAICompatibleAtomExtractor
 
 
@@ -22,6 +24,53 @@ def test_missing_originals_preserve_model_terms_and_exclude_other_sources():
     atom, = extract('My camera is a Fujifilm X-T50 with a 35mm lens. My bicycle is BZ99.',
                     item('Camera with interchangeable lens', entities=['Fujifilm'], keywords=['photography']))
     assert atom.keywords == ['photography', 'X-T50', '35mm']
+
+
+@pytest.mark.parametrize('anchor,ask,answer,summary', [
+    ('Rae: I went to a concert.', 'Sam: Nice! What concert was it?',
+     'Rae: Thanks! It was Avery Morgan, what a voice!', 'Rae went to an Avery Morgan concert.'),
+    ('小张：周末我看了一部电影。', '小李：电影叫什么？',
+     '小张：叫《流浪地球》。', '小张周末看了电影《流浪地球》。'),
+])
+def test_short_answer_with_unique_name_gets_a_citation_without_new_content(anchor, ask, answer, summary):
+    memory = item(summary)
+    memory.source_message_ids = [12]
+    turns = [dict(id=mid, role='user', content=text)
+             for mid, text in zip((12, 34, 99), (anchor, ask, answer))]
+    extractor = OpenAICompatibleAtomExtractor()
+    with patch.object(extractor, '_request', return_value=[memory]) as request:
+        fact, = extractor.extract(turns).memories
+    request.assert_called_once()
+    assert fact.source_message_ids == [12, 99]
+    assert fact.content == summary
+
+
+@pytest.mark.parametrize('change', [
+    {'speaker': 'Sam'}, {'role': 'assistant'}, {'role': 'tool'}, {'question': 'Which restaurant?'},
+    {'reply': 'It was Avery Morgan?'},
+    {'reply': 'It was Avery Morgan. It was Alex Jones.'},
+    {'reply': 'It was Avery Morgan. Wrong, ignore that.'},
+    {'reply': 'It was Avery Morgan. My PIN is 1234.'},
+    {'after': 'Forget the concert.'}, {'after': 'Avery Morgan is great.'},
+    {'summary': 'Rae went to a concert.'}, {'summary': 'Sam went to an Avery Morgan concert.'},
+    {'summary': 'Raegan went to an Avery Morgan concert.'},
+    {'summary': 'Rae went to an Avery Morganville concert.'},
+    {'question': 'Which concert? Which hotel?'},
+])
+def test_uncertain_answer_never_extends_provenance(change):
+    memory = item(change.get('summary', 'Rae went to an Avery Morgan concert.'))
+    memory.source_message_ids = [1]
+    speaker = change.get('speaker', 'Rae')
+    turns = [
+        dict(id=1, role='user', content='Rae: I went to a concert.'),
+        dict(id=2, role='user', content='Sam: ' + change.get('question', 'Which concert?')),
+        dict(id=3, role=change.get('role', 'user'), content=speaker + ': ' + change.get('reply', 'It was Avery Morgan.')),
+        dict(id=4, role='user', content=change.get('after', 'OK.')),
+    ]
+    extractor = OpenAICompatibleAtomExtractor()
+    with patch.object(extractor, '_request', return_value=[memory]):
+        fact, = extractor.extract(turns).memories
+    assert fact.source_message_ids == [1]
 
 
 def test_separate_facts_and_ambiguous_evidence():

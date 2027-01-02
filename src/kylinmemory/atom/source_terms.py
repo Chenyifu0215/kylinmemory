@@ -26,6 +26,11 @@ _NEGATIVE = re.compile(
 _ZH_OLD_STATE = re.compile(r"以前我?(?:住|使用|用|在|是)|曾经我?(?:住|使用|用|是)")
 _CLAUSE = re.compile(r"[,，]|\b(?:but|though|although|however)\b|但是|不过|但(?!是)|而是|却", re.I)
 _SENTENCE = re.compile(r"[。！？!?;；\n]+|\.(?=\s|$)")
+_SPEAKER = re.compile(r"^([\w.-]{1,40})[:：]\s*")
+_NAMED_REPLY = re.compile(
+    r"(?:^|[.!?。！？]\s*)(?:(?:It was|It is|It's) ([A-Z][a-z]+(?: [A-Z][a-z]+){1,3})"
+    r"|(?:是|叫|名叫)[《「“]([^》」”\n]{2,32})[》」”])(?=[,.!，。！]|$)")
+_ASK = re.compile(r"(?:^|[.!。！])([^.!?。！？]+)[?？]")
 _TERM = re.compile(r"[《「『“【]([\u3400-\u9fff]{2,12})[》」』”】]|[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
 _HAN = re.compile(r"[\u3400-\u9fff]+")
 _ZH_PREDICATE = r"最喜欢|喜欢|最爱|偏爱|必点|[只爱][吃喝看用买]|[买喝吃去看]了"
@@ -146,6 +151,52 @@ def _forgotten_terms(batch):
                     withdrawn_pairs.update(run[j:j+2] for j in range(len(run)-1))
                 blocked.update(keyword_key(m[1] or m[0]) for m in _TERM.finditer(sentence))
     return blocked, withdrawals, withdrawn_pairs
+
+
+def link_named_replies(items, batch):
+    """Repair a missing citation, never infer a name or create a fact.
+
+    Require the original speaker to answer a question about the cited
+    event immediately, with a name already present verbatim in one fact.
+    """
+    if len(batch) < 3 or any(_FORGET.search(m['content']) for m in batch):
+        return
+    by_source = defaultdict(list)
+    for item in items:
+        if item.type == 'fact' and not item.profile_group and len(item.source_message_ids) == 1:
+            by_source[item.source_message_ids[0]].append(item)
+    for anchor, question, reply in zip(batch, batch[1:], batch[2:]):
+        candidates = by_source.get(anchor['message_id'])
+        if not candidates or any(m['role'] != 'user' for m in (anchor, question, reply)):
+            continue
+        if len({m['message_id'] for m in (anchor, question, reply)}) != 3:
+            continue
+        source, ask, answer = (m['content'] for m in (anchor, question, reply))
+        if len(ask) > 512 or ask.count('?') + ask.count('？') != 1:
+            continue
+        first, asker, last = map(_SPEAKER.match, (source, ask, answer))
+        if not first or not asker or not last or first[1] != last[1] or first[1] == asker[1]:
+            continue
+        if len(answer) > 512 or any(p.search(answer) for p in (_SENSITIVE, _NEGATIVE, _SKIP_SENTENCE)):
+            continue
+        names = _NAMED_REPLY.findall(answer[last.end():])
+        asks = _ASK.findall(ask[asker.end():])
+        if len(names) != 1 or len(asks) != 1:
+            continue
+        name = names[0][0] or names[0][1]
+        if sum(name in m['content'] for m in batch) != 1:
+            continue
+        topic = span_terms(search_terms(source[first.end():]))
+        topic &= span_terms(search_terms(asks[0]))
+        if not topic:
+            continue
+        # Do not attach "Rae" to "Raegan", or "Avery Morgan" to "Avery Morganville".
+        speaker = re.escape(first[1]) + (r'(?![\w-])' if first[1].isascii() else '')
+        title = rf'(?<![\w-]){re.escape(name)}(?![\w-])' if names[0][0] else re.escape(name)
+        supported = [a for a in candidates if re.match(speaker, a.content) and re.search(title, a.content)
+                     and topic & span_terms(search_terms(a.content))]
+        if len(supported) == 1:
+            supported[0].source_message_ids = sorted({anchor['message_id'], reply['message_id']})
 
 
 def preserve_source_terms(items, batch):

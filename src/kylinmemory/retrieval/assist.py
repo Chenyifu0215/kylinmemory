@@ -2,6 +2,8 @@
 import json
 import logging
 
+from .tokenizer import index_text
+
 logger = logging.getLogger(__name__)
 
 _REWRITE_PROMPT = (
@@ -15,7 +17,8 @@ def is_low_confidence(hits, threshold=0.0175, min_results=1, *, only_on_empty=Tr
     if not hits or only_on_empty:
         return not hits
     top = hits[0][1]
-    return len(hits) < min_results or top.get('pre_span_score', top['final_score']) < threshold
+    confidence = top.get('base_confidence', top.get('pre_span_score', top['final_score']))
+    return len(hits) < min_results or confidence < threshold
 
 
 def weak_query_evidence(quality):
@@ -23,6 +26,35 @@ def weak_query_evidence(quality):
     return (quality['strict_evaluated'] and quality['strict_hit_count'] == 0
             and quality['span_evaluated'] and quality['span_coverage'] < .4
             and not quality['has_distinctive_entity'])
+
+
+def fuse_rewrite(local, rewritten, limit, *, question=None, multi_hop=False):
+    """Keep the local winner. Fuse ranks, never raw scores from different queries."""
+    for _, info in rewritten:
+        info['assist_triggered'] = True
+    if not local:
+        return rewritten[:limit]
+    winner = local[0][0].id
+    topics = question.topics if question and question.name else set()
+    # Insert rewrites first: a tie for the only free slot should try the
+    # synonym. A person-only hit can fill spare space but gets no extra vote.
+    pool, votes = {}, {}
+    for rank, (atom, info) in enumerate(rewritten, 1):
+        if atom.id != winner:
+            pool[atom.id] = atom, info
+            votes[atom.id] = 1 / (60 + rank)
+    for rank, (atom, info) in enumerate(local[1:], 2):
+        pool.setdefault(atom.id, (atom, info))
+        votes.setdefault(atom.id, 0.)
+        if multi_hop:
+            continue
+        if topics:
+            text = ' '.join([atom.content[:512], *atom.entities, *atom.keywords])
+            if topics.isdisjoint(index_text(text).split()):
+                continue
+        votes[atom.id] += 1 / (60 + rank)
+    order = sorted(pool, key=votes.get, reverse=True)
+    return local[:1] + [pool[uid] for uid in order[:limit - 1]]
 
 
 def expand_query_with_llm(query, *, scene_hints=(), entity_hints=(), config, assist_fn=None, main_runtime=None):

@@ -6,7 +6,8 @@ import pytest
 
 from kylinmemory.atom.models import Atom
 from kylinmemory.atom.storage import AtomStore
-from kylinmemory.retrieval.assist import is_low_confidence, weak_query_evidence
+from kylinmemory.retrieval.assist import fuse_rewrite, is_low_confidence, weak_query_evidence
+from kylinmemory.retrieval.questions import Question
 from kylinmemory.retrieval.tokenizer import span_scores
 
 
@@ -99,6 +100,22 @@ def test_ordinary_rewrite_keeps_local_top_and_deduplicates(tmp_path):
         rewrite.assert_called_once()
         assert db.search('weekend', limit=1)[0].id == 'a'
         assert db.search('summit', limit=1)[0].id == 'b'
+
+
+def test_assist_fuses_both_lists_instead_of_overwriting_the_local_tail():
+    def hits(keys):
+        return [(record(k, 'Kai plays violin', 'fact', 80), {}) for k in keys]
+
+    original, more = hits('abcde'), hits('xyczd')
+    fused = fuse_rewrite(original, more, 5)
+    ids = [a.id for a, _ in fused]
+    assert ids == ['a', 'c', 'd', 'x', 'y']
+    assert 'assist_triggered' not in fused[0][1]
+    assert [a.id for a, _ in fuse_rewrite(hits('abcde'), hits('uvwxy'), 5)] == ['a', 'u', 'v', 'b', 'w']
+    assert [a.id for a, _ in fuse_rewrite(hits('abcde'), hits('uvwxy'), 5, multi_hop=True)] == list('auvwx')
+    only_name = [(record(k, 'Kai went hiking', 'fact', 80), {}) for k in 'abcde']
+    question = Question.parse('What instrument does Kai play?')
+    assert [a.id for a, _ in fuse_rewrite(only_name, hits('uvwxy'), 5, question=question)] == list('auvwx')
 
 
 def test_preference_query_uses_general_confidence_threshold(tmp_path):
