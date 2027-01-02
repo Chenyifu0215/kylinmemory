@@ -85,7 +85,7 @@ def query_terms(text, limit=24, *, stem=True):
         return dict.fromkeys(t for t in _tokens(value, stem=stem) if t not in _STOP and len(t) <= 128)
 
     raw = text[:4096]
-    segmented = _ZH_QUERY_SPLIT.sub(" ", raw)
+    segmented = raw if raw.isascii() else _ZH_QUERY_SPLIT.sub(" ", raw)
     distinct = collect(segmented)
     if not distinct and segmented != raw:
         distinct = collect(raw)
@@ -112,6 +112,21 @@ def span_terms(terms):
     return {_stem_en(term) for term in terms}
 
 
+def span_probes(roots):
+    # English stems are prefixes except for -ied/-ies -> y.
+    return [(w, w[:-1] if w.endswith("y") else w) for w in roots]
+
+
+def possible_span_terms(text, probes):
+    """A cheap upper bound. Compound tokens can match their joined form."""
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text)
+    text = text.casefold()
+    if any(c in text for c in "._/#-"):
+        text += " " + text.translate(_JOINED)
+    return {w for w, prefix in probes if prefix in text}
+
+
 def _span_matches(atom, roots):
     """Keep distinct sentence matches for both document frequency and scoring."""
     metadata = ' '.join([*atom.entities, *atom.keywords])
@@ -120,17 +135,11 @@ def _span_matches(atom, roots):
     if not remaining:
         return [roots]
     matches = set()
-    probes = [(w, w[:-1] if w.endswith("y") else w) for w in remaining]
+    probes = span_probes(remaining)
     long_text = len(atom.content) > 512
     for sentence in _SENTENCE.split(atom.content):
         if long_text:
-            text = sentence if sentence.isascii() else unicodedata.normalize("NFKC", sentence)
-            text = text.casefold()
-            # Stems are prefixes except for -ied/-ies -> y. Compound tokens
-            # may match both individual parts and their joined form.
-            if any(c in text for c in "._/#-"):
-                text += " " + text.translate(_JOINED)
-            upper = {w for w, prefix in probes if prefix in text}
+            upper = possible_span_terms(sentence, probes)
             # Only a single already verified span can dominate this sentence.
             # Its subsets cannot change either document frequency or max score.
             if not upper or any(upper <= match for match in matches):

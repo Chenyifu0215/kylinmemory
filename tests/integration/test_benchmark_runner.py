@@ -4,6 +4,26 @@ import sys
 from types import SimpleNamespace
 
 
+def test_offline_review_keeps_original_score_and_rejects_stale_labels():
+    import pytest
+    from tests.benchmarks.qa_review import compare, sheet
+    rows = [dict(id='a', category='time', question='When?', reference='2023-01-01',
+                 prediction='Recently.', correct=True, judge_reason='good', context='private'),
+            dict(id='b', category='fact', question='Which?', reference='pear',
+                 prediction='A pear.', correct=True)]
+    a, b = sheet(rows)
+    assert not {'correct', 'judge_reason', 'context'} & a.keys()
+    a.update(strict_correct=False, reason='Missing date')
+    with pytest.raises(ValueError, match='invalid verdict'):
+        compare(rows, [a, b])
+    b.update(strict_correct=True)
+    assert compare(rows, [b, a])['total'] == dict(n=2, original=2, strict=1)
+    assert rows[0]['correct'] is True
+    for invalid in ([a], [a, a], [a, dict(b, prediction='Other')], [dict(a, reason=''), b]):
+        with pytest.raises(ValueError):
+            compare(rows, invalid)
+
+
 def test_dataset_replay_and_metrics(monkeypatch):
     path = Path(__file__).resolve().parents[1] / 'benchmarks/evaluate.py'
     spec = importlib.util.spec_from_file_location('memory_benchmark', path)

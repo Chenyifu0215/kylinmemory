@@ -205,32 +205,47 @@ class MemoryDB(SessionDB):
         return tuple(row) == (len(ids), 1, 1)
 
     def read_user_evidence(self, atom, *, limit: int = 50) -> list[dict]:
-        ids = set(atom.source_message_ids)
-        if not ids or limit <= 0:
-            return []
-        extra = {mid for mid, kind in getattr(atom, "_source_links", ()) if kind in ("merge", "confirm")}
-        # Retain primary proof first and favor recent confirmations over old
-        # ones when a frequently confirmed fact exceeds the reading budget.
-        direct = sorted(ids - extra)[:limit]
-        ids = direct + sorted(ids & extra, reverse=True)[:limit - len(direct)]
-        placeholders = ",".join("?" for _ in ids)
+        return self.read_user_evidence_batch(
+            [atom], team_id=atom.teamId, user_id=atom.userId, agent_id=atom.agentId,
+            task_id=atom.taskId, limit=limit)[0]
+
+    def read_user_evidence_batch(self, atoms, *, team_id, user_id, agent_id, task_id,
+                                 limit: int = 50) -> list[list[dict]]:
+        """One scoped query, one result list per atom, including empty groups."""
+        scope = (team_id, user_id, agent_id, task_id)
+        groups, requested = [], set()
+        for atom in atoms:
+            if limit <= 0 or (atom.teamId, atom.userId, atom.agentId, atom.taskId) != scope:
+                groups.append(([], set()))
+                continue
+            ids = set(atom.source_message_ids)
+            extra = {mid for mid, kind in getattr(atom, "_source_links", ()) if kind in ("merge", "confirm")}
+            # Keep direct proof before the most recent verified confirmations.
+            selected = sorted(ids - extra)[:limit]
+            selected.extend(sorted(ids & extra, reverse=True)[:limit - len(selected)])
+            requested.update(selected)
+            groups.append((selected, extra))
         with self._lock:
-            if self._conn is None:
-                return []
+            if not requested or self._conn is None:
+                return [[] for _ in groups]
             rows = self._conn.execute(
-                f"""SELECT message_id AS id, role, message_text AS content, timestamp,
-                           session_id, team_id, task_id, user_id, agent_id
-                    FROM l0_conversations WHERE team_id=? AND task_id=? AND user_id=? AND agent_id=?
-                    AND message_id IN ({placeholders})
-                    AND role='user'
-                    ORDER BY timestamp,message_id""",
-                (atom.teamId, atom.taskId, atom.userId, atom.agentId, *ids),
+                """SELECT message_id AS id, role, message_text AS content, timestamp,
+                          session_id, team_id, task_id, user_id, agent_id
+                   FROM l0_conversations WHERE team_id=? AND user_id=? AND agent_id=? AND task_id=?
+                     AND message_id IN (SELECT value FROM json_each(?)) AND role='user'""",
+                (*scope, json.dumps(sorted(requested))),
             ).fetchall()
-        # A single extraction must belong to one session. A verified merge or
-        # later confirmation may contribute evidence from another session.
-        if len({row["session_id"] for row in rows if row["id"] not in extra}) > 1:
-            return []
-        return [dict(row) for row in rows]
+        by_id = {row["id"]: dict(row) for row in rows}
+        results = []
+        for ids, extra in groups:
+            sources = [by_id[mid] for mid in ids if mid in by_id]
+            # Check each atom separately. Verified merges and confirmations
+            # must never grant cross-session access to a different atom.
+            if len({row["session_id"] for row in sources if row["id"] not in extra}) > 1:
+                results.append([])
+            else:
+                results.append(sorted(sources, key=lambda row: (row["timestamp"], row["id"])))
+        return results
 
     def read_adjacent_user_evidence(self, anchors, *, team_id, user_id, agent_id, task_id,
                                     cutoff_ms=None):
