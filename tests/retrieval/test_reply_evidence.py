@@ -212,6 +212,91 @@ def test_uncaptured_user_turn_is_a_boundary(store):
     assert not store.engine.qa_bundle("cobalt", **TENANT)[1]
 
 
+def test_spare_slots_prefer_followups_to_questions_even_at_rank_ten(store):
+    db = store.l0_db
+    hits = []
+    for mid in range(1, 12):
+        text = f"Riley: tell me more {mid}" + ({4: "?", 10: "？", 11: "?"}.get(mid, ""))
+        say(db, mid, "user", text, sid=str(mid))
+        hits.append((fact(mid, f"Telescope project {mid}"), {}))
+    for mid in (1, 2, 4, 10, 11):
+        say(db, mid+20, "user", f"Taylor: detail {mid}", sid=str(mid))
+    trace = []
+    db._conn.set_trace_callback(trace.append)
+    try:
+        rows = store.engine._qa_evidence("Telescope", hits, [], {}, False,
+                                         dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5)
+    finally:
+        db._conn.set_trace_callback(None)
+    assert [row.message_id for row in rows] == [1, 2, 3, 24, 30]
+    assert len([sql for sql in trace if 'l0_conversations' in sql]) == 2
+
+
+@pytest.mark.parametrize('query,summary,first,source', [
+    ('What book did Jo recommend?', 'Jo liked "Frost River".', 'Jo recommended a book.',
+     'Jo: I loved "Frost River". Highly recommend it!'),
+    ('小林推荐哪本书？', '小林读过《秋江》。', '小林推荐了一本书。', '小林：我读了《秋江》，特别推荐。'),
+])
+def test_spare_slot_can_link_a_title_to_a_relation_omitted_from_its_summary(
+        store, query, summary, first, source):
+    for mid, text in enumerate(['First', 'Second', 'Third', 'An unrelated title', source], 1):
+        say(store.l0_db, mid, 'user', text, sid=str(mid))
+    hits = [(fact(i, first if i <= 3 else summary), {}) for i in range(1, 6)]
+
+    def selected():
+        rows = store.engine._qa_evidence(query, hits, [], {}, False,
+                                         dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5)
+        return [row.message_id for row in rows]
+
+    assert selected() == [1, 2, 3, 5]
+    stale = store.upsert(fact(5, summary))
+    store.expire(stale.id)
+    assert selected() == [1, 2, 3]
+
+
+def test_user_followup_probe_obeys_turn_boundaries_scope_and_clock(store):
+    db = store.l0_db
+    say(db, 2, "user", "Where did you travel?")
+    say(db, 3, "user", "foreign", user_id="bob")
+    say(db, 4, "user", "elsewhere", sid="other")
+    say(db, 7, "user", "Venice", delta=5)
+    say(db, 8, "user", "Next stop?", delta=5)
+    say(db, 10, "assistant", "Suggestion")
+    say(db, 11, "user", "This is a new question")
+    say(db, 12, "user", "Not captured")
+    say(db, 14, "user", "Later message")
+    with db._conn:
+        db._conn.execute("UPDATE messages SET recorded_at_ms=NULL WHERE id=12")
+    questions = [8, 11, 2, 7, 3, 4]
+    rows = db.read_adjacent_user_evidence([], questions=questions, **TENANT)
+    assert [r.message_id for r in rows] == [7, 8]
+    assert not db.read_adjacent_user_evidence([], questions=questions, **TENANT, cutoff_ms=START+4000)
+    assert not db.read_adjacent_user_evidence([], questions=questions, **dict(TENANT, task_id="other"))
+
+
+@pytest.mark.parametrize('hidden', [4, 8])
+@pytest.mark.parametrize('action', ['delete', 'expire', 'replace'])
+def test_a_hidden_question_or_followup_cannot_supply_tail_evidence(store, hidden, action):
+    for mid in (1, 2, 3):
+        say(store.l0_db, mid, 'user', f'Proof {mid}', sid=str(mid))
+    say(store.l0_db, 4, 'user', 'What instrument?')
+    say(store.l0_db, 8, 'user', 'Cello')
+    hits = [(fact(mid, f'Music project {mid}'), {}) for mid in (1, 2, 3, 4)]
+
+    def selected():
+        rows = store.engine._qa_evidence('Music', hits, [], {}, False,
+                                         dict(TENANT, valid_at=utc_iso(), exact_scope=True), None, 5)
+        return [row.message_id for row in rows]
+
+    stale = store.upsert(fact(hidden, 'Old detail'))
+    assert selected() == [1, 2, 3, 8]
+    if action == 'replace':
+        store.upsert(fact(10, 'New detail'), replace_ids=[stale.id])
+    else:
+        getattr(store, action)(stale.id)
+    assert selected() == [1, 2, 3]
+
+
 @pytest.mark.parametrize("action", ["expire", "delete", "replace"])
 @pytest.mark.parametrize("hidden", [2, 7])
 def test_forgetting_either_endpoint_blocks_the_reply_even_from_cache(store, action, hidden):

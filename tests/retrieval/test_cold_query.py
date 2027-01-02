@@ -152,6 +152,78 @@ def test_joint_query_covers_any_pair_and_large_groups_require_topic(store):
     assert [a.id for a, info in hits if 'intersection' in info['channel_ranks']] == [target.id]
 
 
+def test_common_pair_does_not_outvote_the_topic_or_require_both_speakers(store):
+    pair = ['riley', 'jamie']
+    exact = fact('Jamie built a telescope for Riley', entities=pair)
+    repair = fact('Riley repaired the telescope', entities=['riley'])
+    implicit = fact('Bought the telescope in an auction')
+    outside = fact('Old telescope records', taskId='other')
+    store.upsert_many([exact, repair, implicit, outside] + [
+        fact(f'Riley and Jamie commute by bus {i}', entities=pair) for i in range(44)])
+    query = 'Riley Jamie telescope'
+    hits, _, quality = store.search_with_quality(query, **SCOPE, limit=5)
+    assert quality['strict_hit_count'] == 1
+    assert hits[0][0].id == exact.id
+    assert {a.id for a, _ in hits[1:3]} == {repair.id, implicit.id}
+    assert all('topic' in info['channel_ranks'] for _, info in hits[:3])
+    assert [a.id for a, info in hits if 'intersection' in info['channel_ranks']] == [exact.id]
+    assert outside.id not in {a.id for a, _ in hits}
+    for text, options in [('Riley Jamie', {}), (query, dict(multi_hop=True)),
+                          (query, dict(_supplement=False))]:
+        others = store.search_scored(text, **SCOPE, **options)
+        assert all('topic' not in info['channel_ranks'] for _, info in others)
+
+
+def test_topic_probe_needs_a_common_entity_in_the_current_scope(store):
+    store.upsert_many([fact(f'Riley local {i}', entities=['riley']) for i in range(25)] +
+                      [fact(f'Riley private {i}', entities=['riley'], taskId='other') for i in range(45)])
+    sql = []
+    store._conn.set_trace_callback(sql.append)
+    try:
+        hits = store.search_scored('Riley local', **SCOPE, limit=5)
+    finally:
+        store._conn.set_trace_callback(None)
+    assert hits and not any('topic' in info['channel_ranks'] for _, info in hits)
+    assert sum('l1_fts MATCH' in s for s in sql) == 1
+
+
+def test_common_identifier_fragments_are_not_topics_unless_used_separately():
+    from kylinmemory.retrieval.single_hop import topic_terms
+    from kylinmemory.retrieval.tokenizer import search_terms
+
+    common = {1: [(400, 'cmake'), (120, 'sqlite')]}
+    for query, topic in [('CMake SQLite', []), ('CMake Make SQLite', ['make']),
+                         ('SQLite migration', ['migration']), ('SQLite Lite', ['lite'])]:
+        assert topic_terms(query, search_terms(query), common, 20)[1] == topic
+    assert topic_terms('CMake Make', ['cmake', 'make'], dict(common, other=[(35, 'cmake')]), 20) == (0, [])
+
+
+@pytest.mark.parametrize('query,expected', [
+    ('Where has Riley camped?', ['a', 'b', 'd', 'c']),
+    ('小林都去过哪些地方？', ['a', 'b', 'd', 'c']),
+    ('Where did Riley camp yesterday?', ['a', 'b', 'c', 'd']),
+])
+def test_scene_diversity_only_breaks_close_collection_ties_after_top_two(query, expected):
+    from kylinmemory.retrieval.single_hop import spread_scenes
+    ranked = [(fact(key, scene_name=scene), dict(final_score=value, channel_ranks={'topic': i}))
+              for i, (key, scene, value) in enumerate([
+                  ('a', 'lake', 1.), ('b', 'lake', .99), ('c', 'lake', .98), ('d', 'coast', .96),
+                  ('e', 'lake', .85), ('f', 'hike', .6)], 1)]
+    spread_scenes(ranked, query, 4)
+    assert [a.content for a, _ in ranked] == expected + ['e', 'f']
+    assert [info['final_score'] for _, info in ranked[:2]] == [1., .99]
+
+
+def test_different_outings_in_the_same_scene_remain_distinct():
+    from kylinmemory.retrieval.single_hop import spread_scenes
+
+    ranked = [(fact(str(i), scene_name='workshops', event_start=day),
+               dict(final_score=1 - i*.01, channel_ranks={'topic': i+1}))
+              for i, day in enumerate(['2025-06-01'] * 3 + ['2025-06-02'])]
+    spread_scenes(ranked, '小林参加过哪些活动？', 3)
+    assert [a.content for a, _ in ranked] == ['0', '1', '3', '2']
+
+
 def test_quality_on_miss(store):
     assert store.search_with_quality('quasar', **SCOPE) == ([], [], dict(
         top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,

@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 from kylinmemory import MemorySystem
 from kylinmemory.llm.client import resolve_runtime
 from kylinmemory.retrieval.packer import pack_context
-from kylinmemory.security.context_fence import build_memory_context_block
+from kylinmemory.retrieval.qa_evidence import answer_context
 
 
 @dataclass
@@ -149,7 +149,7 @@ def qa_context(memory, query, count_tokens, *, multi_hop=False, top_k=10,
     def render(chars):
         packed = pack_context(hits, l0_hits=evidence, max_context_chars=chars, query=query,
                               calendar_zone=store.calendar_zone)
-        block = build_memory_context_block(packed, authority='informational')
+        block = answer_context(query, packed)
         return '\n\n'.join(filter(None, (static, block)))
 
     if count_tokens(static) > budget:
