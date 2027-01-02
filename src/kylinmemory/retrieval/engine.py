@@ -9,7 +9,7 @@ from threading import Lock
 
 from kylinmemory.common.timestamps import normalize_validity_time, utc_iso
 from . import graph, single_hop
-from .assist import expand_query_with_llm, is_low_confidence
+from .assist import expand_query_with_llm, is_low_confidence, weak_query_evidence
 from .channels import L0Hit
 from .packer import LAST_REPLY, RAW_CUE, REPLY_CUE, deduplicate_atoms
 from .temporal import open_time_query, parse_temporal_cue, relative_window, temporal_match_bonus
@@ -26,6 +26,7 @@ _PREF_FRAME = frozenset(
     "useful interesting interest resources resource upcoming upcom soon lately".split()
 )
 _FIELDS = dict(team_id="teamId", user_id="userId", agent_id="agentId", task_id="taskId")
+_DISTINCTIVE_ENTITY_MAX = 8
 
 
 def _answered_by_source(query, evidence):
@@ -239,7 +240,7 @@ class RetrievalEngine:
                       include_superseded=False, score_threshold=None, allow_assist=True,
                       l0_limit=3, allow_learning=True, _supplement=True, _qa=False):
         quality = dict(top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,
-                       strict_evaluated=False, span_evaluated=False)
+                       strict_evaluated=False, span_evaluated=False, has_distinctive_entity=False)
         if self.store._closed or not query or not query.strip():
             return [], [], quality
         if session_id == '':
@@ -319,7 +320,9 @@ class RetrievalEngine:
                     only_on_empty={'confidence_threshold', 'min_results'}.isdisjoint(assist),
                 )
                 terms = []
-                if low:
+                # A rewrite keeps the local winner. It needs a free position
+                # to help a nonempty result and must not start a second hop.
+                if low or (not multi_hop and size > 1 and weak_query_evidence(quality)):
                     # Only custom adapters consume the scoped vocabulary.
                     hints = self.hints(scope) if self.assist_fn else {}
                     terms = expand_query_with_llm(query, config=assist, assist_fn=self.assist_fn,
@@ -489,6 +492,9 @@ class RetrievalEngine:
                 yield 'entity', weight, entities
                 matches = single_hop.entity_matches(store._conn, names, (where, args), scope)
                 quality['matched_entity_count'] = max(map(len, matches.values()), default=0)
+                quality['has_distinctive_entity'] = any(
+                    degree <= _DISTINCTIVE_ENTITY_MAX
+                    for mentions in matches.values() for degree, _ in mentions)
                 if quality['matched_entity_count'] >= 2:
                     joint = single_hop.intersection(store._conn, matches, (where, args), terms, fts, pool)
                     yield 'intersection', .85, joint
@@ -650,7 +656,7 @@ class RetrievalEngine:
             if full and hits[-1][0].id in strong:
                 return
             skip_scene = full and (complete or hits[-1][1].get('span_coverage', 0.) >= 1)
-            nearby = [] if skip_scene else single_hop.scene_neighbors(db, seeds, filters)
+            nearby = [] if skip_scene else single_hop.scene_neighbors(self.store, seeds, filters)
 
         # Only strong links from the winner and complementary scene facts can
         # replace a tail result. Never chain through a newly added fact.

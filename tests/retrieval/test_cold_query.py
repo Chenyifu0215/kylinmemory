@@ -155,7 +155,7 @@ def test_joint_query_covers_any_pair_and_large_groups_require_topic(store):
 def test_quality_on_miss(store):
     assert store.search_with_quality('quasar', **SCOPE) == ([], [], dict(
         top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,
-        strict_evaluated=False, span_evaluated=False))
+        strict_evaluated=False, span_evaluated=False, has_distinctive_entity=False))
 
 
 def test_quality_distinguishes_not_measured_from_an_actual_zero(store):

@@ -415,6 +415,38 @@ class AtomStore:
         self._project(rowid, atom)
         return prior is not None and (moved or prior.content != atom.content)
 
+    def link_batch(self, edges: Sequence[tuple[Atom, Atom, str]]) -> None:
+        """Publish validated local edges only after both endpoints are durable."""
+        if not edges:
+            return
+        with self._lock, self._conn as db:
+            self._require_open()
+            db.execute("BEGIN IMMEDIATE")
+            now = utc_iso()
+            active, bounds = _validity_clause("r", now)
+            ids = sorted({a.id for src, dst, _ in edges for a in (src, dst)})
+            live = {r["id"]: r for r in db.execute(f"""
+                SELECT r.id,r.content,r.team_id,r.user_id,r.agent_id,r.task_id
+                FROM l1_scoped_records r WHERE r.id IN (SELECT value FROM json_each(?))
+                AND r.superseded_by IS NULL AND r.forgotten IS NOT 1 AND {active}
+            """, (json.dumps(ids), *bounds))}
+
+            def scope(atom):
+                return atom.teamId, atom.userId, atom.agentId, atom.taskId
+
+            def unchanged(atom):
+                row = live.get(atom.id)
+                return row is not None and row[1:] == (atom.content, *scope(atom))
+
+            for src, dst, kind in edges:
+                if (kind not in memory_graph.RELATIONS or src.id == dst.id or scope(src) != scope(dst)
+                        or not unchanged(src) or not unchanged(dst)):
+                    continue
+                change = db.execute("INSERT OR IGNORE INTO l1_edges VALUES (?,?,?,1.0,?)",
+                                    (src.id, dst.id, kind, now))
+                if change.rowcount:
+                    self._changed(scope(src))
+
     def upsert_many(self, atoms: Sequence[Atom]) -> list[Atom]:
         """Store and index a batch, within one transaction."""
         values = list(atoms)

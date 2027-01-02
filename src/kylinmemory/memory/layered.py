@@ -90,6 +90,8 @@ def _candidate_to_atom(candidate: Any) -> dict[str, Any] | None:
         "is_ephemeral": getattr(candidate, "is_ephemeral", False),
         "keywords": getattr(candidate, "keywords", []),
         "entities": getattr(candidate, "entities", []),
+        **({"batch_refs": candidate.batch_refs} if getattr(candidate, "batch_refs", ()) else {}),
+        **({"batch_links": candidate.batch_links} if getattr(candidate, "batch_links", ()) else {}),
     }
 
 

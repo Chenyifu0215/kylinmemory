@@ -3,6 +3,7 @@ from collections import defaultdict
 from math import log2
 import json
 
+from kylinmemory.scene.timing import compatible_periods, event_period, event_times
 from .graph import _relevance
 from .tokenizer import build_fts_match, search_terms
 
@@ -127,27 +128,34 @@ def intersection(conn, matches, filters, terms, fts, pool):
     return sorted(scores, key=lambda uid: (scores[uid], uid))[:pool]
 
 
-def scene_neighbors(conn, seeds, filters):
-    """Take up to two earlier and two later facts per seed in small, actual L2 events."""
+def scene_neighbors(store, seeds, filters):
+    """Take two earlier and two later facts per seed using the archive clock."""
     where, args = filters
-    return [row[0] for row in conn.execute(f"""
+    rows = store._conn.execute(f"""
         WITH roots AS (
-            SELECT s.key AS pos,a.id,l.event_id,a.scope_id,
-                   julianday(CASE WHEN length(a.event_start)>=10 THEN a.event_start ELSE a.created_time END) AS t
+            SELECT s.key AS pos,l.event_id,a.scope_id
             FROM json_each(?) s CROSS JOIN l2_event_atoms l ON l.atom_id=s.value
             CROSS JOIN l1_records a ON a.id=l.atom_id
             WHERE NOT EXISTS (SELECT 1 FROM l2_event_atoms big WHERE big.event_id=l.event_id
                               LIMIT 1 OFFSET 64)
-        ), nearby AS (
-            SELECT a.pos,a.id AS seed,r.id,a.t,
-                   julianday(CASE WHEN length(r.event_start)>=10 THEN r.event_start ELSE r.created_time END) AS stamp
-            FROM roots a CROSS JOIN l2_event_atoms l ON l.event_id=a.event_id
-            CROSS JOIN l1_records r ON r.id=l.atom_id AND r.scope_id=a.scope_id
-            WHERE r.id<>a.id AND r.superseded_by IS NULL AND coalesce(r.forgotten,0)=0 AND {where}
-        ), ranked AS (
-            SELECT *,row_number() OVER (
-                PARTITION BY pos,(stamp,id)<(t,seed) ORDER BY abs(stamp-t),id
-            ) AS distance FROM nearby
         )
-        SELECT id FROM ranked WHERE distance<=2 ORDER BY distance,pos,abs(stamp-t),id LIMIT 8
-    """, (json.dumps(seeds), *args))]
+        SELECT a.pos,r.id,r.event_start,r.event_end,r.created_time
+        FROM roots a CROSS JOIN l2_event_atoms l ON l.event_id=a.event_id
+        CROSS JOIN l1_records r ON r.id=l.atom_id AND r.scope_id=a.scope_id
+        WHERE r.superseded_by IS NULL AND coalesce(r.forgotten,0)=0 AND {where}
+    """, (json.dumps(seeds), *args)).fetchall()
+    if not any(r['id'] != seeds[r['pos']] for r in rows):
+        return []
+    times = event_times(store, rows)
+    periods = {r['id']: event_period(r['event_start'], r['event_end'], store.calendar_zone) for r in rows}
+    sides = defaultdict(set)
+    for row in rows:
+        pos, uid = row['pos'], row['id']
+        seed = seeds[pos]
+        if uid == seed or seed not in times or not compatible_periods(periods[seed], periods[uid]):
+            continue
+        before = (times[uid], uid) < (times[seed], seed)
+        sides[pos, before].add((abs(times[uid] - times[seed]), uid))
+    ranked = [(rank, pos, distance, uid) for (pos, _), values in sides.items()
+              for rank, (distance, uid) in enumerate(sorted(values)[:2])]
+    return list(dict.fromkeys(item[-1] for item in sorted(ranked)))[:8]

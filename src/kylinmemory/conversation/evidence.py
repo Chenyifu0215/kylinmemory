@@ -148,6 +148,23 @@ class MemoryDB(SessionDB):
 
         return self._execute_write(capture)
 
+    def source_times(self, references) -> dict[str, float]:
+        """Resolve scoped user timestamps for an L1 store in a separate file."""
+        with self._lock:
+            if not references or self._conn is None:
+                return {}
+            return dict(self._conn.execute("""
+                SELECT json_extract(j.value,'$[0]'), min(m.timestamp)
+                FROM json_each(?) j CROSS JOIN messages m ON m.id=json_extract(j.value,'$[1]')
+                CROSS JOIN sessions c ON c.id=m.session_ref
+                CROSS JOIN l1_scopes s ON s.scope_id=c.scope_id
+                WHERE m.role='user' AND m.recorded_at_ms IS NOT NULL
+                  AND (s.team_id,s.user_id,s.agent_id,s.task_id)=
+                      (json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]'),
+                       json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]'))
+                GROUP BY 1
+            """, (json.dumps(references),)))
+
     def session_sources(self, session_id: str) -> list[tuple]:
         with self._lock:
             if self._conn is None:

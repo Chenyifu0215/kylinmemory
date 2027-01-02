@@ -19,13 +19,17 @@ _DATE_DETAIL = re.compile(r"补充(?:日期|时间)|那次.{0,24}(?:日期|时�
 _SPEAKER = re.compile(r"^([\w. -]{1,40})[:：](?!\d)\s*")
 _NAME = re.compile(r"^([A-Z][a-z]+)(?=(?:['’]s)?\s+[a-z])")
 _ZH_NAME = re.compile(r"^([\u3400-\u9fff]{2,4}?)(?=(?:昨天|今天|上周|去年|目前|现在)?(?:住在|喜欢|去了|参加|买了|计划|打算))")
+_FAMILY = r"(?:母亲|父亲|妈妈|爸爸|丈夫|妻子|女儿|儿子|姐姐|妹妹|哥哥|弟弟|爷爷|奶奶|外公|外婆)"
+_OWNER = r"(?:(?:用户|我)的?|[\u3400-\u9fff]{2,4}的)"
 _POSSESSIVE = re.compile(
-    r"^(?:(?:用户|我)的?|[\u3400-\u9fff]{2,4}的)(?:母亲|父亲|妈妈|爸爸|丈夫|妻子|女儿|儿子|"
-    r"姐姐|妹妹|哥哥|弟弟|爷爷|奶奶|外公|外婆|朋友|同事|猫|狗|宠物)"
+    rf"^(?:{_OWNER}?{_FAMILY}|{_OWNER}(?:朋友|同事|猫(?!粮|砂)|狗(?!粮)|宠物(?!食品|用品)))"
     r"|^(?:(?:the )?\w+['’]s|my) (?:(?:older|younger|elder|little|big) )?"
     r"(?:mother|father|mom|dad|wife|husband|daughter|son|brother|sister|grandmother|grandfather|"
     r"friend|colleague|cat|dog|pet)\b",
     re.I)
+_SHORT_HOME = re.compile(
+    rf"^(?:{_OWNER}?{_FAMILY}|用户|我)(?:现在|目前|一直|仍然|已经|现)?住"
+    r"(?!院|址|宿费|过|了|进|着|得|不|的|满|下)(?=[\u3400-\u9fffA-Za-z])")
 _PROJECT = re.compile(
     r"^(?:(?:项目|工单)\s*#?\s*([a-z0-9_-]+|[\u3400-\u9fff]{2,10}?(?=的|需要|已|要|将|计划|准备|[，, ]))"
     r"|(?:project|ticket)\s+#?([\w-]+))", re.I)
@@ -55,15 +59,23 @@ _PET_NAME = re.compile(
 _NEGATION = re.compile(r"不再|不喜欢|没有|禁止|拒绝|不[吃喝用爱]|未完成|\b(?:not|never|no longer)\b|n['’]t\b", re.I)
 
 
+def _owner(text: str) -> str:
+    if match := _POSSESSIVE.match(text):
+        # “姐姐”, “我姐姐” and “用户的姐姐” have the same implicit owner.
+        # Keep other people's names and speaker labels distinct.
+        return keyword_key(re.sub(rf"^(?:用户|我)的?(?={_FAMILY})", "", match[0]))
+    return ""
+
+
 def _subject(text: str) -> str:
     """Only use a leading name as a veto. A shared name is never enough to merge."""
     text = text.strip()
     speaker = _SPEAKER.match(text)
     if speaker:
-        owner = _POSSESSIVE.match(text[speaker.end():])
-        return keyword_key(speaker[1]) + ("/" + keyword_key(owner[0]) if owner else "")
-    if owner := _POSSESSIVE.match(text):
-        return keyword_key(owner[0])
+        owner = _owner(text[speaker.end():])
+        return keyword_key(speaker[1]) + ("/" + owner if owner else "")
+    if owner := _owner(text):
+        return owner
     if project := _PROJECT.match(text):
         return keyword_key(project[0])
     if re.match(r"^(?:用户|我(?!们)|(?:(?:the )?user|I|my)\b)", text, re.I):
@@ -82,6 +94,8 @@ def _slot(text: str) -> str | None:
     if name := _PET_NAME.search(text):
         return next(part for part in name.groups() if part).casefold()
     states = {m.lastgroup for m in _STATE.finditer(text)}
+    if _SHORT_HOME.match(_SPEAKER.sub("", text.strip())):
+        states.add("residence")
     return states.pop() if len(states) == 1 else None
 
 

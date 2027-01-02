@@ -9,6 +9,7 @@ from kylinmemory.atom.extraction import (
     OpenAICompatibleAtomExtractor,
     SemanticExtractionResponseError,
     _deduplicate_and_select_candidates,
+    _l1_extraction_tool,
     _parse_scene_extraction,
     _user_anchored_messages,
 )
@@ -23,6 +24,32 @@ def test_extractor_accepts_normative_atom_fields():
     assert atom.priority == 90
     assert atom.source_message_ids == [7]
     assert atom.metadata == {}
+
+
+def test_extraction_requests_entities_even_if_empty():
+    schema = _l1_extraction_tool()["function"]["parameters"]
+    scene = schema["properties"]["scenes"]["items"]
+    memory = scene["properties"]["memories"]["items"]
+    assert "entities" in memory["required"]
+    assert memory["properties"]["entities"].get("minItems", 0) == 0
+
+
+def test_missing_priority_fallback_only_for_directly_sourced_explicit_facts():
+    raw = {"type": "fact", "source_message_ids": [7]}
+    parsed = _parse_scene_extraction([{
+        "scene_name": "环境", "message_ids": [7],
+        "memories": [
+            dict(raw, content="项目使用 Python。", entities=[]),
+            dict(raw, content="低分", priority=50),
+            dict(raw, content="无效分", priority="bad"),
+            dict(raw, content="无来源", source_message_ids=[]),
+            dict(raw, content="错误来源", source_message_ids=["bad"]),
+            dict(raw, content="绝对指令", type="instruction"),
+            dict(content="缺少分类", source_message_ids=[7]),
+        ],
+    }])
+    atom, = _deduplicate_and_select_candidates(parsed, limit=10)
+    assert (atom.content, atom.priority, atom.entities) == ("项目使用 Python。", 60, [])
 
 
 @pytest.mark.parametrize("invalid", ['{"memories":[]}', "Result: []", {"memories": []}, None])

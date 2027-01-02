@@ -1,4 +1,5 @@
 from contextlib import closing
+from datetime import datetime
 import json
 
 import pytest
@@ -238,6 +239,70 @@ def test_confirm_does_not_keep_an_old_event_open(tmp_path):
         p.atoms.upsert(atom('b', 5, event_start=None, createdAt='2025-04-05T00:00:00Z'))
         p.consolidate(**SCOPE)
         assert len(p.current_scenes(**SCOPE)) == 2
+
+
+def _observed(db, uid, date, *, event=None, text=None, task=''):
+    ms = int(datetime.fromisoformat(date).timestamp() * 1000)
+    db.capture_l0_records('dialogue', [dict(id=uid, timestamp=ms, role='user', content=text or str(uid),
+                                            **dict(SCOPE, task_id=task))])
+    return atom(str(uid), 1, event_start=event, content=text or str(uid),
+                source_message_ids=[uid], createdAt='2026-01-01T00:00:00Z')
+
+
+@pytest.mark.parametrize('shared', [True, False])
+def test_backfill_uses_original_time_in_archive_read_and_neighbors(tmp_path, shared):
+    from kylinmemory.conversation.evidence import MemoryDB
+
+    path = tmp_path / ('memory.db' if shared else 'history.db')
+    with closing(MemoryDB(path)) as db, closing(MemoryPipelineManager(tmp_path, l0_db=db)) as p:
+        # Import out of order, with all L1 creation times identical.
+        dates = [4, 7, 2, 1, 6, 5, 3]
+        atoms = [_observed(db, i, f'2023-05-{day:02}T12:00:00Z', text='quasar' if i == 1 else f'visit {day}')
+                 for i, day in enumerate(dates, 1)]
+        p.atoms.upsert_many(atoms)
+        name, = p.consolidate(**SCOPE)['changed']
+        body, ordered = p.scoped_scene_sources(name, **SCOPE)
+        assert [a.id for a in ordered] == ['4', '3', '7', '1', '6', '5', '2']
+        assert '记录于 2023-05-04' in body and '2026-01' not in body
+        hits = p.atoms.search_scored('quasar', **SCOPE, exact_scope=True, limit=6)
+        assert {a.id for a, info in hits if 'scene' in info['channel_ranks']} == {'3', '7', '6', '5'}
+        late = _observed(db, 8, '2023-10-22T09:55:00Z')
+        assert p.atoms.confirm(p.atoms.get('1'), source_message_ids=[8])
+        p.atoms.upsert(late)
+        assert name not in p.consolidate(**SCOPE)['changed']
+        assert len(p.current_scenes(**SCOPE)) == 2
+
+
+@pytest.mark.parametrize('first,second,expected', [
+    ('2022', '2023', 2), ('2023-05', '2023-06', 2), ('2022', '2023-05-01', 2),
+    ('2023-05', '2023-05-02', 1), ('2023', '2023-05', 1),
+])
+def test_coarse_dates_only_veto_disjoint_ranges(tmp_path, l0_db, first, second, expected):
+    with closing(MemoryPipelineManager(tmp_path, l0_db=l0_db)) as p:
+        p.atoms.upsert_many([_observed(l0_db, 1, '2023-05-02T00:00:00Z', event=first),
+                             _observed(l0_db, 2, '2023-05-03T00:00:00Z', event=second)])
+        changed = p.consolidate(**SCOPE)['changed']
+        assert len(changed) == expected
+        assert any(f'- {first} |' in p.read_scoped_scene(name, **SCOPE) for name in changed)
+
+
+def test_same_year_is_not_evidence_of_proximity(tmp_path, l0_db):
+    with closing(MemoryPipelineManager(tmp_path, l0_db=l0_db)) as p:
+        p.atoms.upsert_many([_observed(l0_db, 1, '2023-02-01T00:00:00Z', event='2022'),
+                             _observed(l0_db, 2, '2023-11-01T00:00:00Z', event='2022')])
+        assert len(p.consolidate(**SCOPE)['changed']) == 2
+
+
+def test_event_clock_respects_scope_and_user_calendar(tmp_path, l0_db):
+    with closing(MemoryPipelineManager(tmp_path, l0_db=l0_db, config={'timezone':'Asia/Shanghai'})) as p:
+        before = _observed(l0_db, 1, '2023-04-30T17:00:00Z')
+        wrong = _observed(l0_db, 2, '2023-04-30T18:00:00Z', task='other')
+        explicit = _observed(l0_db, 3, '2024-01-01T12:00:00Z', event='2023-05-02')
+        p.atoms.upsert_many([before, wrong, explicit])
+        a, b = p.consolidate(**SCOPE)['changed']
+        text, group = p.scoped_scene_sources(a, **SCOPE)
+        assert '记录于 2023-05-01' in text and [x.id for x in group] == ['1', '3']
+        assert '记录于 2026-01-01' in p.read_scoped_scene(b, **SCOPE)
 
 
 def test_numbered_projects_do_not_collapse_with_shared_metadata(pipe):

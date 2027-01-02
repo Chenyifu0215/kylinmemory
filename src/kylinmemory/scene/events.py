@@ -5,15 +5,16 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import groupby
 
 from kylinmemory.atom.models import keyword_key
 from kylinmemory.common.timestamps import utc_iso
 from kylinmemory.retrieval.tokenizer import search_terms, span_terms
-from .matching import CandidateIndex, Evidence, Policy, event_time
+from .matching import CandidateIndex, Evidence, Policy
+from .timing import event_times
 
 
-_CLOCK = "CASE WHEN length(r.event_start)>=10 THEN r.event_start ELSE r.created_time END"
 _LIVE = """r.superseded_by IS NULL AND coalesce(r.forgotten,0)=0
     AND julianday(coalesce(r.valid_from,r.created_time))<=julianday(:now)
     AND (r.valid_until IS NULL OR julianday(r.valid_until)>julianday(:now))"""
@@ -70,22 +71,25 @@ class EventArchive:
             # Membership is the checkpoint. Identical timestamps and retries are harmless.
             rows = db.execute(f"""SELECT r.* FROM l1_scoped_records r
                 WHERE r.scope_id=:scope AND {_LIVE} {restricted}
-                AND NOT EXISTS (SELECT 1 FROM l2_event_atoms WHERE atom_id=r.id)
-                ORDER BY julianday({_CLOCK}),r.created_time,r.id""", params).fetchall()
+                AND NOT EXISTS (SELECT 1 FROM l2_event_atoms WHERE atom_id=r.id)""", params).fetchall()
             if not rows:
                 return dict(success=True, skipped=True, changed=[])
+            times = event_times(store, rows)
+            rows.sort(key=lambda r: (times[r['id']], r['created_time'], r['id']))
             pending = store._rows(rows)
             window = self.policy.days * 86400
-            params.update(low=event_time(pending[0])-window, high=event_time(pending[-1])+window)
-            members = db.execute(f"""SELECT l.event_id,r.id {_MEMBERS}
-                AND julianday({_CLOCK}) BETWEEN julianday(:low,'unixepoch') AND julianday(:high,'unixepoch')
-                ORDER BY l.event_id,r.id""", params).fetchall()
-            by_id = {a.id: Evidence.of(a) for a in store.get_many([r[1] for r in members])}
+            low, high = min(times.values()) - window, max(times.values()) + window
+            members = db.execute(f"""SELECT l.event_id,r.id,r.event_start,r.created_time
+                {_MEMBERS} ORDER BY l.event_id,r.id""", params).fetchall()
+            times.update(event_times(store, members))
+            nearby = [(r['event_id'], r['id']) for r in members if low <= times[r['id']] <= high]
+            by_id = {a.id: Evidence.of(a, times[a.id], store.calendar_zone)
+                     for a in store.get_many([uid for _, uid in nearby])}
             candidates = CandidateIndex(self.policy)
-            for eid, uid in members:
+            for eid, uid in nearby:
                 candidates.add(eid, by_id[uid])
             for atom in pending:
-                new = Evidence.of(atom)
+                new = Evidence.of(atom, times[atom.id], store.calendar_zone)
                 eid = candidates.choose(new)
                 if eid is None:
                     eid = db.execute('INSERT INTO l2_events(scope_id,name) VALUES (?,?)',
@@ -170,17 +174,20 @@ class EventArchive:
             store._require_open()
             db.execute('BEGIN')
             params = dict(scope=_scope(db, owner), now=utc_iso(), eid=int(filename[1:]))
-            rows = db.execute(f"""SELECT r.id,e.name {_MEMBERS} AND e.id=:eid
-                ORDER BY julianday({_CLOCK}),r.created_time,r.id""", params).fetchall()
+            rows = db.execute(f"""SELECT r.id,e.name,r.event_start,r.created_time
+                {_MEMBERS} AND e.id=:eid""", params).fetchall()
             if not rows:
                 raise ValueError('event not found in current scope')
+            times = event_times(store, rows)
+            rows.sort(key=lambda r: (times[r['id']], r['created_time'], r['id']))
             atoms = {a.id: a for a in store.get_many([r[0] for r in rows])}
             ordered = [atoms[r[0]] for r in rows]
             titles = [a.scene_name or 'general' for a in ordered]
             name = rows[0][1] if rows[0][1] in titles else titles[0]
             lines = ['# ' + _label(name)]
             for atom in ordered:
-                stamp = atom.event_start or ('记录于 ' + atom.createdAt[:10])
+                stamp = atom.event_start or datetime.fromtimestamp(
+                    times[atom.id], store.calendar_zone).strftime('记录于 %Y-%m-%d')
                 if atom.event_end:
                     stamp += ' 至 ' + atom.event_end
                 lines.append(f'- {stamp} | {atom.content}')
