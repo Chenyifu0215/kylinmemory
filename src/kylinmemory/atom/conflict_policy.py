@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from kylinmemory.retrieval.tokenizer import search_terms, span_terms
 from .models import Atom, keyword_key
 
 
-_CORRECTION = re.compile(
-    r"更正|纠正|说错|改口|改为|改成|改名|不是.{1,30}而是|"
-    r"\b(?:correction|corrected|actually\b.{1,40}\bnot|instead of|meant to say|was wrong|renamed)\b", re.I)
+_FIX = re.compile(
+    r"更正|纠正|说错|改口|(?:日期|时间)改[成为]|不是.{1,30}而是|"
+    r"\b(?:correction|corrected|actually\b.{1,40}\bnot|meant to say|was wrong)\b", re.I)
+_CORRECTION = re.compile(_FIX.pattern + r"|改为|改成|改名|\b(?:instead of|renamed)\b", re.I)
 _RELATION = re.compile(r"因为|因此|导致|属于|引起|\b(?:because|resulted in|caused|part of|due to)\b", re.I)
 _REPEATED = re.compile(r"又一次|再次|另外一次|另一次|\b(?:another|again|second time)\b", re.I)
 _DATE_DETAIL = re.compile(r"补充(?:日期|时间)|那次.{0,24}(?:日期|时间|是在)|"
@@ -18,8 +20,11 @@ _SPEAKER = re.compile(r"^([\w. -]{1,40})[:：](?!\d)\s*")
 _NAME = re.compile(r"^([A-Z][a-z]+)(?=(?:['’]s)?\s+[a-z])")
 _ZH_NAME = re.compile(r"^([\u3400-\u9fff]{2,4}?)(?=(?:昨天|今天|上周|去年|目前|现在)?(?:住在|喜欢|去了|参加|买了|计划|打算))")
 _POSSESSIVE = re.compile(
-    r"^(?:用户|我)的?(?:母亲|父亲|妈妈|爸爸|丈夫|妻子|女儿|儿子|朋友|猫|狗|宠物)"
-    r"|^(?:(?:the )?\w+['’]s|my) (?:mother|father|mom|dad|wife|husband|daughter|son|friend|cat|dog|pet)\b",
+    r"^(?:(?:用户|我)的?|[\u3400-\u9fff]{2,4}的)(?:母亲|父亲|妈妈|爸爸|丈夫|妻子|女儿|儿子|"
+    r"姐姐|妹妹|哥哥|弟弟|爷爷|奶奶|外公|外婆|朋友|同事|猫|狗|宠物)"
+    r"|^(?:(?:the )?\w+['’]s|my) (?:(?:older|younger|elder|little|big) )?"
+    r"(?:mother|father|mom|dad|wife|husband|daughter|son|brother|sister|grandmother|grandfather|"
+    r"friend|colleague|cat|dog|pet)\b",
     re.I)
 _PROJECT = re.compile(
     r"^(?:(?:项目|工单)\s*#?\s*([a-z0-9_-]+|[\u3400-\u9fff]{2,10}?(?=的|需要|已|要|将|计划|准备|[，, ]))"
@@ -28,11 +33,22 @@ _GENERIC = frozenset("the this that project current new today yesterday last my 
 _FRAME = re.compile(r"用户|现在|目前|喜欢|偏好|已经|希望|计划|正在|经常|曾经|仍然|依然")
 _FILLER = frozenset("user now currently like love prefer want plan recently also really just still".split())
 _ACTIVITY = frozenset("visit attend join buy bought go went take took".split())
+_ATTENDED = re.compile(
+    r"(?:参加|参与|出席|报名)(?:了|过)?\s*(?:一场|一次|这次|那次)?([^，,。.!！？?、;；\n]+)"
+    r"|\b(?:attended|joined|participated in|ran)\s+(?:(?:the|an?)\s+)?([^,.!?;\n]+)", re.I)
 _NUMBER = re.compile(r"\d+(?:[.:/-]\d+)*")
 _STATE = re.compile(
     r"(?P<residence>住在|居住地|现居|搬到|\b(?:residence|lives? in|based in|moved to)\b)"
-    r"|(?P<address>称呼|姓名|昵称|叫[我他她]|\b(?:preferred name|nickname|call me)\b)"
+    r"|(?P<address>称呼|姓名|昵称|叫[我他她]|\b(?:preferred name|nickname|call me|prefers? to be called)\b)"
+    r"|(?P<employer>就职于|任职于|工作单位|雇主|\b(?:employer|employed by|works? (?:at|for))\b)"
+    r"|(?P<package_manager>(?:默认|首选)的?包管理(?:器|工具)|\b(?:default|preferred) package manager\b)"
     r"|(?P<email>邮箱|\bemail\b)", re.I)
+_CHANGE = re.compile(
+    r"现在|目前|现居|变为|改用|改成|改为|换成|换为|换到|搬到|迁至|改名|切换至|"
+    r"\b(?:now|currently|moved to|switched|changed|renamed)\b", re.I)
+_UNCERTAIN = re.compile(
+    r"以前|曾经|计划|打算|考虑|准备|可能|临时|暂时|想要|将要|"
+    r"\b(?:formerly|previously|used to|plans?|planning|considering|might|would|will|temporarily)\b", re.I)
 _PET_NAME = re.compile(
     r"(猫|狗|宠物)(?:名?叫|改名)|\b(pet|dog|cat) named\b|\brenamed (?:his|her|their|my) (pet|dog|cat)\b",
     re.I)
@@ -44,12 +60,13 @@ def _subject(text: str) -> str:
     text = text.strip()
     speaker = _SPEAKER.match(text)
     if speaker:
-        return keyword_key(speaker[1])
+        owner = _POSSESSIVE.match(text[speaker.end():])
+        return keyword_key(speaker[1]) + ("/" + keyword_key(owner[0]) if owner else "")
     if owner := _POSSESSIVE.match(text):
         return keyword_key(owner[0])
     if project := _PROJECT.match(text):
         return keyword_key(project[0])
-    if text.startswith("用户") or re.match(r"^(?:the )?user\b", text, re.I):
+    if re.match(r"^(?:用户|我(?!们)|(?:(?:the )?user|I|my)\b)", text, re.I):
         return "user"
     name = _NAME.match(text) or _ZH_NAME.match(text)
     if name and name[1].casefold() not in _GENERIC:
@@ -84,6 +101,13 @@ def _same_object(new: Atom, old: Atom) -> bool:
     before, after = _terms(old.content) - {a, b}, _terms(new.content) - {a, b}
     independent = new.type == old.type == "fact" and not _CORRECTION.search(new.content)
     if independent:
+        # A long shared topic can dominate bigram overlap even when the two
+        # activities differ. A more detailed description can retain the title.
+        previous, current = _ATTENDED.search(old.content), _ATTENDED.search(new.content)
+        if previous and current:
+            x, y = (keyword_key(m[1] or m[2]) for m in (previous, current))
+            if x not in y and y not in x:
+                return False
         before -= _ACTIVITY
         after -= _ACTIVITY
     shared = before & after
@@ -101,13 +125,32 @@ def _same_object(new: Atom, old: Atom) -> bool:
                              bool(_CORRECTION.search(new.content)))
 
 
+def _state_change(new: Atom, old: Atom) -> bool:
+    """Permit a dated change to one person's current attribute, never a repeat event."""
+    if (not new.event_start or new.event_end or old.event_end or new.is_ephemeral or old.is_ephemeral
+            or new.type not in {"persona", "fact"} or old.type not in {"persona", "fact"}
+            or not _CHANGE.search(new.content) or _UNCERTAIN.search(new.content)
+            or _NEGATION.search(new.content) or _REPEATED.search(new.content)):
+        return False
+    subject, slot = _subject(new.content), _slot(new.content)
+    if not subject or subject != _subject(old.content) or not slot or slot != _slot(old.content):
+        return False
+    if not old.event_start:
+        return True
+    # If either date is partial, overlapping periods have no reliable order.
+    precision = min(len(new.event_start), len(old.event_start))
+    if precision <= 10:
+        return new.event_start[:precision] > old.event_start[:precision]
+    return datetime.fromisoformat(new.event_start) > datetime.fromisoformat(old.event_start)
+
+
 def _event_compatible(new: Atom, old: Atom, action: str | None = None) -> bool:
     correction = _CORRECTION.search(new.content)
     if new.event_fields() != old.event_fields():
-        # A date can only change through a correction, or a clarification
-        # of an existing undated event. A related event may still get an edge.
+        # Changes to ongoing state are updates only. A merge or confirmation
+        # would incorrectly make evidence for the old value support the new one.
         return bool(new.event_start and (
-            (action in (None, "update") and correction)
+            (action in (None, "update") and (_FIX.search(new.content) or _state_change(new, old)))
             or (action != "skip" and not old.event_start and _DATE_DETAIL.search(new.content))))
     if new.type == old.type == "fact" and _REPEATED.search(new.content) and not correction:
         return bool(new.source_message_ids and set(new.source_message_ids) <= set(old.source_message_ids))

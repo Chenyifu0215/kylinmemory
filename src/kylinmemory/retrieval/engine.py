@@ -39,27 +39,54 @@ def _answered_by_source(query, evidence):
     )
 
 
-def _paired_evidence(rows, turns, limit, history):
-    """Reserve a whole turn for a matching answer, then fill spare user slots."""
-    result = {}
-    order = [h.message_id for h in rows]
+def _select_evidence(rows, turns, limit, history, *, sources=None):
+    """Spend one shared budget. Only questions about replies reserve a pair first."""
+    selected = {}
+
+    def key(row):
+        return (row.role, row.content) if sources is not None else row.message_id
+
+    def add_users(items):
+        for row in items:
+            if len(selected) >= limit:
+                break
+            if row.role == 'user':
+                selected.setdefault(key(row), row)
+
+    def direct():
+        # A loose match to an assistant reply must never displace a user
+        # hit. Preserve source order for QA with no matching replies.
+        if turns:
+            add_users(rows)
+        add_users(sources or ())
+        if not turns:
+            add_users(rows)
+
+    if not history:
+        direct()
+    if turns and len(selected) < limit:
+        order = [h.message_id for h in rows]
+        if history:
+            order.extend(turns)
+        for mid in dict.fromkeys(order):
+            if mid not in turns:
+                continue
+            question, answer = turns[mid]
+            if history and limit == 1:
+                return [answer]
+            # Identical text in another session is not this reply's anchor.
+            existing = selected.get(key(question))
+            if existing and existing.message_id != question.message_id:
+                continue
+            if len(selected.keys() | {key(question), key(answer)}) > limit:
+                continue
+            selected.setdefault(key(question), question)
+            selected.setdefault(key(answer), answer)
+            if not history or len(selected) == limit:
+                break
     if history:
-        order.extend(turns)
-    for mid in dict.fromkeys(order):
-        if mid not in turns:
-            continue
-        question, answer = turns[mid]
-        if limit == 1:
-            return [answer]
-        if len(result.keys() | {question.message_id, answer.message_id}) <= limit:
-            result[question.message_id] = question
-            result[answer.message_id] = answer
-        if not history:
-            break
-    for row in rows:
-        if len(result) < limit and row.role == "user":
-            result.setdefault(row.message_id, row)
-    return list(result.values())
+        direct()
+    return list(selected.values())
 
 
 def _filters(scope):
@@ -210,7 +237,7 @@ class RetrievalEngine:
     def _search_bundle(self, query, channels, /, *, team_id='', user_id='', agent_id='', task_id='', session_id=None,
                       types=None, exact_scope=False, limit=None, multi_hop=False, as_of=None,
                       include_superseded=False, score_threshold=None, allow_assist=True,
-                      l0_limit=3, allow_learning=True, _supplement=True):
+                      l0_limit=3, allow_learning=True, _supplement=True, _qa=False):
         quality = dict(top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0,
                        strict_evaluated=False, span_evaluated=False)
         if self.store._closed or not query or not query.strip():
@@ -234,7 +261,7 @@ class RetrievalEngine:
         # L0 is never searched across tenants or tasks, even in a wildcard L1 query.
         raw = l0_limit > 0 and not scope['types'] and self.store.l0_db is not None and exact_scope and task_id is not None
         key = (query, team_id, user_id, agent_id, task_id, session_id, scope['types'], exact_scope,
-               size, multi_hop, at, include_superseded, threshold, raw, l0_limit, _supplement,
+               size, multi_hop, at, include_superseded, threshold, raw, l0_limit, _supplement, _qa,
                reference.date(), repr(cfg))
         cacheable = not (channels or use_assist) and len(query) <= 4096
         session_filter = session_id is not None
@@ -323,9 +350,12 @@ class RetrievalEngine:
             anchors = [mid for atom, _ in hits[:3] for mid in atom.source_message_ids[:3]]
             if anchors:
                 turns.update(self._reply_turns(anchors, scope))
-        if turns:
-            # Paired context is presentation-only. It never adds lexical votes.
-            evidence = _paired_evidence(evidence, turns, l0_limit, history)
+        # Resolve pairs once, after all direct evidence is known. Context
+        # expansion must never create extra lexical votes.
+        if raw and _qa:
+            evidence = self._qa_evidence(hits, evidence, turns, history, scope, at, l0_limit)
+        elif turns:
+            evidence = _select_evidence(evidence, turns, l0_limit, history)
         if cacheable:
             with self.store._lock:
                 if self.store._closed or version != self.cache_version(bucket, include_l0=raw or session_filter):
@@ -343,37 +373,33 @@ class RetrievalEngine:
         """Bound direct sources, matching replies and spare user neighbors to five rows."""
         if not all((team_id, user_id, agent_id)) or task_id is None:
             raise ValueError("QA requires a complete scope")
-        tenant = dict(team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id)
-        at = normalize_validity_time(as_of)
+        return self._search_bundle(
+            query, self.channels, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id,
+            exact_scope=True, limit=limit, multi_hop=multi_hop, allow_assist=allow_assist,
+            allow_learning=False, l0_limit=5, as_of=as_of, _qa=True)[:2]
+
+    def _qa_evidence(self, hits, rows, turns, history, scope, at, limit):
         cutoff = int(datetime.fromisoformat(at).timestamp() * 1000) if at else None
-        hits, raw = self.search_bundle(query, **tenant, exact_scope=True, limit=limit, multi_hop=multi_hop,
-                                       allow_assist=allow_assist, allow_learning=False, l0_limit=5, as_of=at)
         sources = []
         db = self.store.l0_db
-        if db is not None:
-            for atom, _ in hits[:3]:
-                for row in db.read_user_evidence(atom):
-                    if cutoff is None or row['timestamp'] <= cutoff:
-                        sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
-                                             row['timestamp'], 0.))
-        scope = dict(tenant, exact_scope=True, valid_at=at or utc_iso())
+        for atom, _ in hits[:3]:
+            for row in db.read_user_evidence(atom):
+                if cutoff is None or row['timestamp'] <= cutoff:
+                    sources.append(L0Hit(row['id'], row['session_id'], 'user', row['content'],
+                                         row['timestamp'], 0.))
         current = self._current_evidence(sources, scope)
-        evidence = {}
-
-        def add(rows):
-            for hit in rows:
-                if hit.role in ('user', 'assistant') and len(evidence) < 5:
-                    evidence.setdefault((hit.role, hit.content), hit)
-
-        if not (REPLY_CUE.search(query) or LAST_REPLY.fullmatch(query.strip())):
-            add(current[:3] if any(h.role == 'assistant' for h in raw) else current)
-        add(raw)
-        add(current)
-        if current and len(evidence) < 5:
+        selected = _select_evidence(rows, turns, limit, history, sources=current)
+        if current and len(selected) < limit:
             neighbors = db.read_adjacent_user_evidence(
-                [h.message_id for h in current[:3]], **tenant, cutoff_ms=cutoff)
-            add(self._current_evidence(neighbors, scope))
-        return hits, list(evidence.values())
+                [h.message_id for h in current[:3]], **{k: scope[k] for k in _FIELDS}, cutoff_ms=cutoff)
+            seen = {h.content for h in selected if h.role == 'user'}
+            for row in self._current_evidence(neighbors, scope):
+                if row.content not in seen:
+                    selected.append(row)
+                    seen.add(row.content)
+                    if len(selected) == limit:
+                        break
+        return selected
 
     def _learn(self, query, atom):
         """Persist only short original terms from a successful zero-hit rewrite."""
