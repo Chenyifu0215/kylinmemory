@@ -252,3 +252,32 @@ def test_distinct_project_names_with_shared_release_template(pipe):
                                  term='release', content='update release status')
                             for name in ('Orion', 'Apollo', 'Artemis')])
     assert len(pipe.consolidate(**SCOPE)['changed']) == 3
+
+
+def test_retrieval_supplements_only_nearby_members_after_consolidation(pipe):
+    store = pipe.atoms
+    store.upsert_many([atom(str(day), day, content='quasar' if day == 4 else f'visit {day}')
+                       for day in (1, 2, 3, 4, 5, 6, 7, 25)])
+    options = dict(**SCOPE, exact_scope=True, limit=6)
+    assert [a.id for a in store.search('quasar', **options)] == ['4']
+    pipe.consolidate(**SCOPE)
+    hits = store.search_scored('quasar', **options)
+    assert hits[0][0].id == '4'
+    assert {a.id for a, info in hits if 'scene' in info['channel_ranks']} == {'2', '3', '5', '6'}
+    store.expire('5')
+    assert '5' not in {a.id for a in store.search('quasar', **options)}
+
+
+def test_scene_preserves_first_hit_and_strict_full_results(pipe):
+    store = pipe.atoms
+    store.upsert_many([atom('seed', 1, content='quasar telescope', priority=95),
+                       atom('near', 2, content='purple observatory'),
+                       atom('far', 25, content='quasar telescope database')])
+    opts = dict(**SCOPE, exact_scope=True, limit=2)
+    initial = [a.id for a in store.search('quasar telescope', **opts)]
+    assert initial == ['seed', 'far']
+    pipe.consolidate(**SCOPE)
+    assert [a.id for a in store.search('quasar telescope', **opts)] == initial
+    assert [a.id for a in store.search('quasar spectrum', **opts)] == ['seed', 'near']
+    local, _ = store.engine.search_local('quasar spectrum', _supplement=False, **opts)
+    assert [a.id for a, _ in local] == initial

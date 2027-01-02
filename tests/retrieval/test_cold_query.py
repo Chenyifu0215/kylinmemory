@@ -111,13 +111,50 @@ def test_l1_exact_precedes_fallback_and_ids_load_once(store, monkeypatch):
     assert sum('l1_fts MATCH' in s for s in sql) == 1
 
 
-@pytest.mark.parametrize("multi", [False, True])
-def test_neighbors_are_checked_even_when_both_channels_full(store, multi):
+def test_single_result_needs_no_complementary_slot(store):
     store.upsert(fact('SQLite 选型', entities=['sqlite']))
     sql = []
     store._conn.set_trace_callback(sql.append)
-    store.search('SQLite', limit=1, multi_hop=multi, **SCOPE)
-    assert any('FROM l1_edges' in statement for statement in sql)
+    store.search('SQLite', limit=1, **SCOPE)
+    assert not any('l1_edges' in statement or 'l2_event_atoms' in statement for statement in sql)
+
+
+def test_hub_is_not_expanded_but_winner_keeps_one_causal_link(store, monkeypatch):
+    from kylinmemory.retrieval import single_hop
+    seed = fact('Mochi chocolate poisoning', entities=['mochi'])
+    target = fact('Doctor prescribed an antiemetic')
+    store.upsert_many([seed] + [fact(f'Mochi daily visit {i}', entities=['mochi']) for i in range(40)])
+    store.upsert(target, relations=[(seed.id, 'CAUSES')])
+    monkeypatch.setattr(single_hop, '_relevance', lambda *a: pytest.fail('expanded hub'))
+    hits, _, quality = store.search_with_quality('Mochi chocolate', limit=5, **SCOPE)
+    assert hits[0][0].id == seed.id
+    assert hits[-1][0].id == target.id
+    assert 'explicit_neighbor' in hits[-1][1]['channel_ranks']
+    assert quality['strict_hit_count'] == quality['matched_entity_count'] == 1
+    assert quality['top_score'] == hits[0][1]['final_score']
+    assert quality['span_coverage'] == 1
+    quality.clear()
+    assert store.search_with_quality('Mochi chocolate', limit=5, **SCOPE)[2]['top_score'] > 0
+
+
+def test_joint_query_covers_any_pair_and_large_groups_require_topic(store):
+    pair = ['caroline', 'melanie']
+    rare = fact('Cycling partners', entities=['alex'])
+    target = fact('Caroline Melanie archery', entities=pair)
+    store.upsert_many([rare, target])
+    hits, _, quality = store.search_with_quality('Alex Caroline Melanie', **SCOPE)
+    assert quality['matched_entity_count'] == 3
+    assert any(a.id == target.id and 'intersection' in info['channel_ranks'] for a, info in hits)
+    store.upsert_many([fact(f'Caroline Melanie trip {i}', entities=pair) for i in range(65)])
+    hits = store.search_scored('Caroline Melanie', **SCOPE)
+    assert hits and all('intersection' not in info['channel_ranks'] for _, info in hits)
+    hits = store.search_scored('Caroline Melanie archery', **SCOPE)
+    assert [a.id for a, info in hits if 'intersection' in info['channel_ranks']] == [target.id]
+
+
+def test_quality_on_miss(store):
+    assert store.search_with_quality('quasar', **SCOPE) == ([], [], dict(
+        top_score=0., span_coverage=0., strict_hit_count=0, matched_entity_count=0))
 
 
 def test_date_windows_reject_gaps_and_preserve_distinct_occurrences(store):
