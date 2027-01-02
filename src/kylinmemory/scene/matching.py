@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import timezone
 
 from kylinmemory.atom.models import keyword_key
 from kylinmemory.retrieval.tokenizer import search_terms, span_terms
+from .timing import compatible_periods, event_period, instant
 
 
 @dataclass(frozen=True)
@@ -15,13 +16,6 @@ class Policy:
     threshold: float = .65
     margin: float = .15
     weights: tuple = (.35, .25, .30, .10)
-
-
-def event_time(atom):
-    # A coarse year/month does not locate an event on a particular day.
-    stamp = atom.event_start if len(atom.event_start or '') >= 10 else atom.createdAt
-    parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def _terms(text):
@@ -35,22 +29,27 @@ class Evidence:
     numbers: tuple
     fields: tuple
     sources: frozenset
+    period: tuple[str, str] | None = None
 
     @classmethod
-    def of(cls, atom):
+    def of(cls, atom, timestamp=None, zone=timezone.utc):
+        if timestamp is None:
+            timestamp = (instant(atom.event_start, zone) if len(atom.event_start or '') >= 10
+                         else instant(atom.createdAt))
         title = keyword_key(atom.scene_name)
         if title in {'general', 'default', '其他', '日常', '通用', '未分类'}:
             title = ''
         entities = frozenset(map(keyword_key, atom.entities))
         # The same pet or project mentioned in the content is not a second signal.
         body = _terms(atom.content) - _terms(' '.join(entities))
-        return cls(event_time(atom), title, tuple(re.findall(r"\d+", title)), (_terms(title), entities,
-                   frozenset(map(keyword_key, atom.keywords)), body), frozenset(atom.source_message_ids))
+        return cls(timestamp, title, tuple(re.findall(r"\d+", title)), (_terms(title), entities,
+                   frozenset(map(keyword_key, atom.keywords)), body), frozenset(atom.source_message_ids),
+                   event_period(atom.event_start, atom.event_end, zone))
 
 
 def similarity(a, b, policy):
     # Shared project names and boilerplate can otherwise fuse distinct tickets.
-    if a.numbers != b.numbers:
+    if a.numbers != b.numbers or not compatible_periods(a.period, b.period):
         return 0.
     exact = a.title and a.title == b.title
     if a.fields[1] and b.fields[1] and a.fields[1].isdisjoint(b.fields[1]):

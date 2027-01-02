@@ -6,7 +6,7 @@ import pytest
 
 from kylinmemory.atom.models import Atom
 from kylinmemory.atom.storage import AtomStore
-from kylinmemory.retrieval.assist import is_low_confidence
+from kylinmemory.retrieval.assist import is_low_confidence, weak_query_evidence
 from kylinmemory.retrieval.tokenizer import span_scores
 
 
@@ -50,6 +50,43 @@ def test_persona_vote_widens_only_for_matching_topics(tmp_path):
         hits = db.search_scored('recommend hiking', limit=12)
         assert sum('persona' in info['channel_ranks'] for _, info in hits) == 8
         assert len(db.search('recommend', exact_scope=True, limit=12)) == 4
+
+
+@pytest.mark.parametrize('change', [
+    {'strict_evaluated': False}, {'span_evaluated': False},
+    {'strict_hit_count': 1}, {'span_coverage': .4}, {'has_distinctive_entity': True},
+])
+def test_weak_evidence_requires_measured_miss_without_rare_entity(change):
+    quality = dict(strict_evaluated=True, strict_hit_count=0, span_evaluated=True,
+                   span_coverage=.399, has_distinctive_entity=False)
+    assert weak_query_evidence(quality)
+    assert not weak_query_evidence({**quality, **change})
+
+
+def test_weak_evidence_uses_scoped_entity_degree_and_keeps_local_winner(tmp_path):
+    rewrite = Mock(return_value=['mountain'])
+    query = 'alex concert theater tickets'
+    def mention(i):
+        return record(str(i), f'alex cooking {i}', 'fact', 75, entities=['alex'])
+    with closing(AtomStore(tmp_path, retrieval={'llm_assist': {'enabled': True}},
+                           assist_fn=rewrite)) as db:
+        db.upsert_many([*(mention(i) for i in range(8)),
+                        record('bridge', 'mountain', 'fact', 80),
+                        record('foreign', 'alex', 'fact', 80, userId='other', entities=['alex'])])
+        hits, _, quality = db.search_with_quality(query, limit=2, exact_scope=True)
+        assert hits and quality['has_distinctive_entity']
+        assert quality['span_coverage'] < .4
+        rewrite.assert_not_called()
+        db.upsert(mention(8))
+        local, _, original = db.search_with_quality(query, limit=2, exact_scope=True, allow_assist=False)
+        assert weak_query_evidence(original)
+        db.search(query, limit=1, exact_scope=True)
+        db.search(query, limit=2, exact_scope=True, multi_hop=True)
+        rewrite.assert_not_called()
+        hits, _, quality = db.search_with_quality(query, limit=2, exact_scope=True)
+        assert [a.id for a, _ in hits] == [local[0][0].id, 'bridge']
+        assert quality == original
+        rewrite.assert_called_once()
 
 
 def test_ordinary_rewrite_keeps_local_top_and_deduplicates(tmp_path):

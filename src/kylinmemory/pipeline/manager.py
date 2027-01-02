@@ -150,45 +150,8 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             # Apply the existing job budget once per request, excluding retries.
             limit *= max(1, int(raw.get("extraction_requests", 1)))
             raw = raw.get("memories", raw.get("atoms", []))
-        written: list[str] = []
-        accepted: list[Atom] = []
-        profile_groups = {}
-        candidate_matches: list[tuple[Atom, Sequence[Atom]]] = []
-        for item in list(raw or [])[:limit]:
-            try:
-                value = item.as_dict() if isinstance(item, Atom) else dict(item)
-                value.update(taskId=task_id, teamId=team_id, userId=user_id, agentId=agent_id)
-                value.setdefault("source_message_ids", [_message_id(m) for m in clean if _message_id(m) is not None])
-                atom = Atom.from_mapping(value)
-                # Source ids must come from this batch; background/unknown ids
-                # are rejected rather than silently creating unverifiable L1.
-                allowed = {_message_id(m) for m in clean if _message_id(m) is not None}
-                user_evidence = {
-                    _message_id(m)
-                    for m in clean
-                    if str(m.get("role") or "").lower() == "user"
-                    and _message_id(m) is not None
-                }
-                if (
-                    not set(atom.source_message_ids) & user_evidence
-                    or not self.atoms.validate_source_ids(atom.source_message_ids, messages=clean, session_id=session_id, team_id=team_id, user_id=user_id, agent_id=agent_id, task_id=task_id)
-                    or not set(atom.source_message_ids) <= allowed
-                ):
-                    continue
-                profile_groups[atom.id] = value.get("profile_group")
-                accepted.append(atom)
-                candidates = self._conflict_candidates(atom, session_id=session_id)
-                candidate_matches.append((atom, candidates))
-            except Exception as exc:
-                logger.debug("L1 atom rejected: %s", exc)
-        if accepted:
-            decisions = self._resolve_conflicts(
-                candidate_matches, session_id=session_id
-            )
-            stored = self._apply_decisions(candidate_matches, decisions, profile_groups)
-            written.extend(atom.id for atom in stored)
-        self._notify_profile_queue()
-        return {"success": True, "written": written, "skipped": not bool(written)}
+        return self.persist_candidates(list(raw or [])[:limit], clean, session_id=session_id,
+                                       task_id=task_id, team_id=team_id, user_id=user_id, agent_id=agent_id)
 
     def persist_candidates(
         self,
@@ -220,7 +183,8 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
             and _message_id(m) is not None
         }
         written: list[str] = []
-        accepted: list[Atom] = []
+        refs = {}
+        links = []
         profile_groups = {}
         candidate_matches: list[tuple[Atom, Sequence[Atom]]] = []
         for item in candidates:
@@ -242,15 +206,22 @@ class MemoryPipelineManager(SchedulingMixin, CheckpointMixin, ConflictResolution
                     continue
                 matches = self._conflict_candidates(atom, session_id=session_id)
                 profile_groups[atom.id] = value.get("profile_group")
-                accepted.append(atom)
                 candidate_matches.append((atom, matches))
+                # Only references on independently validated records may be resolved.
+                for ref in value.get("batch_refs") or ():
+                    if isinstance(ref, str):
+                        refs[ref] = None if ref in refs else atom.id
+                for link in value.get("batch_links") or ():
+                    if isinstance(link, (tuple, list)) and len(link) == 2 and all(isinstance(x, str) for x in link):
+                        links.append((atom.id, link[0], link[1]))
             except Exception as exc:
                 logger.debug("L1 pre-extracted candidate rejected: %s", exc)
-        if accepted:
+        if candidate_matches:
             decisions = self._resolve_conflicts(
                 candidate_matches, session_id=session_id
             )
-            stored = self._apply_decisions(candidate_matches, decisions, profile_groups)
+            edges = [(src, refs[ref], kind) for src, ref, kind in links if refs.get(ref)]
+            stored = self._apply_decisions(candidate_matches, decisions, profile_groups, batch_links=edges)
             written.extend(atom.id for atom in stored)
         self._notify_profile_queue()
         return {"success": True, "written": written, "skipped": not bool(written)}

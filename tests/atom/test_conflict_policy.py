@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from kylinmemory.atom.conflict_policy import _slot, _subject
 from kylinmemory.atom.models import Atom
 from kylinmemory.pipeline.manager import MemoryPipelineManager
 
@@ -37,6 +38,9 @@ def apply(manager, new, targets, action, **decision):
     ("Caroline completed the Boston marathon", "Caroline completed another Boston marathon"),
     ("用户的母亲住在杭州", "用户的父亲住在北京"),
     ("用户的姐姐住在杭州", "用户的哥哥住在深圳"),
+    ("姐姐住杭州西湖区", "哥哥住杭州西湖区"),
+    ("小王：姐姐住杭州西湖区", "小王：哥哥住杭州西湖区"),
+    ("小王的姐姐住杭州", "小明的姐姐住杭州"),
     ("用户参加了心理健康慈善跑", "用户参加了心理健康慈善讲座"),
     ("Caroline attended a mental health charity race", "Caroline attended a mental health charity lecture"),
     ("My older sister lives in Denver", "My younger sister lives in Toronto"),
@@ -51,6 +55,15 @@ def test_independent_facts_survive_bad_model_decisions(pipeline, action, first, 
     new = fact(second, 2)
     result, = apply(pipeline, new, [old], action, merged_content=first + " and " + second)
     assert result.content == second and pipeline.atoms.get(old.id) == old
+
+
+def test_bare_relatives_and_short_residence_are_scoped_to_the_speaker():
+    assert _subject("姐姐住杭州") == _subject("我的姐姐住在杭州") == "姐姐"
+    assert _subject("哥哥住深圳") == "哥哥"
+    assert _subject("小王：我姐姐住杭州") != _subject("小明：姐姐住杭州")
+    assert not _slot("姐姐住院了") and not _slot("请记住杭州")
+    assert not _subject("狗粮快用完了") and not _subject("猫砂到货")
+    assert _subject("我的猫粮在柜子里") != _subject("我的猫叫年糕")
 
 
 @pytest.mark.parametrize("action", ["skip", "merge", "update"])
@@ -94,6 +107,8 @@ def test_explicit_date_correction(pipeline):
     ("用户的默认包管理器是 npm", "用户的默认包管理器换成了 pnpm"),
     ("用户住在杭州", "用户现在住在深圳"),
     ("用户的姐姐住在杭州", "用户的姐姐搬到上海"),
+    ("我姐姐住杭州", "姐姐现在搬到了深圳"),
+    ("小王：哥哥住深圳", "小王：我哥哥现在住杭州"),
     ("User lives in Seattle", "User now lives in Toronto"),
     ("User works at Microsoft", "User now works at Google"),
 ])

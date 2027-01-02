@@ -18,6 +18,13 @@ def is_low_confidence(hits, threshold=0.0175, min_results=1, *, only_on_empty=Tr
     return len(hits) < min_results or top.get('pre_span_score', top['final_score']) < threshold
 
 
+def weak_query_evidence(quality):
+    """Require two actual measurements. Skipped checks are never misses."""
+    return (quality['strict_evaluated'] and quality['strict_hit_count'] == 0
+            and quality['span_evaluated'] and quality['span_coverage'] < .4
+            and not quality['has_distinctive_entity'])
+
+
 def expand_query_with_llm(query, *, scene_hints=(), entity_hints=(), config, assist_fn=None, main_runtime=None):
     try:
         if assist_fn:

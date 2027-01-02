@@ -17,8 +17,9 @@ from typing import Any, Protocol, Sequence
 from kylinmemory.common.files import atomic_write_text
 from kylinmemory.common.timestamps import calendar_zone, message_utc, normalize_event_span
 from kylinmemory.atom.event_dates import fill_event_dates
-from kylinmemory.atom.models import ATOM_TYPES, distinct_keywords, keyword_key, validate_classification
+from kylinmemory.atom.models import ATOM_TYPES, PRIORITY_MIN, distinct_keywords, keyword_key, validate_classification
 from kylinmemory.pipeline.retry import request_with_retry
+from kylinmemory.retrieval.graph import RELATIONS
 from kylinmemory.user_profile.schema import PROFILE_GROUPS
 
 try:
@@ -62,6 +63,10 @@ if BaseModel is not None:
         is_ephemeral: bool = False
         entities: list[str] = Field(default_factory=list)
         keywords: list[str] = Field(default_factory=list)
+        # Transient request-local references. They survive a batch retry and
+        # deduplication but are never fields of a stored Atom.
+        batch_refs: tuple[str, ...] = ()
+        batch_links: tuple[tuple[str, str], ...] = ()
 
         @field_validator("keywords", mode="before")
         @classmethod
@@ -113,22 +118,34 @@ _L1_MEMORY_PROPERTIES = {
         "type": "array",
         "items": {"type": "integer"},
         "minItems": 1,
-        "description": "New IDs only, at least one user message ID. Assistant IDs for context only.",
+        "description": "All new IDs supporting this fact, at least one user message ID. Include follow-up details. Assistant IDs for context only.",
     },
     "metadata": {"type": "object"},
     "keywords": {"type": "array", "items": {"type": "string"}, "maxItems": _KEYWORD_LIMIT,
                  "description": "Keep distinctive original terms and, when useful, 2-4 grounded colloquial "
                                 "aliases or search categories. No filler, entities or inferred facts."},
     "entities": {"type": "array", "maxItems": 5, "items": {"type": "string"},
-                 "description": "Explicit key entities or projects."},
+                 "description": "Explicit subjects, objects, places and projects in the source language. [] if none."},
     "event_start": {"type": "string", "description": "Event only. Preserve YYYY, YYYY-MM, YYYY-MM-DD or zoned ISO precision. Never invent a day."},
     "event_end": {"type": "string", "description": "Inclusive end of continuous event only, same precision options."},
     "valid_from": {"type": "string", "description": "Effective time, zoned ISO 8601."},
     "valid_until": {"type": "string", "description": "Expiration, zoned ISO 8601."},
+    "ref": {"type": "integer", "minimum": 1,
+            "description": "Unique local number for a referenced memory in this response only."},
+    "relations": {
+        "type": "array", "maxItems": 4,
+        "description": "This memory CAUSES the effect, is PART_OF the whole, or explicitly RELATES_TO the target ref. Omit if unclear.",
+        "items": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"target_ref": {"type": "integer", "minimum": 1},
+                           "relation": {"type": "string", "enum": sorted(RELATIONS)}},
+            "required": ["target_ref", "relation"],
+        },
+    },
     "is_ephemeral": {"type": "boolean", "description": "Temporary with known expiry."},
 }
 _L1_MEMORY_REQUIRED = [
-    "content", "type", "priority", "source_message_ids",
+    "content", "type", "priority", "source_message_ids", "entities",
 ]
 
 
@@ -267,11 +284,13 @@ def _validation_diagnostic(exc: Exception) -> str:
     return "schema:" + ",".join(parts) + suffix
 
 
-def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
+def _parse_scene_extraction(scenes: list[Any], *, request_index: int = 0) -> list[AtomCandidate]:
     """Normalize decoded tool results and isolate malformed memories."""
     if not isinstance(scenes, list):
         raise SemanticExtractionResponseError("tool_arguments_invalid")
     candidates: list[AtomCandidate] = []
+    refs = {}
+    links = []
     for scene in scenes:
         if not isinstance(scene, dict):
             continue
@@ -302,7 +321,13 @@ def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
                 continue
 
         for raw in memories:
-            if not isinstance(raw, dict) or not str(raw.get("content") or "").strip():
+            if not isinstance(raw, dict):
+                continue
+            ref = raw.get("ref")
+            if type(ref) is int and ref > 0:
+                # Even a malformed duplicate makes a reference ambiguous.
+                refs[ref] = None if ref in refs else raw
+            if not str(raw.get("content") or "").strip():
                 continue
             source_ids: list[int] = []
             source_values = (
@@ -318,8 +343,15 @@ def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
             metadata = raw.get("metadata") or {}
             if not isinstance(metadata, dict):
                 metadata = {}
+            # Some compatible tools omit the priority even on well-sourced
+            # facts. Never promote an explicit low score or infer a directive.
+            default = 50
+            if (raw.get("type") == "fact" and raw.get("source_message_ids")
+                    and isinstance(raw["source_message_ids"], list)
+                    and any(mid > 0 for mid in source_ids)):
+                default = PRIORITY_MIN["fact"]
             try:
-                priority = int(raw.get("priority", 50))
+                priority = int(raw.get("priority", default))
             except (TypeError, ValueError):
                 priority = 50
             try:
@@ -339,8 +371,24 @@ def _parse_scene_extraction(scenes: list[Any]) -> list[AtomCandidate]:
                     keywords=raw.get("keywords") or [],
                     entities=raw.get("entities") or [],
                 ))
+                links.append((candidates[-1], raw))
             except Exception as exc:
                 logger.debug("Skipping malformed scene memory: %s", type(exc).__name__)
+    for candidate, raw in links:
+        ref = raw.get("ref")
+        if type(ref) is int and refs.get(ref) is raw:
+            candidate.batch_refs = (f"{request_index}:{ref}",)
+        edges = raw.get("relations")
+        if isinstance(edges, list):
+            valid = []
+            for edge in edges[:4]:
+                if not isinstance(edge, dict):
+                    continue
+                target, kind = edge.get("target_ref"), edge.get("relation")
+                if (type(target) is int and refs.get(target) and refs[target] is not raw
+                        and isinstance(kind, str) and kind in RELATIONS):
+                    valid.append((f"{request_index}:{target}", kind))
+            candidate.batch_links = tuple(dict.fromkeys(valid))
     return candidates
 
 
@@ -538,6 +586,8 @@ def _deduplicate_and_select_candidates(
             "source_message_ids": sorted(set(best.source_message_ids) | set(other.source_message_ids)),
             "entities": entities,
             "keywords": distinct_keywords([*best.keywords, *other.keywords], entities),
+            "batch_refs": best.batch_refs + other.batch_refs,
+            "batch_links": best.batch_links + other.batch_links,
         }), existing[1])
 
     ranked = sorted(
@@ -655,7 +705,7 @@ class _BatchProgress:
         try:
             result = ExtractionBatch(memories=accepted).model_dump(mode="json")
             for memory in result["memories"]:
-                for field in ("metadata", "keywords"):
+                for field in ("metadata", "keywords", "batch_refs", "batch_links"):
                     if not memory.get(field):
                         memory.pop(field, None)
             payload = {"signature": _digest((self.signature, result)), "result": result}
@@ -682,7 +732,7 @@ class OpenAICompatibleAtomExtractor:
 
     # Bump when the model-facing JSON contract changes. This version is part
     # of durable-job idempotency, so settled sessions can be reprocessed.
-    version = "l1-v14-event-dates"
+    version = "l1-v16-linked-evidence"
 
     def __init__(
         self,
@@ -817,7 +867,7 @@ class OpenAICompatibleAtomExtractor:
                 found = request_with_retry(
                     "L1",
                     lambda: self._request(batch, background_messages=[], previous_scene_name=previous,
-                                          session_id=session_id),
+                                          session_id=session_id, request_index=batches),
                     self.max_attempts, self.retry_base_delay_seconds,
                 )
             valid = {m["message_id"] for m in batch}
@@ -855,6 +905,7 @@ class OpenAICompatibleAtomExtractor:
         self,
         new_messages: Sequence[dict[str, Any]],
         *,
+        request_index: int = 0,
         background_messages: Sequence[dict[str, Any]] = (),
         previous_scene_name: str = "无",
         session_id: str = "",
@@ -921,7 +972,7 @@ class OpenAICompatibleAtomExtractor:
             raise SemanticExtractionResponseError("tool_call_missing_or_invalid")
         scenes = tool_args.get("scenes")
         try:
-            return _parse_scene_extraction(scenes)
+            return _parse_scene_extraction(scenes, request_index=request_index)
         except SemanticExtractionResponseError:
             raise
         except Exception as exc:

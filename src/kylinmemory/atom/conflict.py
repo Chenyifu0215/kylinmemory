@@ -359,6 +359,8 @@ class ConflictResolutionMixin:
         matches: Sequence[tuple[Atom, Sequence[Atom]]],
         decisions: Sequence[Mapping[str, Any]],
         profile_groups=None,
+        *,
+        batch_links: Sequence[tuple[str, str, str]] = (),
     ) -> list[Atom]:
         from kylinmemory.atom.storage import StaleCandidate
         from kylinmemory.common.timestamps import utc_iso
@@ -369,6 +371,7 @@ class ConflictResolutionMixin:
             for atom, candidates in matches
         }
         written: list[Atom] = []
+        resolved: dict[str, Atom] = {}
         for decision in decisions:
             atom = by_id.get(str(decision.get("record_id") or ""))
             if atom is None:
@@ -386,8 +389,11 @@ class ConflictResolutionMixin:
             # A bad target must not discard the incoming evidence or copy an
             # untrusted merged text into an independent store.
             if action == "skip" and not targets:
-                if any(allows("skip", atom, old) and self.atoms.matches_active(old, utc_iso())
-                       for old in candidates.values()):
+                duplicates = [old for old in candidates.values()
+                              if allows("skip", atom, old) and self.atoms.matches_active(old, utc_iso())]
+                if duplicates:
+                    if len(duplicates) == 1:
+                        resolved[atom.id] = duplicates[0]
                     continue
                 action = "store"
             if action in {"update", "merge", "skip"}:
@@ -396,6 +402,7 @@ class ConflictResolutionMixin:
                     action = "store"
             if action == "skip":
                 if self.atoms.confirm(prior, profile_group=group, source_message_ids=atom.source_message_ids):
+                    resolved[atom.id] = prior
                     continue
                 action = "store"
             final_value = atom.as_dict()
@@ -435,5 +442,16 @@ class ConflictResolutionMixin:
                 )
             except StaleCandidate:
                 final_atom = self.atoms.upsert(atom, profile_group=group)
+            else:
+                if batch_links and action == "merge":
+                    # A prior duplicate in this batch may already point at the
+                    # predecessor. Only a genuine merge preserves its meaning.
+                    for key, endpoint in resolved.items():
+                        if endpoint.id == prior.id:
+                            resolved[key] = final_atom
+            resolved[atom.id] = final_atom
             written.append(final_atom)
+        if batch_links:
+            self.atoms.link_batch([(resolved[src], resolved[dst], kind)
+                                   for src, dst, kind in batch_links if src in resolved and dst in resolved])
         return written
